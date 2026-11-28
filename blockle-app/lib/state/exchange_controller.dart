@@ -26,19 +26,24 @@ import '../services/exchange_client.dart';
 /// Whether a market that quotes a BLOCK-denominated asset in a USD stablecoin
 /// is hidden from the app.
 ///
-/// FALSE. The never-price-BLOCK-in-USD rule is satisfied by HOW the figure is
-/// rendered, not by withholding the market: a BLOCK-USDT price is shown
-/// strictly in its own quote unit — "0.0412 USDT", no dollar sign, no
-/// conversion, and no USD column anywhere in the tab — which states a fact
-/// about an order book rather than a dollar valuation of BLOCK. Hiding it
-/// instead cost twelve of the venue's forty markets, including the one most
-/// visitors come for, and told them nothing true in exchange.
+/// TRUE, and it has to be. The earlier reading — that the rule is about the
+/// dollar GLYPH, so "0.0412 USDT" states a fact about an order book rather than
+/// a dollar valuation of BLOCK — does not survive the premise it rests on:
+/// USDT, USDC and USDB are dollars. A price of BLOCK in a dollar stablecoin IS
+/// a BLOCK/USD price with one extra step, and dropping the `$` changes the
+/// typography, not the figure. The standing product rule names no glyph: BLOCK
+/// and every BLOCK-20 are priced in BLOCK only, never in USD, "not even one
+/// derived through another coin" — which is precisely what a stablecoin quote
+/// is. USDB makes it plainest: a BLOCK-20S pegged to the dollar, so BLOCK-USDB
+/// is BLOCK/USD rendered entirely inside the BLOCK chain.
 ///
-/// The flag and the predicate below stay because the rule they encode is real
-/// and the moment anything in this tab starts converting a quote figure into
-/// dollars — a portfolio total, a sort key, a "≈ $" hint — flipping this back
-/// to true is the one-line defence.
-const bool kHideUsdQuotedBlockMarkets = false;
+/// Withholding is the honest version of "we cannot price this": the market
+/// list, the switcher sheet, the balance rows' Trade links, the ladder builder,
+/// the price chart and the deep link all route through [visibleMarkets] /
+/// [exchangeMarketAllowed] / [isUsdQuotedBlockMarketId], so this one assignment
+/// is the whole defence. Anything that wants these pairs back has to show the
+/// move as a PERCENTAGE and never as a level.
+const bool kHideUsdQuotedBlockMarkets = true;
 
 /// The stablecoins whose price IS a dollar price. USDB is here because it is a
 /// BLOCK-20S pegged to the dollar: quoting BLOCK in USDB is quoting BLOCK in
@@ -288,9 +293,9 @@ class ExchangeController extends ChangeNotifier {
 
   /// The markets the UI may show.
   ///
-  /// EVERY LISTED MARKET, as things stand — see [kHideUsdQuotedBlockMarkets]
-  /// for the rule this used to enforce by subtraction and now enforces by
-  /// rendering every price in its own quote unit.
+  /// Every listed market EXCEPT the USD-stablecoin-quoted BLOCK pairs — see
+  /// [kHideUsdQuotedBlockMarkets] for why a stablecoin quote for BLOCK is a USD
+  /// price for BLOCK.
   ///
   /// It stays a derived getter rather than becoming `markets` at every call
   /// site because it is the single seam the rule is applied at: one assignment

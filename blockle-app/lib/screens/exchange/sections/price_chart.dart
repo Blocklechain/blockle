@@ -10,7 +10,8 @@
 // only price history there is. So this is the executed-trade price in order,
 // and nothing more: no interpolation across gaps, no synthetic open/close, no
 // moving average. A chart that invents a shape the venue never reported would
-// be the prettiest lie in the app.
+// be the prettiest lie in the app. The header says so in words, because a line
+// chart with no axis labels implies a candle chart's worth of history.
 //
 // THE ONE PLACE A PRICE BECOMES A DOUBLE. Everywhere else in this app a price
 // is the decimal STRING the API sent, because an 18-decimal amount does not
@@ -24,6 +25,12 @@
 // screen readers and to the widget tests, so an axis drawn that way is both
 // inaccessible and unverifiable.
 //
+// THREE FIGURES AND NO MORE: the high, the low, and the last trade. The last
+// one is the only figure anyone acts on, so it is the one that gets the accent
+// and a pill around it — which is also why it needs no word beside it. Adding a
+// fourth figure (a "last" stat line, a midpoint) would put the same number on
+// screen twice, which reads as a rendering fault.
+//
 // Fewer than two trades is not an empty chart, it is a different statement:
 // "No trades yet on this market." — the web's exact sentence, so a user moving
 // between the two surfaces is told the same thing.
@@ -32,6 +39,8 @@ import 'package:flutter/material.dart';
 
 import '../../../services/exchange_client.dart';
 import '../../../theme.dart';
+import '../../../ui/components.dart';
+import '../../../ui/tokens.dart';
 
 /// Height of the plot. Tall enough to read a trend on a 390pt phone, short
 /// enough that the ladder — which is what people actually trade off — is still
@@ -39,8 +48,11 @@ import '../../../theme.dart';
 const double kPriceChartHeight = 132;
 
 /// Room on the right for the price labels, which is where the eye ends up.
-const double _kGutter = 78;
-const double _kPadV = 10;
+const double _kGutter = 82;
+const double _kPadV = BkSpace.md;
+
+/// Half the height of a label, for centring it on its own y.
+const double _kLabelHalf = 11;
 
 class PriceChart extends StatelessWidget {
   const PriceChart({super.key, required this.market, required this.trades});
@@ -69,12 +81,16 @@ class PriceChart extends StatelessWidget {
     }
 
     if (series.length < 2) {
-      return const SizedBox(
-        height: kPriceChartHeight,
-        child: Center(
-          child: Text(
-            'No trades yet on this market.',
-            style: TextStyle(color: Bk.muted, fontSize: 13),
+      return _Frame(
+        market: market,
+        child: const SizedBox(
+          height: kPriceChartHeight,
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              'No trades yet on this market.',
+              style: BkType.bodySm,
+            ),
           ),
         ),
       );
@@ -101,42 +117,87 @@ class PriceChart extends StatelessWidget {
     // a rendering fault.
     final flat = (hi - lo).abs() < 1e-18;
     final rising = series.last >= series.first;
-    final accent = rising ? Bk.good : Bk.bad;
+    final accent = rising ? Bk.statusGood : Bk.statusBad;
 
     const plotH = kPriceChartHeight - _kPadV * 2;
     double yOf(double v) =>
         flat ? _kPadV + plotH / 2 : _kPadV + (1 - (v - lo) / (hi - lo)) * plotH;
 
-    return SizedBox(
-      height: kPriceChartHeight,
-      child: Stack(children: [
-        Positioned.fill(
-          right: _kGutter,
-          child: CustomPaint(
-            painter: _PriceLinePainter(
-              series: series,
-              lo: lo,
-              hi: hi,
-              flat: flat,
-              accent: accent,
+    return _Frame(
+      market: market,
+      // VoiceOver gets the three figures in words; the canvas is decoration.
+      semantics: flat
+          ? 'Traded price, flat at ${texts.last} ${market.quote}'
+          : 'Traded price in ${market.quote}. Last ${texts.last}, '
+              'high ${texts[hiIdx]}, low ${texts[loIdx]}.',
+      child: SizedBox(
+        height: kPriceChartHeight,
+        child: Stack(children: [
+          Positioned.fill(
+            right: _kGutter,
+            child: CustomPaint(
+              painter: _PriceLinePainter(
+                series: series,
+                lo: lo,
+                hi: hi,
+                flat: flat,
+                accent: accent,
+              ),
+              child: const SizedBox.expand(),
             ),
-            child: const SizedBox.expand(),
           ),
+          // High / low, only when there is a range to describe.
+          if (!flat) ...[
+            _AxisLabel(top: _kPadV - _kLabelHalf, text: texts[hiIdx]),
+            _AxisLabel(
+                top: _kPadV + plotH - _kLabelHalf, text: texts[loIdx]),
+          ],
+          // The last trade: the only figure on here people act on, so it is the
+          // one that gets the accent and the weight.
+          _AxisLabel(
+            top: (yOf(series.last) - _kLabelHalf)
+                .clamp(0.0, kPriceChartHeight - _kLabelHalf * 2),
+            text: texts.last,
+            color: accent,
+            emphasis: true,
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+/// The chart's card and its one honest sentence about what the line is.
+class _Frame extends StatelessWidget {
+  const _Frame({required this.market, required this.child, this.semantics});
+
+  final ExchangeMarket market;
+  final Widget child;
+  final String? semantics;
+
+  @override
+  Widget build(BuildContext context) {
+    final body = BkCard(
+      tone: BkCardTone.nested,
+      padding: const EdgeInsets.fromLTRB(
+          BkSpace.md, BkSpace.sm, BkSpace.md, BkSpace.sm),
+      child: child,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        BkSectionHeader(
+          title: 'Traded price',
+          // NAMES THE UNIT AND THE LIMIT in one line: the figures are in the
+          // quote currency, and they are trades rather than candles.
+          subtitle: 'Every executed trade, in ${market.quote} — '
+              'this venue publishes no candles.',
+          padding: const EdgeInsets.only(top: BkSpace.lg, bottom: BkSpace.sm),
         ),
-        // High / low, only when there is a range to describe.
-        if (!flat) ...[
-          _AxisLabel(top: _kPadV - 7, text: texts[hiIdx]),
-          _AxisLabel(top: _kPadV + plotH - 7, text: texts[loIdx]),
-        ],
-        // The last trade: the only figure on here people act on, so it is the
-        // one that gets the accent and the weight.
-        _AxisLabel(
-          top: (yOf(series.last) - 7).clamp(0.0, kPriceChartHeight - 14),
-          text: texts.last,
-          color: accent,
-          bold: true,
-        ),
-      ]),
+        semantics == null
+            ? body
+            : Semantics(label: semantics, container: true, child: body),
+      ],
     );
   }
 }
@@ -145,33 +206,48 @@ class _AxisLabel extends StatelessWidget {
   const _AxisLabel({
     required this.top,
     required this.text,
-    this.color = Bk.muted,
-    this.bold = false,
+    this.color,
+    this.emphasis = false,
   });
 
   final double top;
   final String text;
-  final Color color;
-  final bool bold;
+  final Color? color;
+
+  /// The last trade. Gets a washed pill as well as the accent, so it is
+  /// distinguishable from the high and the low without a word beside it — and
+  /// still distinguishable with the colour removed.
+  final bool emphasis;
 
   @override
   Widget build(BuildContext context) {
+    final c = color ?? Bk.textTertiary;
+    final label = Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      textAlign: TextAlign.right,
+      style: BkType.mono.copyWith(
+        color: c,
+        fontWeight: emphasis ? FontWeight.w700 : FontWeight.w400,
+      ),
+    );
     return Positioned(
       top: top,
       right: 0,
-      width: _kGutter - 6,
-      child: Text(
-        text,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        textAlign: TextAlign.right,
-        style: TextStyle(
-          color: color,
-          fontSize: 11,
-          fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
-      ),
+      width: _kGutter - BkSpace.sm,
+      child: emphasis
+          ? Container(
+              padding: const EdgeInsets.symmetric(
+                  horizontal: BkSpace.xs, vertical: BkSpace.xxs),
+              decoration: BoxDecoration(
+                color: c.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(BkRadius.sm),
+                border: Border.all(color: c.withValues(alpha: 0.4)),
+              ),
+              child: label,
+            )
+          : label,
     );
   }
 }
@@ -203,7 +279,7 @@ class _PriceLinePainter extends CustomPainter {
     // Faint grid: top, middle, bottom. Three lines is enough to read a level
     // against; more turns into texture.
     final grid = Paint()
-      ..color = Bk.line
+      ..color = Bk.borderHair
       ..strokeWidth = 1;
     for (final f in const [0.0, 0.5, 1.0]) {
       final y = _kPadV + f * plotH;

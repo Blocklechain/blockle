@@ -27,6 +27,7 @@ import 'package:provider/provider.dart';
 
 import 'package:blockle_app/screens/exchange/exchange_rail.dart';
 import 'package:blockle_app/screens/exchange/section_table.dart';
+import 'package:blockle_app/screens/exchange/sections/withdraw_section.dart';
 import 'package:blockle_app/screens/exchange_screen.dart';
 import 'package:blockle_app/services/exchange_client.dart';
 import 'package:blockle_app/services/exchange_link.dart';
@@ -433,18 +434,18 @@ void main() {
       expect(find.text('LIVE'), findsOneWidget);
     });
 
-    // THE RULING THIS PINS REPLACED AN EARLIER ONE, so the old assertion is
-    // worth naming: this test used to require that BLOCK-USDT be WITHHELD, on
-    // the reading that a USD-stablecoin quote is a dollar price wearing a
-    // ticker. Hiding it also hid a live market from the people trading it, and
-    // the rule it was enforcing is about the DOLLAR SIGN AND THE CONVERSION,
-    // not about the market's existence. So the market is listed, and what is
-    // banned is renaming its quote: the figure is rendered strictly in its own
-    // quote unit, with no `$`, no USD column and no converted second figure
-    // anywhere in the tab. Those are the two halves of the same rule and this
-    // asserts both — the pair is present, and nothing on screen prices it in
-    // dollars.
-    testWidgets('A BLOCK MARKET IS LISTED AND NEVER PRICED IN DOLLARS',
+    // AN EARLIER RULING WENT THE OTHER WAY, so it is worth naming: for a while
+    // this test required BLOCK-USDT to be LISTED, on the reading that the rule
+    // bans the dollar GLYPH and the conversion rather than the market, so
+    // "0.0412 USDT" states a fact about an order book. That reading does not
+    // survive its own premise — USDT, USDC and USDB ARE dollars, so a BLOCK
+    // price in one of them is a BLOCK/USD price with one extra step, and
+    // dropping the `$` changes the typography and nothing else. The standing
+    // rule names no glyph: BLOCK and every BLOCK-20 are priced in BLOCK only,
+    // never in USD, not even through another coin. So the pair is withheld —
+    // from the list, the switcher, the ticket, the chart and the deep link —
+    // and nothing anywhere in the tab prices BLOCK in dollars.
+    testWidgets('A USD-STABLECOIN-QUOTED BLOCK MARKET IS WITHHELD',
         (tester) async {
       tester.view.physicalSize = const Size(390 * 3, 844 * 3);
       tester.view.devicePixelRatio = 3;
@@ -452,19 +453,24 @@ void main() {
 
       final c = await pumpShell(tester);
       expect(c.markets.length, 3);
-      expect(c.visibleMarkets.map((m) => m.id), contains('BLOCK-USDT'),
-          reason: 'hiding a live market is not what the no-USD rule asks for; '
-              'rendering it in its own quote unit is');
-      expect(find.text('BLOCK/USDT'), findsOneWidget);
+      expect(c.visibleMarkets.map((m) => m.id), isNot(contains('BLOCK-USDT')),
+          reason: 'a dollar-stablecoin quote for BLOCK is a USD price for '
+              'BLOCK; it is withheld, not restyled');
+      expect(find.text('BLOCK/USDT'), findsNothing);
+      // The deep link cannot get around the list, either.
+      expect(exchangeMarketAllowed('BLOCK-USDT'), isFalse);
 
-      // No withholding notice, because nothing is being withheld. A screen
-      // that says it is hiding a market it is in fact showing is worse than
-      // either behaviour on its own.
-      expect(find.textContaining('not shown here'), findsNothing);
+      // THE WITHHOLDING IS DECLARED. The old ruling's one durable point was
+      // that a screen must not lie about its own list, and it cuts both ways:
+      // silently serving a short list is the same lie as announcing a
+      // withholding that is not happening. Something IS withheld here, so the
+      // pane says so, in BLOCK's terms and with no dollar sign.
+      expect(find.textContaining('not shown here'), findsOneWidget,
+          reason: 'a market was withheld and the pane did not say so');
 
-      // THE ACTUAL RULE: not one dollar sign in the rendered tab, and no USD
-      // column header. Every price on screen is a figure plus its own quote
-      // ticker.
+      // THE OTHER HALF OF THE SAME RULE: not one dollar sign in the rendered
+      // tab, and no USD column header. Every price on screen is a figure plus
+      // its own quote ticker.
       for (final t in tester.widgetList<Text>(find.byType(Text))) {
         final s = t.data ?? t.textSpan?.toPlainText() ?? '';
         expect(s, isNot(contains(r'$')),
@@ -538,9 +544,25 @@ void main() {
       await pumpShell(tester);
       await tester.tap(find.byTooltip('Withdraw'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('allowlist'), findsWidgets);
+
+      // THE AUTHENTICATOR GATE is stated at the top of the pane, where the
+      // screen opens.
       expect(find.textContaining('authenticator'), findsWidgets);
       // No faucet, ever: the route is deleted server-side.
+      expect(find.textContaining('faucet'), findsNothing);
+
+      // THE ALLOWLIST GATE is stated by the allowlist panel, which sits below
+      // the ticket on the same pane. The pane is a lazy list, so a panel below
+      // the fold is not BUILT until it is scrolled towards — a finder that
+      // does not scroll reads "absent" for "further down", which is a
+      // different claim. Scroll the pane, then make the same assertion.
+      final pane = find.descendant(
+          of: find.byType(WithdrawSection), matching: find.byType(Scrollable));
+      await tester.scrollUntilVisible(
+          find.textContaining('allowlist'), 300,
+          scrollable: pane);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('allowlist'), findsWidgets);
       expect(find.textContaining('faucet'), findsNothing);
     });
 

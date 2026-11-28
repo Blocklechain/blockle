@@ -9,11 +9,11 @@
 //
 // THE WITHDRAWAL SCHEDULE IS PUBLISHED FOR A REASON. A venue that will not say
 // what a withdrawal costs until you are mid-withdrawal is not being straight
-// with anyone. Two columns people miss and that are therefore given their own
-// line: the asset the GAS is paid in — an ERC-20 USDT transfer costs ETH, which
-// is why a USDT chain can be shut while the USDT balance is untouched — and the
-// minimum, which exists because below it the fee would be most of the
-// withdrawal.
+// with anyone. Two columns people miss, and that are therefore labelled in
+// plain words rather than in venue jargon: the asset the NETWORK FEE is paid in
+// — an ERC-20 USDT transfer costs ETH, which is why a USDT chain can be shut
+// while the USDT balance is untouched — and the minimum, which exists because
+// below it the fee would be most of the withdrawal.
 //
 // NO HOVER ON A PHONE. The web hangs each row's note on a `title` tooltip,
 // which a thumb cannot reach. Here the note is a full-width line under the row.
@@ -22,11 +22,13 @@ import 'package:flutter/material.dart';
 
 import '../../../services/exchange_client.dart';
 import '../../../state/exchange_controller.dart';
-import '../../../theme.dart';
+import '../../../ui/components.dart';
+import '../../../ui/tokens.dart';
 import '../../../widgets/chain_icon.dart';
 import '../coin_names.dart';
 import '../exchange_ui.dart';
 import 'panel_kit.dart';
+import 'pending_sections.dart';
 
 class FeesSection extends StatelessWidget {
   const FeesSection({super.key, required this.c});
@@ -35,7 +37,7 @@ class FeesSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ExBody(children: [
-      const ExHeader(
+      const ExPaneTitle(
         title: 'Fees',
         note: 'Published, not estimated. The exact figure is always shown '
             'before you confirm anything.',
@@ -47,28 +49,48 @@ class FeesSection extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(children: [
-              Expanded(child: _FeeTile(label: 'Maker', value: f.makerPct)),
-              const SizedBox(width: 10),
-              Expanded(child: _FeeTile(label: 'Taker', value: f.takerPct)),
+              Expanded(
+                child: _FeeTile(
+                  label: 'Maker',
+                  value: f.makerPct,
+                  hint: 'You rest an order',
+                ),
+              ),
+              BkSpace.hSm,
+              Expanded(
+                child: _FeeTile(
+                  label: 'Taker',
+                  value: f.takerPct,
+                  hint: 'You hit an order',
+                ),
+              ),
             ]),
-            const SizedBox(height: 10),
-            if (f.note.isNotEmpty) ExAdvice(f.note),
-            const SizedBox(height: 10),
-            ExAdvice(
-              'A maker pays the SAME ${f.makerPct} as a taker — there is no '
-              'rebate for resting an order. That is why a maker ladder only '
-              'breaks even at ${f.breakEvenBps} bps of spread, and loses money '
-              'on every round trip inside it.',
-              icon: Icons.info_outline,
+            BkSpace.gapMd,
+            if (f.note.isNotEmpty) ...[
+              BkNotice(
+                tone: BkTone.neutral,
+                icon: Icons.receipt_long_outlined,
+                message: f.note,
+              ),
+              BkSpace.gapMd,
+            ],
+            BkNotice(
+              tone: BkTone.info,
+              icon: Icons.info_outline_rounded,
+              message: 'A maker pays the SAME ${f.makerPct} as a taker — there '
+                  'is no rebate for resting an order. That is why a maker '
+                  'ladder only breaks even at ${f.breakEvenBps} bps of spread, '
+                  'and loses money on every round trip inside it.',
             ),
           ],
         ),
       ),
-      const SizedBox(height: 22),
-      const ExHeader(
+      BkSpace.gapXl,
+      const BkSectionHeader(
         title: 'Withdrawal fees',
-        note: 'The fee is withheld from the amount — you receive the amount '
-            'minus the fee.',
+        subtitle: 'The fee is withheld from the amount — you receive the '
+            'amount minus the fee.',
+        padding: EdgeInsets.only(bottom: BkSpace.md),
       ),
       ExAsyncPanel<({List<WithdrawalFee> fees, String note})>(
         what: 'the withdrawal fee schedule',
@@ -83,41 +105,60 @@ class FeesSection extends StatelessWidget {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              ExDataRows(
-                empty: 'The venue has not published a schedule yet.',
+              ExRows(
+                emptyHeadline: 'No schedule published yet',
+                emptyBody: 'The venue has not published its per-chain '
+                    'withdrawal fees. Every withdrawal still quotes its own '
+                    'fee before you confirm it.',
+                emptyIconName: 'scales',
                 rows: [
                   for (final f in rows)
-                    ExDataRow(
-                      leading: ChainIcon(f.asset, symbol: f.asset, radius: 12),
+                    ExRow(
+                      leading: ChainIcon(f.asset, symbol: f.asset, radius: 13),
                       title: f.asset,
                       subtitle: f.network == null
                           ? '${coinName(f.asset)} · native chain'
                           : '${coinName(f.asset)} · ${networkLabel(f.network!)}',
-                      // Unavailable rows are DIMMED, not dropped: a missing row
-                      // reads as "this chain does not exist", which is a
+                      // Unavailable rows are RECESSED, not dropped: a missing
+                      // row reads as "this chain does not exist", which is a
                       // different and wrong answer.
-                      dim: !f.available,
+                      closed: !f.available,
                       fields: [
-                        ('Fee', ExNum(f.fee)),
-                        ('Minimum', ExNum(f.minimum)),
-                        ('Gas paid in', ExText(f.gasAsset)),
+                        (
+                          'Fee',
+                          BkAmount(
+                              amount: figStr(f.fee),
+                              symbol: f.asset,
+                              alignEnd: true),
+                        ),
+                        (
+                          'Minimum',
+                          BkAmount(
+                              amount: figStr(f.minimum),
+                              symbol: f.asset,
+                              alignEnd: true),
+                        ),
+                        ('Network fee paid in', exText(f.gasAsset)),
                       ],
                       trailing: f.available
                           ? (f.plusBps == null
-                              ? const ExPill('flat')
-                              : ExPill('+${f.plusBps} bps', tone: ExTone.warn))
-                          : const ExPill('closed', tone: ExTone.bad),
-                      footer: f.note == null
-                          ? null
-                          : Text(f.note!,
-                              style: const TextStyle(
-                                  fontSize: 12, color: Bk.muted, height: 1.35)),
+                              ? const BkBadge(label: 'Flat')
+                              : BkBadge(
+                                  label: '+${f.plusBps} bps',
+                                  tone: BkTone.warn))
+                          : const BkBadge(
+                              label: 'Closed', tone: BkTone.bad),
+                      footer: f.note == null ? null : exNote(f.note!),
                     ),
                 ],
               ),
               if (v.note.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                ExAdvice(v.note),
+                BkSpace.gapMd,
+                BkNotice(
+                  tone: BkTone.neutral,
+                  icon: Icons.receipt_long_outlined,
+                  message: v.note,
+                ),
               ],
             ],
           );
@@ -128,29 +169,28 @@ class FeesSection extends StatelessWidget {
 }
 
 class _FeeTile extends StatelessWidget {
-  const _FeeTile({required this.label, required this.value});
+  const _FeeTile({required this.label, required this.value, this.hint});
   final String label;
   final String value;
+  final String? hint;
 
   @override
   Widget build(BuildContext context) {
-    return ExCard(
+    return BkCard(
+      tone: BkCardTone.nested,
+      padding: const EdgeInsets.all(BkSpace.md),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label.toUpperCase(),
-              style: const TextStyle(
-                  fontSize: 11,
-                  letterSpacing: 0.6,
-                  fontWeight: FontWeight.w700,
-                  color: Bk.faint)),
-          const SizedBox(height: 6),
-          Text(fig(value),
-              style: const TextStyle(
-                  fontSize: 24, fontWeight: FontWeight.w800, color: Bk.text)),
-          const SizedBox(height: 4),
-          const Text('taken from what you receive',
-              style: TextStyle(fontSize: 11.5, color: Bk.muted, height: 1.3)),
+          Text(label, style: BkType.labelSm),
+          const SizedBox(height: BkSpace.xs),
+          Text(fig(value), style: BkType.amountTitle),
+          if ((hint ?? '').isNotEmpty) ...[
+            const SizedBox(height: BkSpace.xs),
+            Text(hint!, style: BkType.caption),
+          ],
+          const SizedBox(height: BkSpace.xxs),
+          const Text('taken from what you receive', style: BkType.caption),
         ],
       ),
     );

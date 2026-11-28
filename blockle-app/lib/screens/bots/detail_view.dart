@@ -1,12 +1,22 @@
-// detail_view.dart — BOT DETAIL (§4/§5a): the active deal as a vertical stepper
-// (base -> safety fills -> next armed -> take-profit), realized/unrealized P&L
-// tiles, allocation + win rate, and controls (pause/resume/edit/clone/stop +
-// per-bot kill). Everything reads the real persisted deal state; controls call
-// only the BotRunner's gated lifecycle methods.
+// detail_view.dart — BOT DETAIL: the active deal as a vertical stepper (base ->
+// safety fills -> next armed -> take-profit), the bot's numbers as labelled
+// tabular rows, and its controls. Everything reads the real persisted deal
+// state; the controls call only the BotRunner's gated lifecycle methods.
+//
+// Built on the shared kit. The ONE primary action (Pause / Resume) lives in
+// `BkScaffold(footer:)` where a thumb reaches it; everything that edits or
+// removes the bot sits in a labelled "Manage this bot" group further up the
+// page, with Delete marked destructive and routed through
+// `bkConfirmDestructive` — so the irreversible control is never the one under
+// your thumb.
+//
+// BLOCK/FIAT RULE: when a bot settles in BLOCK or a BLOCK-20 token, every
+// dollar figure on this page would be a BLOCK→USD value, which this app never
+// shows. Those figures render as unavailable with a one-line explanation
+// instead. See `botFiatAllowed` in bots_widgets.dart.
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../agent/bots.dart' as b;
@@ -15,8 +25,10 @@ import '../../services/moonpay.dart';
 import '../../services/open_url.dart';
 import '../../state/bots_controller.dart';
 import '../../state/multichain_controller.dart';
+import '../../theme.dart';
+import '../../ui/components.dart';
+import '../../ui/tokens.dart';
 import '../accounts_screen.dart' show MoonPaySellScreen;
-import 'bots_tokens.dart';
 import 'bots_widgets.dart';
 
 /// Coerce a persisted micro-unit value to BigInt. Deal state round-trips through
@@ -31,6 +43,9 @@ BigInt? _big(dynamic v) {
   if (v is double) return BigInt.from(v);
   return null;
 }
+
+/// The placeholder used wherever a figure exists but may not be shown in fiat.
+const String _kNoFiat = 'Not shown in USD';
 
 class DetailView extends StatelessWidget {
   const DetailView({
@@ -47,182 +62,221 @@ class DetailView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
     final bot = controller.bot(botId);
     if (bot == null) {
-      return Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text('Bot not found.', style: TextStyle(color: t.inkMuted)),
-          const SizedBox(height: 10),
-          BotButton(label: 'Back to cockpit', onPressed: onBack),
-        ]),
+      return BkScaffold(
+        title: 'Bot',
+        largeTitle: false,
+        leading: BkIconButton(
+          icon: Icons.arrow_back_ios_new_rounded,
+          tooltip: 'Back to your bots',
+          onPressed: onBack,
+        ),
+        child: BkEmptyState(
+          icon: Icons.search_off_rounded,
+          headline: 'This bot is gone',
+          body: 'It was deleted, or it was never saved. Your other bots are '
+              'unaffected.',
+          actionLabel: 'Back to your bots',
+          onAction: onBack,
+        ),
       );
     }
+
     // Kick a throttled server-activity refresh so the card below is fresh.
     controller.refreshServerActivity();
-    final d = controller.dashboard(botId) ?? const {};
+    final d = controller.dashboard(botId) ?? const <String, dynamic>{};
     final deal = _openDeal(bot);
-    final pair = bot.pairs().isNotEmpty ? bot.pairs().first : '—';
+    final pair =
+        bot.pairs().isNotEmpty ? bot.pairs().first : 'AI-chosen pairs';
+    final fiatOk = botFiatAllowed(bot);
+    final running = bot.enabled;
+    final typeLabel = bot.type.isEmpty
+        ? 'Bot'
+        : bot.type[0].toUpperCase() + bot.type.substring(1);
+    final halt = d['haltReason'] as String?;
+    final lastError = d['lastError'] as String?;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 36),
-      children: [
-        Row(children: [
-          InkWell(
-            onTap: onBack,
-            borderRadius: BorderRadius.circular(8),
-            child: Padding(
-              padding: const EdgeInsets.all(6),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(Icons.arrow_back, size: 18, color: t.inkMuted),
-                const SizedBox(width: 4),
-                Text('Cockpit', style: TextStyle(color: t.inkMuted, fontSize: 13)),
-              ]),
+    return BkScaffold(
+      title: bot.name,
+      subtitle: '$typeLabel · $pair',
+      largeTitle: false,
+      leading: BkIconButton(
+        icon: Icons.arrow_back_ios_new_rounded,
+        tooltip: 'Back to your bots',
+        onPressed: onBack,
+      ),
+      padded: false,
+      footer: running
+          ? BkButton.secondary(
+              label: 'Pause this bot',
+              icon: Icons.pause_rounded,
+              onPressed: () => controller.pause(bot.id),
+            )
+          : BkButton.primary(
+              label: bot.mode == 'live' ? 'Resume live trading' : 'Resume',
+              icon: Icons.play_arrow_rounded,
+              onPressed: () => _resume(context, bot),
+            ),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.page, 0, BkSpace.page, BkSpace.xxl),
+        children: [
+          // ---- what state is it in -------------------------------------
+          BkCard(
+            padding: const EdgeInsets.all(BkSpace.md),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: BkSpace.sm,
+                  runSpacing: BkSpace.sm,
+                  children: [
+                    ModeBadge(live: bot.mode == 'live'),
+                    StatusDot(status: (d['status'] as String?) ?? 'paused'),
+                  ],
+                ),
+                BkSpace.gapSm,
+                Text(_tickLabel(d), style: BkType.caption),
+              ],
             ),
           ),
-        ]),
-        const SizedBox(height: 8),
-        // SERVER-MANAGED live bot: the autopilot executes on the server, so the
-        // local engine shows zeros by design — show the server's truth instead.
-        if (d['serverManaged'] == true) _serverCard(context, d),
-        if (d['serverManaged'] == true) const SizedBox(height: 16),
-        LayoutBuilder(builder: (ctx, c) {
-          final dealCard = _dealCard(context, bot, deal, pair, d);
-          final perfCard = _perfCard(context, bot, d);
-          if (c.maxWidth > 760) {
-            return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Expanded(flex: 5, child: dealCard),
-              const SizedBox(width: 16),
-              Expanded(flex: 4, child: perfCard),
-            ]);
-          }
-          return Column(children: [dealCard, const SizedBox(height: 16), perfCard]);
-        }),
-      ],
+
+          if (!fiatOk) ...[
+            BkSpace.gapMd,
+            const BkNotice(
+              message:
+                  'This bot settles in BLOCK, and Blockle never shows a dollar '
+                  'value for BLOCK. Its amounts are shown as quantities, and '
+                  'its dollar figures are left out.',
+            ),
+          ],
+
+          if (halt != null && !running) ...[
+            BkSpace.gapMd,
+            BkErrorBanner(
+              message: 'Stopped automatically by a risk limit '
+                  '(${_haltLabel(halt)})',
+              fix: 'Check the amount and the risk settings below, then Resume '
+                  'when you are happy with them.',
+              actionLabel: 'Edit the amount',
+              onAction: () => _edit(context, bot),
+            ),
+          ] else if (lastError != null && running) ...[
+            BkSpace.gapMd,
+            BkNotice(
+              tone: BkTone.warn,
+              message: 'Recent checks have not been able to trade: $lastError. '
+                  'The bot keeps trying, and will pause itself if this carries '
+                  'on.',
+            ),
+          ],
+
+          // SERVER-MANAGED live bot: the autopilot executes on the server, so
+          // the local engine shows zeros by design — show the server's truth.
+          if (d['serverManaged'] == true) ...[
+            BkSpace.gapLg,
+            const BkSectionHeader(
+              title: 'Running on Blockle\'s server',
+              subtitle: 'So it keeps trading while the app is closed.',
+              padding: EdgeInsets.only(bottom: BkSpace.sm),
+            ),
+            _serverCard(context, d, fiatOk),
+          ],
+
+          // ---- the deal ------------------------------------------------
+          const BkSectionHeader(title: 'What it is doing'),
+          if (deal != null)
+            BkCard(child: _Stepper(bot: bot, deal: deal, fiatOk: fiatOk))
+          else if (((d['holdings'] as List?) ?? const []).isNotEmpty)
+            _holdings(
+                (d['holdings'] as List).cast<Map<String, dynamic>>(), fiatOk)
+          else
+            _noDeal(bot, d, pair),
+          // Scanner "AI picks": show the most recent worthy picks even when the
+          // holdings list is empty, so an autopilot that's actively scanning
+          // looks alive instead of idle.
+          if (bot.type == 'scanner') _scanPicks(d),
+
+          // ---- the numbers ---------------------------------------------
+          const BkSectionHeader(title: 'How it is doing'),
+          _perfCard(context, bot, d, fiatOk),
+
+          // ---- manage --------------------------------------------------
+          const BkSectionHeader(
+            title: 'Manage this bot',
+            subtitle: 'Deleting a bot cannot be undone.',
+          ),
+          BkTileGroup(children: [
+            BkTile(
+              icon: Icons.timer_outlined,
+              title: 'How often it checks',
+              subtitle: 'More often reacts faster and uses more battery.',
+              value: BotsController.tickLabel(
+                  (d['pollSec'] as num?)?.toInt() ?? 60),
+              onTap: () => _editPollSec(context, bot, d),
+            ),
+            BkTile(
+              icon: Icons.tune_rounded,
+              title: 'Amount it can use',
+              subtitle: bot.mode == 'live'
+                  ? 'Changing this re-arms the bot with the new cap.'
+                  : 'The size of the paper budget it trades with.',
+              value: moneyUsd(bot.allocationUsd, sign: false),
+              onTap: () => _edit(context, bot),
+            ),
+            BkTile(
+              icon: Icons.copy_all_outlined,
+              title: 'Duplicate this bot',
+              subtitle: 'Makes a paper copy you can change freely.',
+              onTap: () => _clone(context, bot),
+            ),
+            BkTile(
+              icon: Icons.delete_outline_rounded,
+              title: 'Delete this bot',
+              subtitle: 'Stops it and removes it for good.',
+              destructive: true,
+              onTap: () => _deleteBot(context, bot),
+            ),
+          ]),
+
+          BkSpace.gapXl,
+          BkNotice(
+            icon: Icons.notifications_active_outlined,
+            message: bot.mode == 'live'
+                ? 'Profit alerts are on. When a deal closes in profit into a '
+                    'stablecoin you get a notification like '
+                    '"+\$5.97 — sold 1.7 SOL → USDC".'
+                : 'Paper results appear here and in your bot list. Once this '
+                    'bot is live, a closed profit also pops a notification '
+                    'like "+\$5.97 — sold 1.7 SOL → USDC".',
+          ),
+        ],
+      ),
     );
   }
+
+  // ------------------------------------------------------------------ state
 
   Map<String, dynamic>? _openDeal(b.Bot bot) {
     final byPair = (bot.state['byPair'] as Map?) ?? const {};
     for (final k in byPair.keys) {
       final ps = byPair[k] as Map?;
       final deal = ps?['deal'];
-      if (deal is Map && deal['status'] != 'closed') return deal.cast<String, dynamic>();
+      if (deal is Map && deal['status'] != 'closed') {
+        return deal.cast<String, dynamic>();
+      }
     }
     return null;
   }
 
-  Widget _dealCard(BuildContext context, b.Bot bot, Map<String, dynamic>? deal,
-      String pair, Map<String, dynamic> d) {
-    final t = BotTheme.of(context);
-    final typeLabel = bot.type.isEmpty
-        ? 'Bot'
-        : bot.type[0].toUpperCase() + bot.type.substring(1);
-    return BotCard(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(children: [
-            BotChip(typeLabel, accent: true),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(bot.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: t.ink)),
-            ),
-            ModeBadge(live: bot.mode == 'live'),
-          ]),
-          const SizedBox(height: 6),
-          Row(children: [
-            StatusDot(status: (d['status'] as String?) ?? 'paused'),
-            const SizedBox(width: 10),
-            Text(pair, style: mono(t, size: 12, color: t.inkMuted)),
-            const Spacer(),
-            // Tap the liveness label to change how often this bot ticks.
-            PopupMenuButton<int>(
-              tooltip: 'Tick interval',
-              initialValue: (d['pollSec'] as num?)?.toInt() ?? 60,
-              onSelected: (s) => controller.setPollSec(bot.id, s),
-              itemBuilder: (_) => [
-                for (final s in BotsController.pollSecChoices)
-                  PopupMenuItem<int>(value: s, child: Text('Tick every ${BotsController.tickLabel(s)}')),
-              ],
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Text(_tickLabel(d), style: TextStyle(fontSize: 11.5, color: t.inkFaint)),
-                const SizedBox(width: 2),
-                Icon(Icons.expand_more, size: 14, color: t.inkFaint),
-              ]),
-            ),
-          ]),
-          if ((d['haltReason'] as String?) != null && !bot.enabled) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              decoration: BoxDecoration(
-                color: t.loss.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-                border: Border.all(color: t.loss.withValues(alpha: 0.4)),
-              ),
-              child: Row(children: [
-                Icon(Icons.gpp_maybe_outlined, size: 16, color: t.loss),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Auto-stopped by a risk limit (${_haltLabel('${d['haltReason']}')}). '
-                    'Review your settings, then Resume to restart.',
-                    style: TextStyle(fontSize: 12, color: t.ink, height: 1.4),
-                  ),
-                ),
-              ]),
-            ),
-          ] else if ((d['lastError'] as String?) != null && bot.enabled) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              decoration: BoxDecoration(
-                color: t.warn.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-                border: Border.all(color: t.warn.withValues(alpha: 0.4)),
-              ),
-              child: Row(children: [
-                Icon(Icons.warning_amber_rounded, size: 16, color: t.warn),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Recent ticks aren\'t trading: ${d['lastError']}. The bot keeps retrying; '
-                    'it will auto-pause if this persists.',
-                    style: TextStyle(fontSize: 12, color: t.ink, height: 1.4),
-                  ),
-                ),
-              ]),
-            ),
-          ],
-          const SizedBox(height: 14),
-          if (deal != null)
-            _Stepper(bot: bot, deal: deal)
-          else if (((d['holdings'] as List?) ?? const []).isNotEmpty)
-            _holdings(t, (d['holdings'] as List).cast<Map<String, dynamic>>())
-          else
-            _noDeal(t, bot, d, pair),
-          // Scanner "AI picks": show the most recent worthy picks even when the
-          // holdings list is empty, so an autopilot that's actively scanning looks
-          // alive instead of idle.
-          if (bot.type == 'scanner') _scanPicks(t, d),
-          const SizedBox(height: 18),
-          _controls(context, bot),
-        ],
-      ),
-    );
-  }
-
-  // "updated 12s ago · every 60s" liveness affordance (§15). Pure UI clock — the
-  // engine's determinism is unaffected (this never feeds back into a tick).
+  // "updated 12s ago · checks every 60s" liveness affordance. Pure UI clock —
+  // the engine's determinism is unaffected (this never feeds back into a tick).
   String _tickLabel(Map<String, dynamic> d) {
     final last = (d['lastTickAt'] as num?)?.toInt() ?? 0;
     final poll = (d['pollSec'] as num?)?.toInt() ?? 60;
-    if (last <= 0) return 'every ${poll}s';
+    final every = 'checks every ${BotsController.tickLabel(poll)}';
+    if (last <= 0) return every;
     final ago = ((DateTime.now().millisecondsSinceEpoch - last) / 1000).round();
     final agoStr = ago < 2
         ? 'just now'
@@ -231,403 +285,220 @@ class DetailView extends StatelessWidget {
             : ago < 3600
                 ? '${(ago / 60).round()}m ago'
                 : '${(ago / 3600).round()}h ago';
-    return 'updated $agoStr · every ${poll}s';
+    return 'last checked $agoStr · $every';
   }
 
   String _haltLabel(String r) => r == 'max-drawdown'
-      ? 'max drawdown'
+      ? 'it lost more than you allowed'
       : r == 'loss-streak'
-          ? 'losing streak'
+          ? 'too many losing deals in a row'
           : r == 'repeated-errors'
-              ? 'repeated order failures'
+              ? 'its orders kept failing'
               : r;
 
+  // ------------------------------------------------------------------ cards
+
   // ACTIVE POSITIONS — scanner (sniper) + indicator bots hold assets in the
-  // planner ledger rather than a byPair deal; show them so the bot visibly holds
-  // something it is trading.
-  Widget _holdings(BotTokens t, List<Map<String, dynamic>> holdings) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: t.elevated,
-        borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-        border: Border.all(color: t.line),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('ACTIVE POSITIONS',
-            style: TextStyle(fontSize: 11, letterSpacing: 0.6, color: t.inkMuted, fontWeight: FontWeight.w600)),
-        const SizedBox(height: 10),
-        for (final h in holdings) ...[
-          Builder(builder: (_) {
-            final sym = '${h['symbol']}';
-            final dec = (h['decimals'] as num?)?.toInt();
-            final units = BigInt.tryParse('${h['units'] ?? '0'}') ?? BigInt.zero;
-            final value = h['valueUsd'] as num?;
-            final unreal = h['unrealizedUsd'] as num?;
-            final cost = h['costUsd'] as num?;
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5),
-              child: Row(children: [
-                Expanded(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text('${formatQty(units, decimals: dec)} $sym',
-                        style: mono(t, size: 14, color: t.ink)),
-                    Text(
-                        value != null
-                            ? 'worth ${moneyUsd(value, sign: false)}'
-                            : (cost != null
-                                ? 'cost ${moneyUsd(cost, sign: false)} · awaiting price'
-                                : 'awaiting price'),
-                        style: TextStyle(fontSize: 11, color: t.inkMuted)),
-                  ]),
-                ),
-                if (unreal != null)
-                  Text(moneyUsd(unreal, sign: true),
-                      style: mono(t, size: 14,
-                          color: unreal >= 0 ? t.gain : t.loss)),
-              ]),
-            );
-          }),
-        ],
-      ]),
-    );
+  // planner ledger rather than a byPair deal; show them so the bot visibly
+  // holds something it is trading.
+  Widget _holdings(List<Map<String, dynamic>> holdings, bool fiatOk) {
+    return BkTileGroup(children: [
+      for (final h in holdings)
+        Builder(builder: (_) {
+          final sym = '${h['symbol']}';
+          final dec = (h['decimals'] as num?)?.toInt();
+          final units = BigInt.tryParse('${h['units'] ?? '0'}') ?? BigInt.zero;
+          final value = h['valueUsd'] as num?;
+          final unreal = h['unrealizedUsd'] as num?;
+          final cost = h['costUsd'] as num?;
+          final showFiat = fiatOk && BkFiat.allowed(symbol: sym);
+          return BkTile(
+            title: '${formatQty(units, decimals: dec)} $sym',
+            subtitle: !showFiat
+                ? 'Held — shown in $sym only'
+                : value != null
+                    ? 'Worth ${moneyUsd(value, sign: false)} right now'
+                    : (cost != null
+                        ? 'Cost ${moneyUsd(cost, sign: false)} · waiting for a '
+                            'price'
+                        : 'Waiting for a price'),
+            chevron: false,
+            trailing: showFiat && unreal != null
+                ? usdAmount(unreal, label: 'Open', alignEnd: true)
+                : null,
+          );
+        }),
+    ]);
   }
 
-  // The scanner's most recent picks, so an actively-scanning autopilot never reads
-  // as idle even before it holds anything.
-  Widget _scanPicks(BotTokens t, Map<String, dynamic> d) {
+  // The scanner's most recent picks, so an actively-scanning autopilot never
+  // reads as idle even before it holds anything.
+  Widget _scanPicks(Map<String, dynamic> d) {
     final scan = d['lastScan'] as Map?;
     if (scan == null) return const SizedBox.shrink();
     final worthy = (scan['worthy'] as List?)?.cast<dynamic>() ?? const [];
     final cands = (scan['candidates'] as List?)?.length ?? 0;
     return Padding(
-      padding: const EdgeInsets.only(top: 12),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        decoration: BoxDecoration(
-          color: t.elevated,
-          borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-          border: Border.all(color: t.line),
+      padding: const EdgeInsets.only(top: BkSpace.md),
+      child: BkCard(
+        tone: BkCardTone.sunken,
+        padding: const EdgeInsets.all(BkSpace.md),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('LAST SCAN', style: BkType.labelSm),
+            BkSpace.gapXs,
+            Text(
+              worthy.isEmpty
+                  ? 'Looked at $cands markets — none were good enough this '
+                      'round.'
+                  : 'Picked ${worthy.length} of $cands: '
+                      '${worthy.take(4).join(', ')}',
+              style: BkType.bodySm,
+            ),
+          ],
         ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('LAST SCAN', style: TextStyle(fontSize: 11, letterSpacing: 0.6, color: t.inkMuted, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          Text(
-            worthy.isEmpty
-                ? 'Scanned $cands candidates — none cleared the bar this round.'
-                : 'Picked ${worthy.length} of $cands: ${worthy.take(4).join(', ')}',
-            style: TextStyle(fontSize: 12.5, color: t.ink, height: 1.4),
-          ),
-        ]),
       ),
     );
   }
 
-  // DIAGNOSTIC empty state: say exactly WHY there's no position yet — paused, not
-  // ticked, price-skipping, scanning, or just waiting — instead of a dead-end.
-  Widget _noDeal(BotTokens t, b.Bot bot, Map<String, dynamic> d, String pair) {
+  // DIAGNOSTIC empty state: say exactly WHY there's no position yet — paused,
+  // not checked, price-skipping, scanning, or just waiting — not a dead end.
+  Widget _noDeal(b.Bot bot, Map<String, dynamic> d, String pair) {
     final enabled = bot.enabled;
     final lastTick = (d['lastTickAt'] as num?)?.toInt() ?? 0;
-    final poll = (d['pollSec'] as num?)?.toInt() ?? 60;
+    final poll = BotsController.tickLabel((d['pollSec'] as num?)?.toInt() ?? 60);
     final err = d['lastError'];
     final isScanner = bot.type == 'scanner';
 
     IconData icon;
+    String headline;
     String msg;
     if (!enabled) {
       icon = Icons.pause_circle_outline;
-      msg = 'Paused — no position. Resume to let it trade on its ${poll}s schedule.';
+      headline = 'Paused, nothing open';
+      msg = 'Resume it below and it will start checking every $poll again.';
     } else if (lastTick <= 0) {
       icon = Icons.play_circle_outline;
-      msg = 'Starting — the first ${isScanner ? 'scan' : 'tick'} runs within a few seconds. '
-          'Keep this screen open while it works.';
+      headline = 'Starting up';
+      msg = 'The first ${isScanner ? 'scan' : 'check'} runs within a few '
+          'seconds. Keep this screen open while it works.';
     } else {
-      final ago = ((DateTime.now().millisecondsSinceEpoch - lastTick) / 1000).round();
+      final ago = ((DateTime.now().millisecondsSinceEpoch - lastTick) / 1000)
+          .round();
       if (err != null) {
         icon = Icons.error_outline;
-        msg = 'Ran ${ago}s ago but isn\'t trading: $err. It keeps retrying every ${poll}s.';
+        headline = 'Running, but not trading';
+        msg = 'It ran ${ago}s ago and could not trade: $err. It keeps trying '
+            'every $poll.';
       } else if (isScanner) {
         icon = Icons.radar;
-        msg = 'Scanning every ${poll}s (last ${ago}s ago). It buys only when a candidate '
-            'clears the safety + score bar — see the last scan below.';
+        headline = 'Scanning for something worth buying';
+        msg = 'Checking every $poll (last ${ago}s ago). It only buys when a '
+            'market clears the safety and score bar — see the last scan below.';
       } else {
         icon = Icons.hourglass_empty;
-        msg = 'Ran ${ago}s ago, no fill yet for $pair. A DCA/grid bot opens on its first '
-            'priced tick; if this stays empty, $pair may not be priceable.';
+        headline = 'Waiting for a good entry';
+        msg = 'It ran ${ago}s ago with nothing to buy on $pair. If this stays '
+            'empty, $pair may not have a usable price.';
       }
     }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 16),
-      decoration: BoxDecoration(
-        color: t.elevated,
-        borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-        border: Border.all(color: t.line),
-      ),
-      child: Row(children: [
-        Icon(icon, color: t.inkMuted, size: 20),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(msg, style: TextStyle(color: t.inkMuted, fontSize: 13, height: 1.4)),
-        ),
-      ]),
+    return BkCard(
+      padding: EdgeInsets.zero,
+      child: BkEmptyState(
+          icon: icon, headline: headline, body: msg, compact: true),
     );
-  }
-
-  Widget _controls(BuildContext context, b.Bot bot) {
-    final running = bot.enabled;
-    return Wrap(spacing: 9, runSpacing: 9, children: [
-      if (running)
-        BotButton(label: 'Pause', icon: Icons.pause, onPressed: () => controller.pause(bot.id))
-      else
-        BotButton(
-            label: 'Resume',
-            icon: Icons.play_arrow,
-            onPressed: () => _resume(context, bot)),
-      BotButton(label: 'Edit', icon: Icons.tune, onPressed: () => _edit(context, bot)),
-      BotButton(
-          label: 'Clone',
-          icon: Icons.copy_all_outlined,
-          onPressed: () {
-            final c = controller.clone(bot.id);
-            ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Cloned as a new paper bot.')));
-            onClonedTo(c.id);
-          }),
-      if (running)
-        BotButton(label: 'Stop', icon: Icons.stop, onPressed: () => controller.stop(bot.id)),
-      BotButton(
-          label: 'Delete',
-          icon: Icons.delete_outline,
-          danger: true,
-          onPressed: () => _deleteBot(context, bot)),
-    ]);
-  }
-
-  Future<void> _resume(BuildContext context, b.Bot bot) async {
-    if (bot.mode == 'paper') {
-      await controller.enablePaper(bot.id);
-      return;
-    }
-    // Live resume is deliberate — a short confirm, then re-arm through the gate.
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dctx) {
-        final t = BotTheme.of(context);
-        return AlertDialog(
-          backgroundColor: t.surface,
-          title: const Text('Resume live bot'),
-          content: SingleChildScrollView(
-              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(
-                'Re-arm "${bot.name}" live within its ${moneyUsd(bot.allocationUsd, sign: false)} '
-                'allocation cap. Orders will run auto within the cap.',
-                style: TextStyle(color: t.inkMuted, fontSize: 13)),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(11),
-              decoration: BoxDecoration(
-                color: t.warn.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: t.warn.withValues(alpha: 0.5)),
-              ),
-              child: Text(
-                  'Security note: keeping this bot trading while the app is closed '
-                  'delegates a scoped, capped signing key for ONLY this bot\'s chain '
-                  'and allocation. The key is held only while the bot runs — stopping '
-                  'it or Kill-all wipes it from the server at once; no other chain\'s '
-                  'keys ever leave this device.',
-                  style: TextStyle(color: t.warn, fontSize: 11.5, height: 1.4)),
-            ),
-          ])),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dctx, false), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(dctx, true), child: const Text('Arm live')),
-          ],
-        );
-      },
-    );
-    if (ok != true) return;
-    try {
-      await controller.armLive(bot.id, allocationUsd: bot.allocationUsd);
-    } catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(e.toString().replaceFirst('StateError: ', ''))));
-      }
-    }
-  }
-
-  Future<void> _edit(BuildContext context, b.Bot bot) async {
-    final ctrl = TextEditingController(text: bot.allocationUsd.toStringAsFixed(0));
-    final t = BotTheme.of(context);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dctx) => AlertDialog(
-        backgroundColor: t.surface,
-        title: const Text('Edit allocation'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(
-              'Adjust the hard allocation cap. For a LIVE bot this re-arms it through '
-              'the gate with the new cap. Advanced safety-order edits: clone the bot.',
-              style: TextStyle(color: t.inkMuted, fontSize: 12.5)),
-          const SizedBox(height: 12),
-          TextField(
-            controller: ctrl,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
-            decoration: const InputDecoration(labelText: 'Allocation USD', prefixText: '\$'),
-          ),
-        ]),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(dctx, true), child: const Text('Save')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    final v = double.tryParse(ctrl.text.trim()) ?? bot.allocationUsd;
-    if (bot.mode == 'live' && bot.enabled) {
-      try {
-        await controller.armLive(bot.id, allocationUsd: v);
-      } catch (e) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: Text(e.toString().replaceFirst('StateError: ', ''))));
-        }
-      }
-    } else {
-      bot.allocationUsd = v;
-      controller.refresh();
-    }
-  }
-
-  Future<void> _deleteBot(BuildContext context, b.Bot bot) async {
-    final t = BotTheme.of(context);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dctx) => AlertDialog(
-        backgroundColor: t.surface,
-        title: const Text('Delete this bot'),
-        content: Text(
-            'Permanently stop and remove "${bot.name}" — it is disabled and deleted '
-            'from the store. This cannot be undone. Use Kill-all in the top bar to '
-            'stop every bot and lock the vault.',
-            style: TextStyle(color: t.inkMuted, fontSize: 13)),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dctx, false), child: const Text('Cancel')),
-          FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: t.loss),
-              onPressed: () => Navigator.pop(dctx, true),
-              child: const Text('Delete bot')),
-        ],
-      ),
-    );
-    if (ok == true) {
-      // Halt it first (scheduler skips it immediately), then delete + leave the
-      // now-empty detail view back to the cockpit so the UI reflects the removal.
-      await controller.stop(bot.id);
-      await controller.remove(bot.id);
-      onBack();
-    }
   }
 
   /// SERVER-MANAGED live bot: what the autopilot is ACTUALLY doing on the
   /// server — trades, deployed capital, last runner status — and an honest
   /// banner when live execution is disabled server-side (the reason numbers
   /// would otherwise sit at zero with no explanation).
-  Widget _serverCard(BuildContext context, Map<String, dynamic> d) {
-    final t = BotTheme.of(context);
+  Widget _serverCard(BuildContext context, Map<String, dynamic> d, bool fiatOk) {
     final enabled = d['liveEnabled'] != false;
     final spent = (d['spentUsd'] as num?) ?? 0;
-    final remaining = (d['remainingUsd'] as num?);
-    final status = '${d['lastStatus'] ?? 'no runner report yet'}';
+    final remaining = d['remainingUsd'] as num?;
+    final status = '${d['lastStatus'] ?? 'no report from the server yet'}';
     final trades = (d['serverTrades'] as List?) ?? const [];
-    return BotCard(
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Icon(Icons.cloud_outlined, size: 18, color: t.inkMuted),
-          const SizedBox(width: 8),
-          Text('Autopilot (server-managed)',
-              style: TextStyle(fontWeight: FontWeight.w700, color: t.ink)),
-        ]),
-        const SizedBox(height: 10),
-        if (!enabled)
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.orange.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-              border: Border.all(color: Colors.orange.withValues(alpha: 0.5)),
+
+    if (!enabled) {
+      return const BkNotice(
+        tone: BkTone.warn,
+        message: 'Live trading is switched OFF on the server right now, so '
+            'this bot is armed but not trading — that is why its results are '
+            'zero. It starts trading as soon as live execution is switched '
+            'back on.',
+      );
+    }
+
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkKeyValue(
+            label: 'Put to work',
+            value: fiatOk
+                ? usdAmount(spent, label: '', signed: false, alignEnd: true)
+                : const Text(_kNoFiat, style: BkType.amountSm),
+          ),
+          if (remaining != null) ...[
+            const BkDivider(),
+            BkKeyValue(
+              label: 'Still available',
+              hint: 'inside this bot\'s cap',
+              value: fiatOk
+                  ? usdAmount(remaining,
+                      label: '', signed: false, alignEnd: true)
+                  : const Text(_kNoFiat, style: BkType.amountSm),
             ),
-            child: Text(
-              'Live execution is currently DISABLED on the server — the '
-              'autopilot is armed but not trading, which is why results are 0. '
-              'Trades begin when the operator enables live execution.',
-              style: TextStyle(fontSize: 12.5, color: t.ink, height: 1.35),
-            ),
-          )
-        else ...[
-          Row(children: [
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('Deployed', style: TextStyle(fontSize: 11, color: t.inkMuted)),
-                Text(moneyUsd(spent, sign: false),
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.ink)),
-              ]),
-            ),
-            if (remaining != null)
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('Remaining cap', style: TextStyle(fontSize: 11, color: t.inkMuted)),
-                  Text(moneyUsd(remaining, sign: false),
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.ink)),
-                ]),
-              ),
-          ]),
-          const SizedBox(height: 8),
-          Text('Runner: $status', style: TextStyle(fontSize: 12, color: t.inkMuted)),
-          if (trades.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text('RECENT TRADES',
-                style: TextStyle(fontSize: 10.5, letterSpacing: 0.8, color: t.inkMuted, fontWeight: FontWeight.w700)),
-            const SizedBox(height: 4),
+          ],
+          const BkDivider(),
+          BkKeyValue(label: 'Server says', text: status),
+          BkSpace.gapMd,
+          const Text('RECENT TRADES', style: BkType.labelSm),
+          BkSpace.gapXs,
+          if (trades.isEmpty)
+            const Text('None yet.', style: BkType.bodySm)
+          else
             for (final tr in trades.take(6))
-              if (tr is Map)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 3),
-                  child: Row(children: [
-                    Text(moneyUsd((tr['usd'] as num?) ?? 0, sign: false),
-                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.ink)),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text('${tr['type'] ?? 'trade'}${tr['token'] != null ? ' · ${_shortTok('${tr['token']}')}' : ''}',
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11.5, color: t.inkMuted)),
-                    ),
-                    GestureDetector(
-                      onTap: () {
-                        final txid = '${tr['txid'] ?? ''}';
-                        final bot = controller.bot(botId);
-                        if (txid.isEmpty || bot == null) return;
-                        final u = context.read<MultichainController>().explorerTxUrl(_cashOutChain(bot), txid);
-                        if (u != null) openExternal(u);
-                      },
-                      child: Row(mainAxisSize: MainAxisSize.min, children: [
-                        Text(_shortTok('${tr['txid'] ?? ''}'),
-                            style: TextStyle(fontSize: 10.5, color: t.inkMuted)),
-                        const SizedBox(width: 4),
-                        Icon(Icons.open_in_new_rounded, size: 12, color: t.inkMuted),
-                      ]),
-                    ),
-                  ]),
-                ),
-          ] else
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text('No server trades yet.',
-                  style: TextStyle(fontSize: 12, color: t.inkMuted)),
-            ),
+              if (tr is Map) _serverTradeRow(context, tr, fiatOk),
         ],
+      ),
+    );
+  }
+
+  Widget _serverTradeRow(
+      BuildContext context, Map tr, bool fiatOk) {
+    final txid = '${tr['txid'] ?? ''}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: BkSpace.xs),
+      child: Row(children: [
+        Text(
+          fiatOk ? moneyUsd((tr['usd'] as num?) ?? 0, sign: false) : '—',
+          style: BkType.amountSm.copyWith(color: Bk.textPrimary),
+        ),
+        BkSpace.hSm,
+        Expanded(
+          child: Text(
+            '${tr['type'] ?? 'trade'}'
+            '${tr['token'] != null ? ' · ${_shortTok('${tr['token']}')}' : ''}',
+            overflow: TextOverflow.ellipsis,
+            style: BkType.caption,
+          ),
+        ),
+        if (txid.isNotEmpty)
+          BkButton.ghost(
+            label: _shortTok(txid),
+            icon: Icons.open_in_new_rounded,
+            onPressed: () {
+              final bot = controller.bot(botId);
+              if (bot == null) return;
+              final u = context
+                  .read<MultichainController>()
+                  .explorerTxUrl(_cashOutChain(bot), txid);
+              if (u != null) openExternal(u);
+            },
+          ),
       ]),
     );
   }
@@ -635,9 +506,9 @@ class DetailView extends StatelessWidget {
   static String _shortTok(String s) =>
       s.length <= 12 ? s : '${s.substring(0, 6)}…${s.substring(s.length - 4)}';
 
-  Widget _perfCard(BuildContext context, b.Bot bot, Map<String, dynamic> d) {
-    final t = BotTheme.of(context);
-    final unreal = (d['unrealizedUsd'] as num?);
+  Widget _perfCard(BuildContext context, b.Bot bot, Map<String, dynamic> d,
+      bool fiatOk) {
+    final unreal = d['unrealizedUsd'] as num?;
     final realized = (d['realizedUsd'] as num?) ?? 0;
     // `as num?)?.toInt()` not `as int?`: a value that round-tripped through JSON
     // can come back as a double (e.g. 3.0), and `3.0 as int?` THROWS — which
@@ -648,138 +519,252 @@ class DetailView extends StatelessWidget {
     final committed = (d['committedUsd'] as num?) ?? 0;
     final cap = bot.allocationUsd;
     final dd = (d['maxDrawdownUsd'] as num?) ?? 0;
+    const noFiat = Text(_kNoFiat, style: BkType.amountSm);
 
-    // A tile sizes to its own content (no fixed aspect ratio) and NEVER clips:
-    // the value is scaled down to the tile width and the sub caption is bounded
-    // to two lines. A too-short/too-narrow tile previously overflowed and threw a
-    // RenderFlex layout exception, crashing the whole detail screen.
-    Widget tile(String eyebrow, Widget value, String? sub) => Container(
-          padding: const EdgeInsets.all(15),
-          decoration: BoxDecoration(
-            color: t.elevated,
-            borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-            border: Border.all(color: t.line),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Eyebrow(eyebrow),
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: FittedBox(
-                    fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: value),
-              ),
-              if (sub != null) ...[
-                const SizedBox(height: 4),
-                Text(sub,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, color: t.inkMuted)),
-              ],
-            ],
-          ),
-        );
-
-    final tiles = <Widget>[
-      tile(
-        'Unrealized',
-        Text(unreal == null ? '—' : moneyUsd(unreal),
-            style: mono(t, size: 22, color: unreal == null ? t.inkMuted : t.pnlColor(unreal), w: FontWeight.w600)),
-        unreal == null ? 'awaiting market data' : 'mark-to-market',
-      ),
-      tile(
-        'Realized ($totalDeals deals)',
-        Text(moneyUsd(realized),
-            style: mono(t, size: 22, color: t.pnlColor(realized), w: FontWeight.w600)),
-        totalDeals > 0 ? 'avg ${moneyUsd(realized / totalDeals)} / deal' : 'no closed deals',
-      ),
-      tile(
-        'Allocation used',
-        Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic, children: [
-          Text(moneyUsd(committed, sign: false),
-              style: mono(t, size: 20, color: t.ink, w: FontWeight.w600)),
-          Text(' / ${moneyUsd(cap, sign: false)}',
-              style: mono(t, size: 13, color: t.inkFaint)),
-        ]),
-        null,
-      ),
-      tile(
-        'Win rate',
-        Text(winRate != null ? '$winRate%' : '—',
-            style: mono(t, size: 22, color: t.ink, w: FontWeight.w600)),
-        '$wins of $totalDeals · max DD ${moneyUsd(dd, sign: false)}',
-      ),
-    ];
-
-    // Lay the tiles out two-up in content-sized rows. IntrinsicHeight makes the
-    // pair share the taller tile's height; no fixed aspect ratio means a tile can
-    // grow to fit its content at ANY width, so nothing ever overflows.
-    final tileRows = <Widget>[];
-    for (var i = 0; i < tiles.length; i += 2) {
-      final hasSecond = i + 1 < tiles.length;
-      tileRows.add(IntrinsicHeight(
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(child: tiles[i]),
-            const SizedBox(width: 12),
-            Expanded(child: hasSecond ? tiles[i + 1] : const SizedBox()),
-          ],
-        ),
-      ));
-      if (i + 2 < tiles.length) tileRows.add(const SizedBox(height: 12));
-    }
-
-    return BotCard(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Eyebrow('Performance'),
-          const SizedBox(height: 12),
-          ...tileRows,
-          // C4 — one-tap CASH OUT of realized gains to fiat (MoonPay sell),
-          // pre-filled with the realized amount. Shown only when in profit.
-          if (realized > 0) ...[
-            const SizedBox(height: 14),
-            _CashOutButton(
-              amountLabel: moneyUsd(realized, sign: false),
-              onTap: () => _cashOutGains(context, bot, realized),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        BkCard(
+          padding: const EdgeInsets.symmetric(
+              horizontal: BkSpace.lg, vertical: BkSpace.sm),
+          child: Column(children: [
+            BkKeyValue(
+              label: 'Profit so far',
+              hint: totalDeals > 0
+                  ? 'from $totalDeals closed ${totalDeals == 1 ? 'deal' : 'deals'}'
+                  : 'no closed deals yet',
+              value: fiatOk
+                  ? usdAmount(realized, label: '', alignEnd: true)
+                  : noFiat,
             ),
-          ],
-          const SizedBox(height: 18),
-          SafetyNote(
-            icon: Icons.shield_outlined,
-            child: Text.rich(TextSpan(children: [
-              TextSpan(
-                  text: bot.mode == 'live'
-                      ? 'Profit pop-ups are on. '
-                      : 'Profit pop-ups turn on when live. ',
-                  style: const TextStyle(fontWeight: FontWeight.w700)),
-              TextSpan(
-                  text: bot.mode == 'live'
-                      ? 'When a deal closes into a stablecoin in profit you get a notification like '
-                      : 'Paper deals update here in the cockpit; once this bot is live, a closed '
-                          'profit pops a notification like ',
-                  style: TextStyle(color: t.inkFaint)),
-              TextSpan(
-                  text: '“+\$5.97 — sold 1.7 SOL → USDC”.',
-                  style: TextStyle(color: t.gain, fontWeight: FontWeight.w600)),
-            ])),
+            const BkDivider(),
+            BkKeyValue(
+              label: 'Still open',
+              hint: unreal == null
+                  ? 'waiting for a market price'
+                  : 'at today\'s price',
+              value: !fiatOk
+                  ? noFiat
+                  : unreal == null
+                      ? const Text('—', style: BkType.amount)
+                      : usdAmount(unreal, label: '', alignEnd: true),
+            ),
+            const BkDivider(),
+            BkKeyValue(
+              label: 'Amount working',
+              hint: 'of ${moneyUsd(cap, sign: false)} it may ever use',
+              value: fiatOk
+                  ? usdAmount(committed,
+                      label: '', signed: false, alignEnd: true)
+                  : noFiat,
+            ),
+            const BkDivider(),
+            BkKeyValue(
+              label: 'Deals won',
+              text: winRate != null ? '$winRate%' : '—',
+              hint: '$wins of $totalDeals',
+            ),
+            const BkDivider(),
+            BkKeyValue(
+              label: 'Worst drop',
+              hint: 'the most it was ever down',
+              value: fiatOk
+                  ? usdAmount(dd, label: '', signed: false, alignEnd: true)
+                  : noFiat,
+            ),
+          ]),
+        ),
+        BkSpace.gapSm,
+        if (cap > 0) AllocBar(fraction: committed / cap, over: committed >= cap),
+        // One-tap CASH OUT of realized gains to fiat (MoonPay sell),
+        // pre-filled with the realized amount. Shown only when in profit.
+        if (fiatOk && realized > 0) ...[
+          BkSpace.gapLg,
+          BkButton.secondary(
+            label: 'Cash out ${moneyUsd(realized, sign: false)}',
+            icon: Icons.account_balance_outlined,
+            onPressed: () => _cashOutGains(context, bot, realized),
           ),
         ],
-      ),
+      ],
     );
   }
 
-  /// C4 — cash out realized gains to fiat via a MoonPay SELL of the bot's
+  // ------------------------------------------------------------- lifecycle
+
+  Future<void> _resume(BuildContext context, b.Bot bot) async {
+    if (bot.mode == 'paper') {
+      await controller.enablePaper(bot.id);
+      return;
+    }
+    // Live resume is deliberate — a short confirm, then re-arm through the gate.
+    final ok = await bkShowSheet<bool>(
+      context,
+      title: 'Resume live trading?',
+      subtitle: '"${bot.name}" will trade real funds again, inside its '
+          '${moneyUsd(bot.allocationUsd, sign: false)} cap.',
+      builder: (ctx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkKeyValue(
+            label: 'Most it can ever use',
+            text: moneyUsd(bot.allocationUsd, sign: false),
+            emphasize: true,
+          ),
+          const BkKeyValue(
+            label: 'Orders inside the cap',
+            text: 'Automatic',
+            hint: 'no confirmation for each one',
+          ),
+          BkSpace.gapMd,
+          const BkNotice(
+            tone: BkTone.warn,
+            icon: Icons.shield_outlined,
+            message: 'To keep trading while the app is closed, this bot hands '
+                'Blockle\'s server a limited signing key for THIS bot\'s chain '
+                'and cap only. It is held only while the bot runs — pausing it '
+                'or Stop every bot wipes it immediately. No other chain\'s keys '
+                'ever leave this device.',
+          ),
+          BkSpace.gapSm,
+        ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => Column(children: [
+          BkButton.primary(
+            label: 'Resume live trading',
+            icon: Icons.bolt_rounded,
+            onPressed: () => Navigator.of(sheetCtx).pop(true),
+          ),
+          BkSpace.gapSm,
+          BkButton.secondary(
+            label: 'Keep it paused',
+            onPressed: () => Navigator.of(sheetCtx).pop(false),
+          ),
+        ]),
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await controller.armLive(bot.id, allocationUsd: bot.allocationUsd);
+    } catch (e) {
+      if (context.mounted) {
+        bkSnack(context, 'Could not start live trading',
+            tone: BkTone.bad, fix: _plain(e));
+      }
+    }
+  }
+
+  Future<void> _editPollSec(
+      BuildContext context, b.Bot bot, Map<String, dynamic> d) async {
+    final cur = (d['pollSec'] as num?)?.toInt() ?? 60;
+    final picked = await bkShowSheet<int>(
+      context,
+      title: 'How often it checks',
+      subtitle: 'Checking more often reacts faster but uses more battery and '
+          'network.',
+      builder: (ctx) => BkTileGroup(children: [
+        for (final s in BotsController.pollSecChoices)
+          BkTile(
+            title: 'Every ${BotsController.tickLabel(s)}',
+            trailing: s == cur
+                ? const Icon(Icons.check_rounded, size: 20, color: Bk.brand)
+                : null,
+            chevron: false,
+            onTap: () => Navigator.of(ctx).pop(s),
+          ),
+      ]),
+    );
+    if (picked != null) await controller.setPollSec(bot.id, picked);
+  }
+
+  Future<void> _edit(BuildContext context, b.Bot bot) async {
+    final ctrl =
+        TextEditingController(text: bot.allocationUsd.toStringAsFixed(0));
+    final ok = await bkShowSheet<bool>(
+      context,
+      title: 'Amount this bot can use',
+      subtitle: bot.mode == 'live'
+          ? 'This is a hard cap — the bot can never spend more. Saving re-arms '
+              'it with the new figure.'
+          : 'The size of the paper budget it trades with.',
+      builder: (ctx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Amount in US dollars',
+            controller: ctrl,
+            autofocus: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            helper: 'To change safety orders or take-profit, duplicate the bot '
+                'and set them up on the copy.',
+          ),
+        ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => Column(children: [
+          BkButton.primary(
+            label: 'Save',
+            onPressed: () => Navigator.of(sheetCtx).pop(true),
+          ),
+          BkSpace.gapSm,
+          BkButton.secondary(
+            label: 'Cancel',
+            onPressed: () => Navigator.of(sheetCtx).pop(false),
+          ),
+        ]),
+      ),
+    );
+    if (ok != true) return;
+    final v = double.tryParse(ctrl.text.trim()) ?? bot.allocationUsd;
+    if (bot.mode == 'live' && bot.enabled) {
+      try {
+        await controller.armLive(bot.id, allocationUsd: v);
+      } catch (e) {
+        if (context.mounted) {
+          bkSnack(context, 'Could not change the amount',
+              tone: BkTone.bad, fix: _plain(e));
+        }
+      }
+    } else {
+      bot.allocationUsd = v;
+      controller.refresh();
+    }
+  }
+
+  void _clone(BuildContext context, b.Bot bot) {
+    final c = controller.clone(bot.id);
+    bkSnack(context, 'Duplicated as a new paper bot',
+        tone: BkTone.good,
+        fix: 'The copy trades on paper until you review it and go live.');
+    onClonedTo(c.id);
+  }
+
+  Future<void> _deleteBot(BuildContext context, b.Bot bot) async {
+    final ok = await bkConfirmDestructive(
+      context,
+      title: 'Delete "${bot.name}"?',
+      message: 'This stops the bot and removes it, along with its history, '
+          'from this device.',
+      consequence: 'This cannot be undone. To stop every bot instead without '
+          'deleting anything, use Stop every bot on the bots screen.',
+      confirmLabel: 'Delete this bot',
+      cancelLabel: 'Keep it',
+    );
+    if (!ok) return;
+    // Halt it first (the scheduler skips it immediately), then delete + leave
+    // the now-empty detail view so the UI reflects the removal.
+    await controller.stop(bot.id);
+    await controller.remove(bot.id);
+    onBack();
+  }
+
+  /// Cash out realized gains to fiat via a MoonPay SELL of the bot's
   /// profit/quote currency (a USD stablecoin), pre-filled with [realized]. The
   /// MoonPay widget lets the user adjust the amount/chain; this wallet never
   /// sees card or banking details.
-  Future<void> _cashOutGains(BuildContext context, b.Bot bot, num realized) async {
+  Future<void> _cashOutGains(
+      BuildContext context, b.Bot bot, num realized) async {
     final mc = context.read<MultichainController>();
     // Profit settles into the bot's profit currency (falling back to the pair's
     // quote), which is a USD stablecoin — so realized USD ≈ the crypto amount.
@@ -804,8 +789,9 @@ class DetailView extends StatelessWidget {
     );
     if (!context.mounted) return;
     if (url == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Cashing out $symbol isn’t available yet.')));
+      bkSnack(context, 'Cashing out $symbol is not available yet',
+          tone: BkTone.warn,
+          fix: 'You can still send it from your wallet to an exchange.');
       return;
     }
     if (kIsWeb) {
@@ -827,34 +813,25 @@ class DetailView extends StatelessWidget {
     if (lane != null && lane.isNotEmpty) return laneToChain[lane] ?? lane;
     return 'ethereum';
   }
-}
 
-/// C4 — the "Cash out gains" action rendered under the performance tiles.
-class _CashOutButton extends StatelessWidget {
-  const _CashOutButton({required this.amountLabel, required this.onTap});
-  final String amountLabel;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return BotButton(
-      label: 'Cash out $amountLabel to fiat',
-      icon: Icons.account_balance_outlined,
-      onPressed: onTap,
-      expand: true,
-    );
-  }
+  static String _plain(Object e) => e
+      .toString()
+      .replaceFirst('StateError: ', '')
+      .replaceFirst('Exception: ', '');
 }
 
 /// The deal timeline as a vertical stepper (done fills -> next armed -> TP).
 class _Stepper extends StatelessWidget {
-  const _Stepper({required this.bot, required this.deal});
+  const _Stepper({required this.bot, required this.deal, required this.fiatOk});
   final b.Bot bot;
   final Map<String, dynamic> deal;
 
+  /// False when this bot settles in BLOCK: the quantities still show, the
+  /// dollar prices do not.
+  final bool fiatOk;
+
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
     // splitPair THROWS on a malformed pair (no BASE/QUOTE slash); a bad universe
     // entry must never crash the detail screen, so fall back to a neutral base.
     String base;
@@ -865,6 +842,7 @@ class _Stepper extends StatelessWidget {
     }
     final bd = b.decimalsFor(base);
     final fills = (deal['fills'] as List? ?? const []).cast<Map<String, dynamic>>();
+    String money(double v) => fiatOk ? '\$${v.toStringAsFixed(2)}' : '—';
 
     final steps = <_StepData>[];
     var soIdx = 0;
@@ -875,19 +853,23 @@ class _Stepper extends StatelessWidget {
       final usd = b.ucToUsd(_big(f['costUc'] ?? f['proceedsUc'])) ?? 0;
       String label;
       if (f['side'] == 'sell') {
-        label = kind == 'tp' ? 'Take-profit sold' : kind == 'sl' ? 'Stop-loss sold' : 'Sold';
+        label = kind == 'tp'
+            ? 'Sold at the profit target'
+            : kind == 'sl'
+                ? 'Sold at the stop-loss'
+                : 'Sold';
       } else if (kind == 'base') {
-        label = 'Base order filled';
+        label = 'First buy filled';
       } else {
         soIdx++;
-        label = 'Safety order $soIdx filled';
+        label = 'Extra buy $soIdx filled';
       }
       steps.add(_StepData(
         state: 'done',
         label: label,
-        meta: 'entry \$${priceUsd.toStringAsFixed(2)}${f['paper'] == true ? ' · paper' : ''}',
+        meta: 'at ${money(priceUsd)}${f['paper'] == true ? ' · paper' : ''}',
         amount: '${formatQty(qty, decimals: bd)} $base',
-        sub: moneyUsd(usd, sign: false),
+        sub: fiatOk ? moneyUsd(usd, sign: false) : '',
       ));
     }
 
@@ -898,11 +880,14 @@ class _Stepper extends StatelessWidget {
       final maxSo = (cfg['maxSafetyOrders'] as num?)?.toInt() ?? 0;
       final tpArmed = deal['tpArmed'] == true;
       final nextTrig = b.ucToUsd(_big(deal['nextTriggerUc'])) ?? 0;
-      if (!tpArmed && used < maxSo && (_big(deal['filledQty']) ?? BigInt.zero) > BigInt.zero) {
+      if (!tpArmed &&
+          used < maxSo &&
+          (_big(deal['filledQty']) ?? BigInt.zero) > BigInt.zero) {
         steps.add(_StepData(
           state: 'active',
-          label: 'Safety order ${used + 1} armed',
-          meta: 'triggers at \$${nextTrig.toStringAsFixed(2)} (−${cfg['safetyStepPct']}%)',
+          label: 'Extra buy ${used + 1} ready',
+          meta: 'buys at ${money(nextTrig)} '
+              '(−${cfg['safetyStepPct']}% from here)',
           amount: 'waiting',
           sub: '',
         ));
@@ -912,15 +897,16 @@ class _Stepper extends StatelessWidget {
       final tpTarget = avg * (1 + tpPct / 100);
       steps.add(_StepData(
         state: tpArmed ? 'active' : 'pending',
-        label: tpArmed ? 'Take-profit armed (trailing)' : 'Take-profit',
-        meta: '+${tpPct.toStringAsFixed(1)}% from avg \$${avg.toStringAsFixed(2)}',
-        amount: '\$${tpTarget.toStringAsFixed(2)}',
+        label: tpArmed ? 'Profit target armed (trailing)' : 'Profit target',
+        meta: '+${tpPct.toStringAsFixed(1)}% above an average of '
+            '${money(avg)}',
+        amount: money(tpTarget),
         sub: 'target',
       ));
     }
 
     if (steps.isEmpty) {
-      return Text('No fills yet.', style: TextStyle(color: t.inkMuted, fontSize: 13));
+      return const Text('No buys or sells yet.', style: BkType.bodySm);
     }
 
     return Column(
@@ -935,7 +921,13 @@ class _Stepper extends StatelessWidget {
 class _StepData {
   final String state; // done | active | pending
   final String label, meta, amount, sub;
-  _StepData({required this.state, required this.label, required this.meta, required this.amount, required this.sub});
+  _StepData({
+    required this.state,
+    required this.label,
+    required this.meta,
+    required this.amount,
+    required this.sub,
+  });
 }
 
 class _StepRow extends StatelessWidget {
@@ -946,10 +938,9 @@ class _StepRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
     final done = data.state == 'done';
     final active = data.state == 'active';
-    final ringColor = done ? t.gain : (active ? t.accent : t.line);
+    final ring = done ? Bk.statusGood : (active ? Bk.brand : Bk.borderStrong);
     return IntrinsicHeight(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -960,41 +951,51 @@ class _StepRow extends StatelessWidget {
               height: 26,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: done ? t.gain : t.surface,
-                border: Border.all(color: ringColor, width: 2),
+                color: done ? Bk.statusGoodWash : Bk.bgRaised2,
+                border: Border.all(color: ring, width: 2),
               ),
               alignment: Alignment.center,
               child: done
-                  ? Icon(Icons.check, size: 14, color: t.isDark ? const Color(0xFF06241A) : Colors.white)
-                  : Text(active ? '${index + 1}' : '▲',
-                      style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: active ? t.accent : t.inkFaint)),
+                  ? const Icon(Icons.check_rounded,
+                      size: 14, color: Bk.statusGood)
+                  : Text(
+                      '${index + 1}',
+                      style: BkType.labelSm.copyWith(
+                        color: active ? Bk.brand : Bk.textTertiary,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
             ),
             if (!last)
               Expanded(
-                child: Container(width: 2, color: done ? t.gain : t.line),
+                child: Container(
+                    width: 2, color: done ? Bk.statusGood : Bk.borderHair),
               ),
           ]),
-          const SizedBox(width: 13),
+          BkSpace.hMd,
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(bottom: 14),
+              padding: const EdgeInsets.only(bottom: BkSpace.lg),
               child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Expanded(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text(data.label,
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.ink)),
-                    const SizedBox(height: 2),
-                    Text(data.meta, style: TextStyle(fontSize: 12, color: t.inkMuted)),
-                  ]),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(data.label, style: BkType.titleSm),
+                      const SizedBox(height: BkSpace.xxs),
+                      Text(data.meta, style: BkType.bodySm),
+                    ],
+                  ),
                 ),
-                Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-                  Text(data.amount, style: mono(t, size: 13, color: t.ink)),
-                  if (data.sub.isNotEmpty)
-                    Text(data.sub, style: mono(t, size: 11, color: t.inkFaint)),
-                ]),
+                BkSpace.hSm,
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(data.amount, style: BkType.amountSm),
+                    if (data.sub.isNotEmpty)
+                      Text(data.sub, style: BkType.caption),
+                  ],
+                ),
               ]),
             ),
           ),

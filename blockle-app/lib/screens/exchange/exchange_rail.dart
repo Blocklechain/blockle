@@ -18,8 +18,8 @@
 //
 // AND IT IS DELIBERATELY QUIETER THAN THE BOTTOM BAR. Two navigation layers are
 // visible at once — an L of chrome — so the hierarchy has to read: the bottom
-// bar is 24pt icons in Bk.muted, this is 20pt in Bk.faint. Same idiom
-// (home.dart's `_BarIcon`), rotated and subordinate.
+// bar is the loud one, this is 20pt glyphs in `Bk.textTertiary` on the sunken
+// ground. Same idiom, rotated and subordinate.
 //
 // WHAT IT COSTS, HONESTLY: 61pt, 15.6% of a 390pt screen, on every screen
 // forever. The order ticket and the deposit address live in full-bleed bottom
@@ -29,11 +29,18 @@
 // on scroll. Navigation that vanishes while you read a withdrawal quote and
 // reappears under your thumb is a mis-tap generator on a screen that moves real
 // money. Persistent means Cancel and Orders are at the same pixel always.
+//
+// EVERY MEASUREMENT AND COLOUR HERE COMES FROM THE DESIGN SYSTEM: `BkSpace`,
+// `BkRadius`, `BkDur` through `bkDur` (so Reduce Motion stops the pill moving),
+// `BkType` and `Bk`'s semantic roles. The two exceptions are called out where
+// they are: the 3pt selection capsule and the 9.5pt micro-label, both of which
+// are sized by the 48pt of inner width a 60pt rail leaves.
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../theme.dart';
+import '../../ui/motion.dart';
+import '../../ui/tokens.dart';
 import 'section_table.dart';
 
 /// The rail's own width, before any left safe-area inset is added.
@@ -112,7 +119,7 @@ class _ExchangeRailState extends State<ExchangeRail> {
     final ctx = _itemKeys[widget.selectedId]?.currentContext;
     if (ctx == null || !mounted) return;
     Scrollable.ensureVisible(ctx,
-        duration: const Duration(milliseconds: 180), alignment: 0.5);
+        duration: bkDur(context, BkDur.base), alignment: 0.5);
   }
 
   void _syncFades() {
@@ -130,7 +137,7 @@ class _ExchangeRailState extends State<ExchangeRail> {
 
   void _tap(ExchangeSection s) {
     if (s.id == widget.selectedId) return;
-    HapticFeedback.selectionClick();
+    BkHaptics.select();
     widget.onSelect(s);
   }
 
@@ -147,7 +154,8 @@ class _ExchangeRailState extends State<ExchangeRail> {
 
     Widget list = ListView(
       controller: _scroll,
-      padding: EdgeInsets.only(left: inset, top: 6, bottom: 6),
+      padding: EdgeInsets.only(
+          left: inset, top: BkSpace.sm, bottom: BkSpace.sm),
       children: _items(labels),
     );
 
@@ -166,8 +174,8 @@ class _ExchangeRailState extends State<ExchangeRail> {
           ],
           stops: [
             0,
-            _fadeTop ? 14 / rect.height : 0,
-            _fadeBottom ? 1 - 14 / rect.height : 1,
+            _fadeTop ? BkSpace.lg / rect.height : 0,
+            _fadeBottom ? 1 - BkSpace.lg / rect.height : 1,
             1,
           ],
         ).createShader(rect),
@@ -178,9 +186,10 @@ class _ExchangeRailState extends State<ExchangeRail> {
 
     return Container(
       width: width,
-      // Bk.bg2 is the chrome colour the bottom bar and the drawer use, so the
-      // rail reads as navigation; the content pane sits on Bk.bg.
-      color: Bk.bg2,
+      // The rail is RECESSED below the content pane: `bgSunken` behind, the
+      // page's `bgBase` beside it. That is what makes an always-visible second
+      // navigation layer read as chrome instead of as content.
+      color: Bk.bgSunken,
       child: NotificationListener<ScrollNotification>(
         onNotification: (_) {
           _syncFades();
@@ -218,8 +227,8 @@ class _ExchangeRailState extends State<ExchangeRail> {
   }
 }
 
-/// The band separator. On a phone it is rhythm, not a word: a 12pt gap with a
-/// centred 16x1 hairline. The expanded rail gets the actual group name.
+/// The band separator. On a phone it is rhythm, not a word: a gap with a
+/// centred hairline. The expanded rail gets the actual group name.
 class _GroupRule extends StatelessWidget {
   const _GroupRule({this.label});
   final String? label;
@@ -228,19 +237,22 @@ class _GroupRule extends StatelessWidget {
   Widget build(BuildContext context) {
     if (label != null) {
       return Padding(
-        padding: const EdgeInsets.fromLTRB(18, 16, 18, 6),
-        child: Text(label!.toUpperCase(),
-            style: const TextStyle(
-                fontSize: 10,
-                letterSpacing: 0.9,
-                fontWeight: FontWeight.w700,
-                color: Bk.faint)),
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.xl, BkSpace.lg, BkSpace.xl, BkSpace.sm),
+        child: Text(
+          label!.toUpperCase(),
+          style: BkType.labelSm.copyWith(color: Bk.textTertiary),
+        ),
       );
     }
     return const SizedBox(
-      height: 12,
+      height: BkSpace.md,
       child: Center(
-        child: SizedBox(width: 16, height: 1, child: ColoredBox(color: Bk.line)),
+        child: SizedBox(
+          width: BkSpace.lg,
+          height: 1,
+          child: ColoredBox(color: Bk.borderHair),
+        ),
       ),
     );
   }
@@ -270,18 +282,19 @@ class _RailItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final label = selected && showLabel;
+    // Never below BkSpace.tap — the iOS floor applies to navigation first.
     final height = expanded
         ? 48.0
         : label
             ? 64.0
             : showLabel
                 ? 52.0
-                : 44.0;
+                : BkSpace.tap;
 
     final icon = Icon(
       selected ? section.selectedIcon : section.icon,
       size: 20,
-      color: selected ? Bk.accent : Bk.faint,
+      color: selected ? Bk.brand : Bk.textTertiary,
     );
 
     final marked = badge == null
@@ -294,15 +307,13 @@ class _RailItem extends StatelessWidget {
     final Widget inner = expanded
         ? Row(children: [
             marked,
-            const SizedBox(width: 14),
+            BkSpace.hMd,
             Expanded(
               child: Text(section.name,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: selected ? Bk.text : Bk.muted,
-                  )),
+                  style: selected
+                      ? BkType.titleSm
+                      : BkType.body.copyWith(color: Bk.textSecondary)),
             ),
             // The expanded rail CAN hold a number, and a number is better than
             // a dot once there is room for it.
@@ -313,15 +324,21 @@ class _RailItem extends StatelessWidget {
             children: [
               marked,
               if (label) ...[
-                const SizedBox(height: 3),
-                Text(section.short,
-                    maxLines: 1,
-                    style: const TextStyle(
-                      fontSize: 9.5,
-                      letterSpacing: 0.4,
-                      fontWeight: FontWeight.w700,
-                      color: Bk.accent,
-                    )),
+                const SizedBox(height: BkSpace.xxs),
+                Text(
+                  section.short,
+                  maxLines: 1,
+                  // 9.5pt IS A MEASUREMENT, NOT A STYLE CHOICE: eight glyphs of
+                  // "WITHDRAW" have to fit the 48pt of inner width a 60pt rail
+                  // leaves, and the kit's smallest role (12pt) ellipsizes it.
+                  // Unscaled, so Dynamic Type still grows it.
+                  style: BkType.labelSm.copyWith(
+                    fontSize: 9.5,
+                    color: Bk.brand,
+                    letterSpacing: 0.4,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               ],
             ],
           );
@@ -342,7 +359,8 @@ class _RailItem extends StatelessWidget {
           child: Stack(children: [
             // The accent capsule, flush to the rail's leading edge. Two
             // redundant indicators on purpose — the tint alone fails for a
-            // colour-blind user glancing at a 20pt glyph.
+            // colour-blind user glancing at a 20pt glyph. 3pt wide because it
+            // is a hairline mark, not a container.
             if (selected)
               Positioned(
                 left: 0,
@@ -351,25 +369,29 @@ class _RailItem extends StatelessWidget {
                 child: Center(
                   child: Container(
                     width: 3,
-                    height: 24,
+                    height: BkSpace.xl,
                     decoration: BoxDecoration(
-                      color: Bk.accent,
-                      borderRadius: BorderRadius.circular(2),
+                      color: Bk.brand,
+                      borderRadius:
+                          BorderRadius.circular(BkRadius.full),
                     ),
                   ),
                 ),
               ),
             AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
+              duration: bkDur(context, BkDur.fast),
+              curve: BkCurve.standard,
               height: height,
               margin: EdgeInsets.symmetric(
-                  horizontal: expanded ? 10 : 6, vertical: 2),
-              padding: EdgeInsets.symmetric(horizontal: expanded ? 12 : 0),
+                  horizontal: expanded ? BkSpace.sm : BkSpace.xs,
+                  vertical: BkSpace.xxs),
+              padding: EdgeInsets.symmetric(
+                  horizontal: expanded ? BkSpace.md : 0),
               decoration: BoxDecoration(
-                // The same _activeTint pill home.dart's drawer and bottom bar
-                // use, so "selected" means one thing in this app.
-                color: selected ? Bk.accentGhost : Colors.transparent,
-                borderRadius: BorderRadius.circular(12),
+                // The same active tint home.dart's drawer and bottom bar use,
+                // so "selected" means one thing in this app.
+                color: selected ? Bk.brandWash : Colors.transparent,
+                borderRadius: BorderRadius.circular(BkRadius.md),
               ),
               alignment: Alignment.center,
               child: inner,
@@ -390,16 +412,16 @@ class _Dot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = badge.tone == RailBadgeTone.bad ? Bk.bad : Bk.warn;
+    final c = badge.tone == RailBadgeTone.bad ? Bk.statusBad : Bk.statusWarn;
     return Container(
-      width: 8,
-      height: 8,
+      width: BkSpace.sm,
+      height: BkSpace.sm,
       decoration: BoxDecoration(
         color: c,
         shape: BoxShape.circle,
         // A ring in the rail's own ground, so the dot survives sitting on top
         // of the glyph's stroke.
-        border: Border.all(color: Bk.bg2, width: 1),
+        border: Border.all(color: Bk.bgSunken),
       ),
     );
   }
@@ -411,16 +433,17 @@ class _Count extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = badge.tone == RailBadgeTone.bad ? Bk.bad : Bk.warn;
+    final bad = badge.tone == RailBadgeTone.bad;
+    final c = bad ? Bk.statusBad : Bk.statusWarn;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      padding: const EdgeInsets.symmetric(
+          horizontal: BkSpace.sm, vertical: BkSpace.xxs),
       decoration: BoxDecoration(
-        color: c.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(20),
+        color: bad ? Bk.statusBadWash : Bk.statusWarnWash,
+        borderRadius: BorderRadius.circular(BkRadius.full),
       ),
       child: Text('${badge.count}',
-          style: TextStyle(
-              fontSize: 11, fontWeight: FontWeight.w700, color: c)),
+          style: BkType.amountSm.copyWith(color: c)),
     );
   }
 }

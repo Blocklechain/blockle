@@ -1,15 +1,29 @@
-// cockpit_view.dart — COCKPIT (§5a): aggregate P&L hero + sparkline, a prominent
-// Kill-all (in the top bar), a Paper/Live filter, and a grid of bot cards. All
-// numbers come from BotRunner.aggregate()/dashboard() — the real persisted deal
-// state, never mock data. Empty state invites creating the first bot.
+// cockpit_view.dart — COCKPIT: the bots' home surface. Aggregate P&L hero +
+// curve, the headline numbers as labelled tabular rows, the portfolio live-cap
+// meter, a Paper/Live filter, and one card per bot. Every figure comes from
+// BotRunner.aggregate()/dashboard() — the real persisted deal state, never mock
+// data; an empty cockpit invites creating the first bot.
+//
+// Built entirely on the shared kit (`lib/ui/components.dart` on
+// `lib/ui/tokens.dart` + `Bk`'s colour roles): one `BkAmountSize.hero` (the
+// portfolio P&L), everything else quiet, labelled and tabular. The screen's one
+// primary action ("Create a bot") lives in the hosting `BkScaffold(footer:)`.
+//
+// BLOCK/FIAT RULE: a bot that settles in BLOCK or a BLOCK-20 token must never
+// show a USD figure, so its cards render the number as unavailable and the
+// combined hero is withheld with an explanation rather than quietly mixing a
+// BLOCK-derived fiat value into the total. See `botFiatAllowed`.
 
 import 'package:flutter/material.dart';
 
 import '../../agent/bots.dart' as b;
 import '../../state/bots_controller.dart';
-import 'bots_tokens.dart';
+import '../../theme.dart';
+import '../../ui/charts/sparkline.dart';
+import '../../ui/components.dart';
+import '../../ui/motion.dart';
+import '../../ui/tokens.dart';
 import 'bots_widgets.dart';
-import 'charts.dart';
 
 enum BotFilter { all, paper, live }
 
@@ -25,7 +39,25 @@ BigInt? _big(dynamic v) {
   return null;
 }
 
-int _int0(dynamic v) => (v is num) ? v.toInt() : (v is String ? (int.tryParse(v) ?? 0) : 0);
+int _int0(dynamic v) =>
+    (v is num) ? v.toInt() : (v is String ? (int.tryParse(v) ?? 0) : 0);
+
+/// This bot's cumulative realized-P&L curve from its own closed deals, in
+/// close-time order (starts at 0). Empty/short until deals close.
+List<double> _series(b.Bot bot) {
+  final deals = <Map<String, dynamic>>[];
+  for (final d in (bot.state['closedDeals'] as List? ?? const [])) {
+    if (d is Map) deals.add(d.cast<String, dynamic>());
+  }
+  deals.sort((a, c) => _int0(a['closedAt']).compareTo(_int0(c['closedAt'])));
+  final out = <double>[0];
+  var cum = 0.0;
+  for (final d in deals) {
+    cum += (b.ucToUsd(_big(d['realizedUc'])) ?? 0);
+    out.add(cum);
+  }
+  return out;
+}
 
 class CockpitView extends StatelessWidget {
   const CockpitView({
@@ -35,6 +67,9 @@ class CockpitView extends StatelessWidget {
     required this.onFilter,
     required this.onOpenBot,
     required this.onCreate,
+    required this.onRefresh,
+    this.error,
+    this.onDismissError,
   });
 
   final BotsController controller;
@@ -42,6 +77,14 @@ class CockpitView extends StatelessWidget {
   final ValueChanged<BotFilter> onFilter;
   final ValueChanged<String> onOpenBot;
   final VoidCallback onCreate;
+
+  /// Pull-to-refresh: runs one tick of every enabled bot.
+  final Future<void> Function() onRefresh;
+
+  /// What went wrong the last time we asked the bots to run, in the user's
+  /// terms. Rendered as a designed [BkErrorBanner] with a retry.
+  final String? error;
+  final VoidCallback? onDismissError;
 
   List<b.Bot> _filtered() {
     final all = controller.bots();
@@ -76,14 +119,16 @@ class CockpitView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
+    final all = controller.bots();
     final bots = _filtered();
 
     num realized = 0, unrealized = 0, allocLive = 0, committedLive = 0;
     int paperCount = 0, liveCount = 0, totalDeals = 0, wins = 0, today = 0;
     final cutoff = DateTime.now().millisecondsSinceEpoch - 24 * 3600 * 1000;
     num todayUsd = 0;
-    for (final bot in controller.bots()) {
+    var anyBlockDenominated = false;
+    for (final bot in all) {
+      if (!botFiatAllowed(bot)) anyBlockDenominated = true;
       final d = controller.dashboard(bot.id);
       if (d == null) continue;
       realized += (d['realizedUsd'] as num?) ?? 0;
@@ -105,285 +150,314 @@ class CockpitView extends StatelessWidget {
       }
     }
     final totalPnl = realized + unrealized;
-    final series = _heroSeries();
+    final winRate = totalDeals > 0 ? (wins / totalDeals * 100).round() : null;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 36),
-      children: [
-        // ---- hero + tiles ----
-        LayoutBuilder(builder: (ctx, c) {
-          final wide = c.maxWidth > 680;
-          final hero = _HeroPnl(
-            totalPnl: totalPnl,
-            realized: realized,
-            unrealized: unrealized,
-            series: series,
-          );
-          final tiles = _Tiles(
-            active: paperCount + liveCount,
-            paper: paperCount,
-            live: liveCount,
-            committedLive: committedLive,
-            allocLive: allocLive,
-            todayUsd: todayUsd,
-            todayDeals: today,
-            wins: wins,
-            totalDeals: totalDeals,
-          );
-          if (!wide) {
-            return Column(children: [hero, const SizedBox(height: 16), tiles]);
-          }
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(flex: 11, child: hero),
-              const SizedBox(width: 16),
-              Expanded(flex: 10, child: tiles),
-            ],
-          );
-        }),
-        const SizedBox(height: 14),
-        _PortfolioCapBar(controller: controller, inUse: committedLive),
-        const SizedBox(height: 26),
-        Row(
-          children: [
-            Text('Your bots',
-                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: t.ink)),
-            const SizedBox(width: 10),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
-              decoration: BoxDecoration(
-                color: t.elevated,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: t.line),
-              ),
-              child: Text('${controller.bots().length}', style: mono(t, size: 12, color: t.inkFaint)),
+    return BkPullToRefresh(
+      onRefresh: onRefresh,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.page, 0, BkSpace.page, BkSpace.xxl),
+        children: [
+          if (error != null) ...[
+            BkErrorBanner(
+              message: "Your bots couldn't be checked just now",
+              fix: 'Pull down to try again. Nothing was traded, and no bot was '
+                  'changed.',
+              detail: error,
+              onRetry: onRefresh,
+              onDismiss: onDismissError,
             ),
+            BkSpace.gapLg,
           ],
-        ),
-        const SizedBox(height: 14),
-        if (controller.bots().isEmpty)
-          _EmptyState(onCreate: onCreate)
-        else
-          LayoutBuilder(builder: (ctx, c) {
-            final cols = c.maxWidth > 760 ? 3 : (c.maxWidth > 500 ? 2 : 1);
-            return GridView.count(
-              crossAxisCount: cols,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              crossAxisSpacing: 16,
-              mainAxisSpacing: 16,
-              childAspectRatio: 1.35,
+          if (liveCount > 0 && !controller.serverLiveEnabled) ...[
+            const BkNotice(
+              tone: BkTone.warn,
+              message: 'Live trading is switched off on Blockle\'s server right '
+                  'now, so your live bots are armed but not trading. That is '
+                  'why their numbers are not moving.',
+            ),
+            BkSpace.gapLg,
+          ],
+          BkFadeIn(
+            child: _HeroPnl(
+              totalPnl: totalPnl,
+              realized: realized,
+              unrealized: unrealized,
+              series: _heroSeries(),
+              fiatWithheld: anyBlockDenominated,
+            ),
+          ),
+          BkSpace.gapLg,
+
+          // The headline numbers as labelled, tabular rows — no value can be
+          // mistaken for its neighbour, and nothing clips at any text size.
+          BkCard(
+            padding: const EdgeInsets.symmetric(
+                horizontal: BkSpace.lg, vertical: BkSpace.sm),
+            child: Column(
               children: [
-                for (final bot in bots) _BotGridCard(bot: bot, controller: controller, onOpen: () => onOpenBot(bot.id)),
+                BkKeyValue(
+                  label: 'Bots running',
+                  text: '${paperCount + liveCount}',
+                  hint: '$paperCount on paper · $liveCount live',
+                ),
+                const BkDivider(),
+                BkKeyValue(
+                  label: 'Live allocation in use',
+                  // The hint has to agree with the value beside it: a withheld
+                  // figure under "of $2,000 capped" still states a dollar
+                  // total that includes a BLOCK bot's allocation.
+                  hint: anyBlockDenominated
+                      ? 'capped in US dollars'
+                      : 'of ${moneyUsd(allocLive, sign: false)} capped',
+                  value: anyBlockDenominated
+                      ? const Text('Not shown in USD', style: BkType.amountSm)
+                      : usdAmount(committedLive,
+                          label: '', signed: false, alignEnd: true),
+                ),
+                const BkDivider(),
+                BkKeyValue(
+                  label: 'Last 24 hours',
+                  hint: 'across $today ${today == 1 ? 'deal' : 'deals'}',
+                  value: anyBlockDenominated
+                      ? const Text('Not shown in USD', style: BkType.amountSm)
+                      : usdAmount(todayUsd, label: '', alignEnd: true),
+                ),
+                const BkDivider(),
+                BkKeyValue(
+                  label: 'Deals won',
+                  text: winRate != null ? '$winRate%' : '—',
+                  hint: totalDeals > 0
+                      ? '$wins of $totalDeals closed deals'
+                      : 'no closed deals yet',
+                ),
               ],
-            );
-          }),
-        const SizedBox(height: 22),
-        const SafetyNote(
-          child: Text.rich(TextSpan(children: [
-            TextSpan(
-                text: 'Non-custodial & gated. ',
-                style: TextStyle(fontWeight: FontWeight.w700)),
-            TextSpan(
-                text:
-                    'Your main wallet keys never leave your device. A background live bot trades from a '
-                    'scoped, allocation-capped sub-account key you can revoke at any time — held only while the '
-                    'bot runs and wiped on stop, kill, or restart. Live bots trade fully auto within their cap — '
-                    'no per-order tap inside the cap — but every order still passes session caps, the allowlist, '
-                    'the hash-chained audit, the 0.05% fee, and the kill switch. Mainnet stays off until you enable it.'),
-          ])),
-        ),
-      ],
+            ),
+          ),
+          BkSpace.gapMd,
+          _CapCard(
+            controller: controller,
+            inUse: committedLive,
+            fiatWithheld: anyBlockDenominated,
+          ),
+
+          const BkSectionHeader(
+            title: 'Your bots',
+            subtitle: 'Tap one to see its deal, its numbers and its controls.',
+          ),
+          if (all.isNotEmpty) ...[
+            BkSegmented<BotFilter>(
+              value: filter,
+              onChanged: onFilter,
+              segments: const [
+                BkSegment(value: BotFilter.all, label: 'All'),
+                BkSegment(value: BotFilter.paper, label: 'Paper'),
+                BkSegment(value: BotFilter.live, label: 'Live'),
+              ],
+            ),
+            BkSpace.gapMd,
+          ],
+
+          if (all.isEmpty)
+            BkCard(
+              padding: EdgeInsets.zero,
+              child: BkEmptyState(
+                iconName: 'bot',
+                headline: 'Create your first bot',
+                body: 'Pick a starting point, choose what to trade, set one '
+                    'amount. Every bot starts on paper, so you can watch it '
+                    'work before any real money is involved.',
+                actionLabel: 'Create a bot',
+                onAction: onCreate,
+                compact: true,
+              ),
+            )
+          else if (bots.isEmpty)
+            BkCard(
+              padding: EdgeInsets.zero,
+              child: BkEmptyState(
+                icon: Icons.filter_alt_off_rounded,
+                headline: filter == BotFilter.live
+                    ? 'No live bots yet'
+                    : 'No paper bots yet',
+                body: filter == BotFilter.live
+                    ? 'You have ${all.length} '
+                        '${all.length == 1 ? 'bot' : 'bots'} on paper. Open one '
+                        'and review it to go live.'
+                    : 'All of your bots are live. Switch the filter to All to '
+                        'see them.',
+                actionLabel: 'Show all bots',
+                onAction: () => onFilter(BotFilter.all),
+                compact: true,
+              ),
+            )
+          else
+            for (final bot in bots)
+              Padding(
+                padding: const EdgeInsets.only(bottom: BkSpace.md),
+                child: _BotCard(
+                  bot: bot,
+                  controller: controller,
+                  onOpen: () => onOpenBot(bot.id),
+                ),
+              ),
+
+          BkSpace.gapLg,
+          const BkNotice(
+            tone: BkTone.neutral,
+            icon: Icons.shield_outlined,
+            message:
+                'Non-custodial. Your main wallet keys never leave this device. '
+                'A live bot trades from its own allocation-capped sub-account '
+                'key that you can revoke at any time — held only while the bot '
+                'runs, and wiped on stop, kill or restart. Inside its cap a '
+                'live bot trades without asking again, but every order still '
+                'passes your session caps, the allowlist, the audit log, the '
+                '0.05% fee and the kill switch. Mainnet stays off until you '
+                'turn it on.',
+          ),
+        ],
+      ),
     );
   }
 }
 
+/// The one bold moment on this screen: combined P&L across every bot.
 class _HeroPnl extends StatelessWidget {
   const _HeroPnl({
     required this.totalPnl,
     required this.realized,
     required this.unrealized,
     required this.series,
+    required this.fiatWithheld,
   });
   final num totalPnl, realized, unrealized;
   final List<double> series;
 
+  /// True when at least one bot settles in BLOCK, so a combined fiat total
+  /// would be a BLOCK→USD figure the app must never show.
+  final bool fiatWithheld;
+
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    final up = totalPnl >= 0;
-    return BotCard(
-      padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+    if (fiatWithheld) {
+      return const BkCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Combined profit & loss', style: BkType.labelSm),
+            BkSpace.gapSm,
+            Text('Not shown in USD', style: BkType.amountTitle),
+            BkSpace.gapSm,
+            Text(
+              'One or more of your bots settles in BLOCK. Blockle never shows '
+              'a dollar value for BLOCK, so there is no combined dollar total '
+              '— open each bot to see its own figures.',
+              style: BkType.bodySm,
+            ),
+          ],
+        ),
+      );
+    }
+    return BkCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Eyebrow('Portfolio P&L · all bots'),
-          const SizedBox(height: 10),
-          Text(
-            moneyUsd(totalPnl),
-            style: TextStyle(
-              fontSize: 44,
-              height: 1,
-              fontWeight: FontWeight.w700,
-              letterSpacing: -1.2,
-              fontFamily: kMonoFamily,
-              color: t.pnlColor(totalPnl),
+          usdAmount(totalPnl,
+              label: 'Combined profit & loss · all bots',
+              size: BkAmountSize.hero),
+          BkSpace.gapMd,
+          Row(children: [
+            Expanded(
+              child: usdAmount(realized,
+                  label: 'Realized', size: BkAmountSize.caption),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'realized ${moneyUsd(realized)} · unrealized ${moneyUsd(unrealized)}',
-            style: TextStyle(color: t.inkMuted, fontSize: 13),
-          ),
-          const SizedBox(height: 14),
+            Expanded(
+              child: usdAmount(unrealized,
+                  label: 'Still open', size: BkAmountSize.caption),
+            ),
+          ]),
+          BkSpace.gapLg,
           if (series.length >= 2)
-            Sparkline(data: series, up: up, height: 72)
-          else
-            SizedBox(
+            BkSparkline(
+              values: series,
               height: 72,
-              child: Center(
-                child: Text('No closed deals yet — your P&L curve appears here.',
-                    style: TextStyle(color: t.inkFaint, fontSize: 12)),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Tiles extends StatelessWidget {
-  const _Tiles({
-    required this.active,
-    required this.paper,
-    required this.live,
-    required this.committedLive,
-    required this.allocLive,
-    required this.todayUsd,
-    required this.todayDeals,
-    required this.wins,
-    required this.totalDeals,
-  });
-  final int active, paper, live, todayDeals, wins, totalDeals;
-  final num committedLive, allocLive, todayUsd;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    final winRate = totalDeals > 0 ? (wins / totalDeals * 100).round() : null;
-    // A tile sizes to its own content (no fixed aspect ratio) so the value + sub
-    // can never overflow/clip on a narrow phone — the value scales down to the
-    // tile width and the caption is bounded to two lines. (A GridView.count with a
-    // fixed childAspectRatio previously cut the text off / overflowed.)
-    Widget tile(String eyebrow, String value, String sub, {Color? vc}) => Container(
-          color: t.surface,
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Eyebrow(eyebrow),
-              const SizedBox(height: 7),
-              Align(
+              semanticsLabel: 'Profit curve across every closed deal, '
+                  '${totalPnl >= 0 ? 'up' : 'down'} overall',
+            )
+          else
+            const SizedBox(
+              height: 72,
+              child: Align(
                 alignment: Alignment.centerLeft,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Text(value,
-                      maxLines: 1,
-                      style: mono(t, size: 22, color: vc ?? t.ink, w: FontWeight.w600)),
+                child: Text(
+                  'No closed deals yet — the profit curve appears here as soon '
+                  'as a deal closes.',
+                  style: BkType.caption,
                 ),
               ),
-              const SizedBox(height: 2),
-              Text(sub,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: t.inkMuted)),
-            ],
-          ),
-        );
-    // Two content-sized rows, 1px hairline gaps (the lineSoft ground shows
-    // through between the opaque surface tiles) — the same 2×2 look without the
-    // fixed-height cells that overflowed.
-    Widget row(Widget a, Widget bt) => IntrinsicHeight(
-          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Expanded(child: a),
-            const SizedBox(width: 1),
-            Expanded(child: bt),
-          ]),
-        );
-    return Container(
-      decoration: BoxDecoration(
-        color: t.lineSoft,
-        borderRadius: BorderRadius.circular(BotTokens.radius),
-        border: Border.all(color: t.line),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          row(
-            tile('Active bots', '$active', '$paper paper · $live live'),
-            tile('Allocation in use', moneyUsd(committedLive, sign: false),
-                'of ${moneyUsd(allocLive, sign: false)} capped'),
-          ),
-          const SizedBox(height: 1),
-          row(
-            tile('Today', moneyUsd(todayUsd), 'across $todayDeals deals',
-                vc: t.pnlColor(todayUsd)),
-            tile('Win rate', winRate != null ? '$winRate%' : '—',
-                '$wins of $totalDeals deals'),
-          ),
+            ),
         ],
       ),
     );
   }
 }
 
-/// Opt-in PORTFOLIO live-exposure ceiling (§9). Shows aggregate committed live
-/// allocation against the cap (with a progress meter) and lets the user set or
-/// clear it. The engine enforces it at arm time — this is the surface for it.
-class _PortfolioCapBar extends StatelessWidget {
-  const _PortfolioCapBar({required this.controller, required this.inUse});
+/// Opt-in PORTFOLIO live-exposure ceiling: aggregate committed live allocation
+/// against the cap, with a meter, and a tap to set or clear it. The engine
+/// enforces it at arm time — this is the surface for it.
+class _CapCard extends StatelessWidget {
+  const _CapCard({
+    required this.controller,
+    required this.inUse,
+    required this.fiatWithheld,
+  });
   final BotsController controller;
   final num inUse;
 
+  /// At least one live bot settles in BLOCK, so [inUse] — the sum of every
+  /// live bot's committed USD — is partly a BLOCK→USD valuation and cannot be
+  /// shown. The LIMIT is still a figure the user typed in dollars, so it
+  /// stays; only the committed side and the bar derived from it are withheld.
+  final bool fiatWithheld;
+
   Future<void> _edit(BuildContext context) async {
-    final t = BotTheme.of(context);
     final cur = controller.portfolioLiveCapUsd;
-    final ctl = TextEditingController(text: cur == null ? '' : cur.toStringAsFixed(0));
-    final v = await showDialog<Object?>(
-      context: context,
-      builder: (dctx) => BotTheme(
-        tokens: t,
-        child: AlertDialog(
-          backgroundColor: t.surface,
-          title: Text('Portfolio live cap', style: TextStyle(color: t.ink, fontSize: 17, fontWeight: FontWeight.w800)),
-          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('A ceiling on the TOTAL allocation committed across all your live bots. '
-                'Arming a bot that would push the total over this is refused.',
-                style: TextStyle(color: t.inkMuted, fontSize: 13, height: 1.4)),
-            const SizedBox(height: 14),
-            TextField(
-              controller: ctl,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(labelText: 'Cap (USD)', prefixText: '\$ ', hintText: 'e.g. 2000'),
+    final ctl =
+        TextEditingController(text: cur == null ? '' : cur.toStringAsFixed(0));
+    final v = await bkShowSheet<Object?>(
+      context,
+      title: 'Total limit for live bots',
+      subtitle: 'A ceiling on everything your live bots can commit at once.',
+      builder: (ctx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Limit in US dollars',
+            controller: ctl,
+            autofocus: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            helper: 'Starting a bot that would push the total over this is '
+                'refused. Leave empty for no limit.',
+            hintText: '2000',
+          ),
+        ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => Column(
+          children: [
+            BkButton.primary(
+              label: 'Save limit',
+              onPressed: () =>
+                  Navigator.of(sheetCtx).pop(num.tryParse(ctl.text.trim())),
             ),
-          ]),
-          actions: [
-            if (cur != null)
-              TextButton(
-                onPressed: () => Navigator.of(dctx).pop('clear'),
-                child: Text('Remove cap', style: TextStyle(color: t.loss)),
+            if (cur != null) ...[
+              BkSpace.gapSm,
+              BkButton.secondary(
+                label: 'Remove the limit',
+                onPressed: () => Navigator.of(sheetCtx).pop('clear'),
               ),
-            TextButton(onPressed: () => Navigator.of(dctx).pop(null), child: Text('Cancel', style: TextStyle(color: t.inkMuted))),
-            FilledButton(
-              onPressed: () => Navigator.of(dctx).pop(num.tryParse(ctl.text.trim())),
-              style: FilledButton.styleFrom(backgroundColor: t.accent),
-              child: const Text('Save', style: TextStyle(color: Colors.white)),
-            ),
+            ],
           ],
         ),
       ),
@@ -397,138 +471,112 @@ class _PortfolioCapBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
     final cap = controller.portfolioLiveCapUsd;
-    final frac = (cap != null && cap > 0) ? (inUse / cap).clamp(0.0, 1.0).toDouble() : 0.0;
+    final frac = (cap != null && cap > 0)
+        ? (inUse / cap).clamp(0.0, 1.0).toDouble()
+        : 0.0;
     final over = cap != null && inUse >= cap;
-    return InkWell(
+    return BkCard(
       onTap: () => _edit(context),
-      borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        decoration: BoxDecoration(
-          color: t.surface,
-          borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-          border: Border.all(color: t.line),
-        ),
-        child: Row(children: [
-          Icon(Icons.account_balance_outlined, size: 18, color: cap == null ? t.inkFaint : t.accent),
-          const SizedBox(width: 11),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                Expanded(
-                  child: Text('Portfolio live cap',
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.ink)),
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  cap == null
-                      ? 'Off — tap to set'
-                      : '${moneyUsd(inUse, sign: false)} / ${moneyUsd(cap, sign: false)}',
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.right,
-                  style: mono(t, size: 12, color: over ? t.loss : t.inkMuted, w: FontWeight.w600),
-                ),
-              ]),
-              if (cap != null) ...[
-                const SizedBox(height: 8),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(3),
-                  child: LinearProgressIndicator(
-                    value: frac,
-                    minHeight: 5,
-                    backgroundColor: t.line,
-                    valueColor: AlwaysStoppedAnimation(over ? t.loss : t.accent),
-                  ),
-                ),
-              ] else ...[
-                const SizedBox(height: 2),
-                Text('Cap the total allocation across all live bots.',
-                    style: TextStyle(fontSize: 11.5, color: t.inkFaint)),
-              ],
-            ]),
-          ),
-          const SizedBox(width: 8),
-          Icon(Icons.chevron_right, size: 18, color: t.inkFaint),
-        ]),
-      ),
-    );
-  }
-}
-
-/// The Paper/Live (+ All) segmented filter. Lives in the top bar (the shared
-/// visual contract, docs/design/bots/index.html) and drives the cockpit grid.
-class BotFilterSeg extends StatelessWidget {
-  const BotFilterSeg({super.key, required this.filter, required this.onFilter});
-  final BotFilter filter;
-  final ValueChanged<BotFilter> onFilter;
-  @override
-  Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    Widget seg(BotFilter f, String label) {
-      final on = filter == f;
-      return Semantics(
-        button: true,
-        selected: on,
-        label: '$label filter',
-        child: InkWell(
-          onTap: () => onFilter(f),
-          borderRadius: BorderRadius.circular(7),
-          child: Container(
-            constraints: const BoxConstraints(minHeight: 32),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: on ? t.elevated : Colors.transparent,
-              borderRadius: BorderRadius.circular(7),
+      semanticLabel: 'Total limit for live bots',
+      padding: const EdgeInsets.all(BkSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            BkIconBadge(
+              icon: Icons.account_balance_outlined,
+              size: 34,
+              color: cap == null ? Bk.textTertiary : Bk.brand,
+              fill: cap == null ? Bk.bgRaised2 : Bk.brandWash,
             ),
-            child: Text(label,
-                style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: on ? t.ink : t.inkMuted)),
-          ),
-        ),
-      );
-    }
-
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: t.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: t.line),
+            BkSpace.hMd,
+            const Expanded(
+              child: Text('Total limit for live bots',
+                  style: BkType.titleSm, maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
+            ),
+            BkSpace.hSm,
+            Flexible(
+              child: Text(
+                cap == null
+                    ? 'Off'
+                    : fiatWithheld
+                        ? '${moneyUsd(cap, sign: false)} limit'
+                        : '${moneyUsd(inUse, sign: false)} / ${moneyUsd(cap, sign: false)}',
+                textAlign: TextAlign.right,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: BkType.amountSm
+                    .copyWith(color: over ? Bk.statusBad : Bk.textSecondary),
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded,
+                size: 20, color: Bk.textTertiary),
+          ]),
+          BkSpace.gapSm,
+          if (cap == null)
+            const Text(
+              'Not set. Tap to cap how much all of your live bots can commit '
+              'between them.',
+              style: BkType.caption,
+            )
+          else if (fiatWithheld)
+            const Text(
+              'Committed is not shown in US dollars — one or more of your live '
+              'bots settles in BLOCK. The limit itself is still enforced '
+              'across all of them.',
+              style: BkType.caption,
+            )
+          else ...[
+            AllocBar(fraction: frac, over: over),
+            BkSpace.gapXs,
+            Text(
+              over
+                  ? 'At the limit — no live bot can commit more until something '
+                      'closes.'
+                  : '${(frac * 100).round()}% of your limit is committed.',
+              style: BkType.caption.copyWith(
+                  color: over ? Bk.statusBad : Bk.textTertiary),
+            ),
+          ],
+        ],
       ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        seg(BotFilter.all, 'All'),
-        seg(BotFilter.paper, 'Paper'),
-        seg(BotFilter.live, 'Live'),
-      ]),
     );
   }
 }
 
-class _BotGridCard extends StatelessWidget {
-  const _BotGridCard({required this.bot, required this.controller, required this.onOpen});
+/// One bot, as a tappable card: what it is, whether it is paper or live, how
+/// much of its cap is working, and how it is doing.
+class _BotCard extends StatelessWidget {
+  const _BotCard({
+    required this.bot,
+    required this.controller,
+    required this.onOpen,
+  });
   final b.Bot bot;
   final BotsController controller;
   final VoidCallback onOpen;
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
     final d = controller.dashboard(bot.id) ?? const {};
-    final pair = bot.pairs().isNotEmpty ? bot.pairs().first : '—';
-    final pnl = ((d['realizedUsd'] as num?) ?? 0) + ((d['unrealizedUsd'] as num?) ?? 0);
+    final pair = bot.pairs().isNotEmpty ? bot.pairs().first : 'AI-chosen pairs';
+    final pnl = ((d['realizedUsd'] as num?) ?? 0) +
+        ((d['unrealizedUsd'] as num?) ?? 0);
     final used = (d['committedUsd'] as num?) ?? 0;
     final cap = bot.allocationUsd;
     final status = (d['status'] as String?) ?? 'paused';
-    final typeLabel = bot.type.isEmpty ? 'Bot' : bot.type[0].toUpperCase() + bot.type.substring(1);
+    final typeLabel = bot.type.isEmpty
+        ? 'Bot'
+        : bot.type[0].toUpperCase() + bot.type.substring(1);
+    final fiatOk = botFiatAllowed(bot);
+    final series = _series(bot);
 
-    return BotCard(
+    return BkCard(
       onTap: onOpen,
-      padding: const EdgeInsets.fromLTRB(16, 15, 16, 14),
+      semanticLabel: '${bot.name}, ${bot.mode == 'live' ? 'live' : 'paper'}',
+      padding: const EdgeInsets.all(BkSpace.lg),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -542,58 +590,82 @@ class _BotGridCard extends StatelessWidget {
                     Text(bot.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.ink)),
-                    const SizedBox(height: 2),
-                    Text(pair, style: mono(t, size: 12, color: t.inkMuted)),
+                        style: BkType.titleSm),
+                    const SizedBox(height: BkSpace.xxs),
+                    Text(pair, style: BkType.mono.copyWith(fontSize: 12)),
                   ],
                 ),
               ),
+              BkSpace.hSm,
               ModeBadge(live: bot.mode == 'live'),
             ],
           ),
-          const SizedBox(height: 10),
+          BkSpace.gapMd,
           Wrap(
-            spacing: 7,
-            runSpacing: 6,
+            spacing: BkSpace.sm,
+            runSpacing: BkSpace.sm,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              BotChip(typeLabel, accent: true),
-              // Secondary mode chip (shared visual contract): a live bot runs
-              // "auto · within cap"; a paper bot is "simulated".
-              BotChip(bot.mode == 'live' ? 'auto · within cap' : 'simulated'),
+              BkBadge(label: typeLabel, tone: BkTone.brand),
               StatusDot(status: status),
             ],
           ),
-          const Spacer(),
+          BkSpace.gapLg,
+          // THE SAME GATE AS THE P&L BLOCK BELOW. `used` is
+          // ucToUsd(committedUc) — a BLOCK→USD valuation for a bot trading a
+          // BLOCK pair — so a card cannot withhold the P&L as "settles in
+          // BLOCK" and then print the committed figure in dollars two rows up.
+          // With no USD figure the bar's fraction has nothing honest to show
+          // either, so it goes with it.
           Row(children: [
-            Text('Allocation', style: TextStyle(fontSize: 12, color: t.inkMuted)),
-            const Spacer(),
-            Text('${moneyUsd(used, sign: false)} / ${moneyUsd(cap, sign: false)}',
-                style: mono(t, size: 12, color: t.ink)),
+            const Expanded(child: Text('Working', style: BkType.labelSm)),
+            BkSpace.hSm,
+            Flexible(
+              child: Text(
+                fiatOk
+                    ? '${moneyUsd(used, sign: false)} of '
+                        '${moneyUsd(cap, sign: false)}'
+                    : 'Not shown in USD — settles in BLOCK',
+                textAlign: TextAlign.right,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: BkType.amountSm,
+              ),
+            ),
           ]),
-          const SizedBox(height: 6),
-          AllocBar(fraction: cap > 0 ? used / cap : 0),
-          const SizedBox(height: 12),
-          Divider(height: 1, color: t.lineSoft),
-          const SizedBox(height: 10),
+          if (fiatOk) ...[
+            BkSpace.gapSm,
+            AllocBar(fraction: cap > 0 ? used / cap : 0),
+          ],
+          BkSpace.gapLg,
+          const BkDivider(),
+          BkSpace.gapMd,
           Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Total P&L', style: TextStyle(fontSize: 12, color: t.inkMuted)),
-                  Text(moneyUsd(pnl),
-                      style: mono(t, size: 15, color: t.pnlColor(pnl), w: FontWeight.w600)),
-                ],
+              Expanded(
+                child: fiatOk
+                    ? usdAmount(pnl, label: 'Profit & loss')
+                    : const Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Profit & loss', style: BkType.labelSm),
+                          SizedBox(height: BkSpace.xxs),
+                          Text('Not shown in USD — settles in BLOCK',
+                              style: BkType.amountSm),
+                        ],
+                      ),
               ),
-              const Spacer(),
-              // Per-card minispark of this bot's realized-P&L curve (its closed
-              // deals, cumulative). Rendered only once there are >=2 points.
-              if (_series(bot).length >= 2)
+              if (fiatOk && series.length >= 2)
                 SizedBox(
-                  width: 72,
-                  child: Sparkline(data: _series(bot), up: pnl >= 0, mini: true, height: 30),
+                  width: 76,
+                  child: BkSparkline(
+                    values: series,
+                    height: 30,
+                    strokeWidth: 1.5,
+                    semanticsLabel: '${bot.name} profit trend, '
+                        '${pnl >= 0 ? 'up' : 'down'} overall',
+                  ),
                 ),
             ],
           ),
@@ -601,50 +673,24 @@ class _BotGridCard extends StatelessWidget {
       ),
     );
   }
-
-  /// This bot's cumulative realized-P&L curve from its own closed deals, in
-  /// close-time order (starts at 0). Empty/short until deals close.
-  List<double> _series(b.Bot bot) {
-    final deals = <Map<String, dynamic>>[];
-    for (final d in (bot.state['closedDeals'] as List? ?? const [])) {
-      if (d is Map) deals.add(d.cast<String, dynamic>());
-    }
-    deals.sort((a, c) => _int0(a['closedAt']).compareTo(_int0(c['closedAt'])));
-    final out = <double>[0];
-    var cum = 0.0;
-    for (final d in deals) {
-      cum += (b.ucToUsd(_big(d['realizedUc'])) ?? 0);
-      out.add(cum);
-    }
-    return out;
-  }
 }
 
-class _EmptyState extends StatelessWidget {
-  const _EmptyState({required this.onCreate});
-  final VoidCallback onCreate;
+/// The Paper / Live (+ All) filter, as the kit's segmented control. Kept as a
+/// named widget because it is the one piece of cockpit chrome other surfaces
+/// (and the widget tests) address directly.
+class BotFilterSeg extends StatelessWidget {
+  const BotFilterSeg({super.key, required this.filter, required this.onFilter});
+  final BotFilter filter;
+  final ValueChanged<BotFilter> onFilter;
+
   @override
-  Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return BotCard(
-      padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 34),
-      child: Column(
-        children: [
-          Icon(Icons.smart_toy_outlined, size: 40, color: t.accent),
-          const SizedBox(height: 14),
-          Text('Create your first bot',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.ink)),
-          const SizedBox(height: 6),
-          Text(
-            'Pick a template, choose a pair, set one amount. Bots start in paper — '
-            'forward-test risk-free before you ever go live.',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 13, color: t.inkMuted, height: 1.5),
-          ),
-          const SizedBox(height: 18),
-          BotButton(label: 'Create a bot', icon: Icons.add, primary: true, onPressed: onCreate),
+  Widget build(BuildContext context) => BkSegmented<BotFilter>(
+        value: filter,
+        onChanged: onFilter,
+        segments: const [
+          BkSegment(value: BotFilter.all, label: 'All'),
+          BkSegment(value: BotFilter.paper, label: 'Paper'),
+          BkSegment(value: BotFilter.live, label: 'Live'),
         ],
-      ),
-    );
-  }
+      );
 }

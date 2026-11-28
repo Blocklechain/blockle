@@ -29,6 +29,11 @@
 // authenticator and an allowlisted destination with a 24h cooling-off period;
 // those are refusals the venue makes, and the app's job is to say so plainly,
 // not to route around them.
+//
+// THE SHELL IS NOT A `BkScaffold` ON PURPOSE: this is the root tab's body, it
+// owns an app bar and a rail, and the kit's page frame is explicitly not for a
+// tab shell. Everything inside it — the badge, the strip, the market picker —
+// is built from `lib/ui/components.dart` and its tokens.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -36,6 +41,9 @@ import 'package:provider/provider.dart';
 import '../state/app_state.dart';
 import '../state/exchange_controller.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/motion.dart';
+import '../ui/tokens.dart';
 import 'exchange/coin_names.dart';
 import 'exchange/exchange_rail.dart';
 import 'exchange/exchange_ui.dart';
@@ -177,15 +185,18 @@ class _ExchangeScreenState extends State<ExchangeScreen>
           appBar: AppBar(
             title: const Text('Exchange'),
             actions: [
-              IconButton(
+              BkIconButton(
                 tooltip: 'Refresh',
-                icon: const Icon(Icons.refresh),
+                icon: Icons.refresh_rounded,
+                color: Bk.textSecondary,
                 onPressed: () {
                   c.loadMarkets();
                   c.loadAccount();
                   c.loadBadges();
+                  bkSnack(context, 'Refreshing from the venue');
                 },
               ),
+              BkSpace.hXs,
             ],
           ),
           body: LayoutBuilder(
@@ -204,7 +215,8 @@ class _ExchangeScreenState extends State<ExchangeScreen>
                     expanded: expanded,
                     onSelect: (s) => _go(c, s.id),
                   ),
-                  const VerticalDivider(width: 1, thickness: 1, color: Bk.line),
+                  const VerticalDivider(
+                      width: 1, thickness: 1, color: Bk.borderHair),
                   Expanded(
                     // The rail paid for the LEFT inset itself; the content pane
                     // picks up the right and bottom ones. The rail sits outside
@@ -219,7 +231,7 @@ class _ExchangeScreenState extends State<ExchangeScreen>
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           _TopStrip(c: c),
-                          const Divider(height: 1, thickness: 1, color: Bk.line),
+                          const BkDivider(),
                           Expanded(child: _content(c, section)),
                         ],
                       ),
@@ -289,12 +301,16 @@ class _ExchangeScreenState extends State<ExchangeScreen>
 /// The persistent line under the app bar.
 ///
 /// The web keeps Market / Last / Bid / Ask / Spread / Environment / Fees /
-/// identity visible from every screen. At 299pt of content width that is not a
-/// row, so it compresses to one tappable 30pt line: the fail-closed environment
-/// pill, the market, its last price, and the maker/taker figures. Bid and ask
-/// drop out — they are two lines away on TRADE, and the spread is the figure
-/// that actually says whether the book is worth hitting. The signed-in identity
-/// moves to the ACCOUNT rail item, which is where anyone would look for it.
+/// identity visible from every screen. At 329pt of content width that is not a
+/// row, so it compresses to one tappable two-line block: the fail-closed
+/// environment badge, the market, its last traded price in its own quote unit,
+/// and the maker/taker figures. Bid and ask drop out — they are two lines away
+/// on TRADE, and the spread is the figure that actually says whether the book
+/// is worth hitting. The signed-in identity moves to the ACCOUNT rail item,
+/// which is where anyone would look for it.
+///
+/// EVERY FIGURE ON IT IS LABELLED, because "0.0412" beside "0.20%/0.20%" with
+/// no words is two numbers nobody can tell apart at a glance.
 class _TopStrip extends StatelessWidget {
   const _TopStrip({required this.c});
   final ExchangeController c;
@@ -306,66 +322,114 @@ class _TopStrip extends StatelessWidget {
     final m = c.selectedMarket;
     final f = c.fees;
 
-    return InkWell(
+    return BkPressable(
       onTap: () => _switchMarket(context, c),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 7, 12, 7),
-        // EVERY SIZING CHILD IS FLEXIBLE, and every figure can ellipsize.
-        //
-        // This row is drawn on every section of the tab, so one unbounded Text
-        // in it breaks the whole tab at once — and it did: an eight-decimal
-        // price on a BLOCK-quoted market is 17 monospace characters
-        // (BTC-BLOCK's live last is 90123456.78901234), which overflowed a
-        // 390pt phone by 123pt at DEFAULT text size. RenderFlex does not clip
-        // in release, so there was no debug stripe to notice — the trailing
-        // digits of a live price simply ran off the edge.
-        child: Row(children: [
-          ExPill(live ? 'LIVE' : 'TESTNET', tone: live ? ExTone.good : ExTone.warn),
-          const SizedBox(width: 8),
-          if (m == null)
-            const Expanded(
-              child: Text('No market selected',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: Bk.muted)),
-            )
-          else
-            Expanded(
-              child: Row(children: [
-                Flexible(
-                  child: Text(m.pair,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 12.5, fontWeight: FontWeight.w700)),
+      semanticLabel: m == null
+          ? 'No market selected. Tap to choose one.'
+          : 'Market ${m.pair}. Tap to switch market.',
+      pressedScale: 0.995,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: BkSpace.tap),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+              BkSpace.md, BkSpace.sm, BkSpace.sm, BkSpace.sm),
+          // EVERY SIZING CHILD IS FLEXIBLE, and every figure can ellipsize.
+          //
+          // This block is drawn on every section of the tab, so one unbounded
+          // Text in it breaks the whole tab at once — and it did: an
+          // eight-decimal price on a BLOCK-quoted market is 17 monospace
+          // characters (BTC-BLOCK's live last is 90123456.78901234), which
+          // overflowed a 390pt phone by 123pt at DEFAULT text size. RenderFlex
+          // does not clip in release, so there was no debug stripe to notice —
+          // the trailing digits of a live price simply ran off the edge.
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Row(children: [
+                BkBadge(
+                  label: live ? 'LIVE' : 'TESTNET',
+                  tone: live ? BkTone.good : BkTone.warn,
+                  dot: true,
                 ),
-                const SizedBox(width: 8),
-                Flexible(
-                  // The venue's own decimal string, not the parsed double:
-                  // `0.00000012` must not render as `1.2e-7`. See figStr.
-                  child: Text(figStr(m.lastText, m.last),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: kMono.copyWith(fontSize: 12)),
+                BkSpace.hSm,
+                Expanded(
+                  child: Text(
+                    m?.pair ?? 'No market selected',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: m == null ? BkType.bodySm : BkType.titleSm,
+                  ),
                 ),
+                const Icon(Icons.unfold_more_rounded,
+                    size: 18, color: Bk.textTertiary),
               ]),
-            ),
-          if (f != null) ...[
-            const SizedBox(width: 8),
-            Text('${f.makerPct}/${f.takerPct}',
-                style: const TextStyle(fontSize: 11, color: Bk.faint)),
-          ],
-          const SizedBox(width: 4),
-          const Icon(Icons.unfold_more, size: 14, color: Bk.faint),
-        ]),
+              const SizedBox(height: BkSpace.xxs),
+              // THE PRICE GETS THREE FIFTHS AND THE FEE TWO, rather than a
+              // Spacer between them: a Spacer is a tight flex child, so it
+              // would take an equal third of the free space and ellipsize a
+              // live eight-decimal price that would otherwise have fitted.
+              Row(children: [
+                Expanded(
+                  flex: 3,
+                  child: m == null
+                      ? const Text(
+                          'Tap to pick the market you want to trade',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: BkType.caption,
+                        )
+                      : Row(children: [
+                          const Text('Last', style: BkType.labelSm),
+                          BkSpace.hXs,
+                          Flexible(
+                            child: Text(
+                              // The venue's own decimal string, not the parsed
+                              // double: `0.00000012` must not become `1.2e-7`.
+                              figStr(m.lastText, m.last),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: BkType.mono,
+                            ),
+                          ),
+                          BkSpace.hXs,
+                          Text(m.quote.toUpperCase(), style: BkType.ticker),
+                        ]),
+                ),
+                if (f != null) ...[
+                  BkSpace.hSm,
+                  Expanded(
+                    flex: 2,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        const Text('Fee', style: BkType.labelSm),
+                        BkSpace.hXs,
+                        Flexible(
+                          child: Text('${f.makerPct}/${f.takerPct}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: BkType.amountSm
+                                  .copyWith(color: Bk.textTertiary)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ]),
+            ],
+          ),
+        ),
       ),
     );
   }
 
   static void _switchMarket(BuildContext context, ExchangeController c) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
+    bkShowSheet<void>(
+      context,
+      title: 'Switch market',
+      subtitle: 'Prices are in each market\'s own quote currency.',
+      scrollable: false,
       builder: (ctx) => _MarketSwitcher(c: c),
     );
   }
@@ -404,54 +468,80 @@ class _MarketSwitcherState extends State<_MarketSwitcher> {
           coinName(m.base).toUpperCase().contains(needle);
     }).toList();
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
-      child: SizedBox(
-        height: MediaQuery.of(context).size.height * 0.7,
-        child: Column(children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-            child: TextField(
-              controller: _q,
-              autofocus: false,
-              textCapitalization: TextCapitalization.characters,
-              onChanged: (_) => setState(() {}),
-              decoration: const InputDecoration(
-                isDense: true,
-                prefixIcon: Icon(Icons.search, size: 20),
-                hintText: 'Pair or coin name',
-              ),
-            ),
-          ),
-          Expanded(
-            child: rows.isEmpty
-                ? const Center(child: Text('No market matches that.'))
-                : ListView.builder(
-                    itemCount: rows.length,
-                    itemBuilder: (ctx, i) {
-                      final m = rows[i];
-                      return ListTile(
-                        title: Text(m.pair),
-                        subtitle: Text(
-                          m.last == null
-                              ? 'no trades yet'
-                              : 'last ${figStr(m.lastText, m.last)} ${m.quote}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: m.id == widget.c.selected
-                            ? const Icon(Icons.check, color: Bk.accent)
-                            : null,
-                        onTap: () {
-                          widget.c.selectMarket(m.id);
-                          Navigator.of(ctx).pop();
-                        },
-                      );
-                    },
-                  ),
-          ),
-        ]),
-      ),
+    return SizedBox(
+      height: MediaQuery.sizeOf(context).height * 0.62,
+      child: Column(children: [
+        BkField(
+          label: 'Find a market',
+          controller: _q,
+          icon: Icons.search_rounded,
+          hintText: 'Pair or coin name',
+          onChanged: (_) => setState(() {}),
+          trailing: _q.text.isEmpty
+              ? null
+              : BkIconButton(
+                  icon: Icons.close_rounded,
+                  tooltip: 'Clear the search',
+                  color: Bk.textSecondary,
+                  onPressed: () => setState(_q.clear),
+                ),
+        ),
+        BkSpace.gapMd,
+        Expanded(
+          child: rows.isEmpty
+              ? BkEmptyState(
+                  icon: Icons.search_off_rounded,
+                  headline: 'No market matches that',
+                  body: 'Try a ticker, or the coin\'s full name.',
+                  actionLabel: 'Clear the search',
+                  onAction: () => setState(_q.clear),
+                )
+              : ListView.builder(
+                  padding: EdgeInsets.zero,
+                  itemCount: rows.length,
+                  itemBuilder: (ctx, i) {
+                    final m = rows[i];
+                    final selected = m.id == widget.c.selected;
+                    return BkTile(
+                      title: m.pair,
+                      subtitle: coinName(m.base),
+                      chevron: false,
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                figStr(m.lastText, m.last),
+                                style: BkType.mono,
+                              ),
+                              const SizedBox(height: BkSpace.xxs),
+                              Text(
+                                m.last == null
+                                    ? 'no trades yet'
+                                    : 'last · ${m.quote}',
+                                style: BkType.caption,
+                              ),
+                            ],
+                          ),
+                          if (selected) ...[
+                            BkSpace.hSm,
+                            const Icon(Icons.check_rounded,
+                                size: 20, color: Bk.brand),
+                          ],
+                        ],
+                      ),
+                      onTap: () {
+                        widget.c.selectMarket(m.id);
+                        Navigator.of(ctx).pop();
+                      },
+                    );
+                  },
+                ),
+        ),
+      ]),
     );
   }
 }

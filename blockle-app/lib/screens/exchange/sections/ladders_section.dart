@@ -15,6 +15,12 @@
 // drop: that word and that glyph are the app's own top-level Blockle Liquidity
 // tab (nav index 6), which is a different product — a fee-funded treasury AMM.
 // Reusing either here would tell the user they were looking at the other one.
+//
+// THE FORM IS THE APP'S FORM: kit fields with the label above (so the label is
+// still readable while a number is being typed), kit steppers with 44pt
+// targets, a kit notice for the break-even warning, and the ladder's own
+// numbers in tabular figures. Closing a ladder is confirmed, because the fills
+// it already took are real trades that closing does not reverse.
 
 import 'dart:async';
 
@@ -24,6 +30,8 @@ import 'package:flutter/services.dart';
 import '../../../services/exchange_client.dart';
 import '../../../state/exchange_controller.dart';
 import '../../../theme.dart';
+import '../../../ui/components.dart';
+import '../../../ui/tokens.dart';
 import '../exchange_ui.dart';
 import 'panel_kit.dart';
 
@@ -52,9 +60,9 @@ class LaddersSection extends StatelessWidget {
         tone: ExTone.warn,
         icon: Icons.warning_amber_rounded,
       ),
-      const SizedBox(height: 16),
+      BkSpace.gapLg,
       _LadderBuilder(c: c),
-      const SizedBox(height: 22),
+      BkSpace.gapXl,
       _LadderPositions(c: c),
     ]);
   }
@@ -139,10 +147,21 @@ class _LadderBuilderState extends State<_LadderBuilder> {
   Widget build(BuildContext context) {
     final markets = widget.c.visibleMarkets;
     if (markets.isEmpty) {
-      return ExCard(
-        tone: widget.c.marketsError == null ? ExTone.plain : ExTone.bad,
-        child: Text(widget.c.marketsError ?? 'No markets are listed yet.'),
-      );
+      return widget.c.marketsError != null
+          ? ExError(
+              what: 'the market list',
+              message: widget.c.marketsError!,
+              onRetry: widget.c.loadMarkets,
+            )
+          : BkEmptyState(
+              compact: true,
+              icon: Icons.storefront_outlined,
+              headline: 'No markets are listed yet.',
+              body: 'A ladder needs a market to rest on. None are listed '
+                  'right now.',
+              actionLabel: 'Try again',
+              onAction: widget.c.loadMarkets,
+            );
     }
     final sel = _market ?? widget.c.selected ?? markets.first.id;
     final m =
@@ -152,14 +171,23 @@ class _LadderBuilderState extends State<_LadderBuilder> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('Build a ladder',
-              style: TextStyle(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 10),
+          const Text('Build a ladder', style: BkType.titleSm),
+          const SizedBox(height: BkSpace.xs),
+          const Text(
+            'One tap places every rung. Nothing is sent until you press the '
+            'button at the bottom.',
+            style: BkType.caption,
+          ),
+          BkSpace.gapLg,
+          const Padding(
+            padding:
+                EdgeInsets.only(left: BkSpace.xs, bottom: BkSpace.sm),
+            child: Text('Market', style: BkType.labelSm),
+          ),
           DropdownButtonFormField<String>(
             isExpanded: true,
             initialValue: m.id,
-            decoration:
-                const InputDecoration(labelText: 'Market', isDense: true),
+            decoration: const InputDecoration(isDense: true),
             items: [
               for (final x in markets)
                 DropdownMenuItem(value: x.id, child: Text(x.pair)),
@@ -170,31 +198,30 @@ class _LadderBuilderState extends State<_LadderBuilder> {
               _requote(v);
             },
           ),
-          const SizedBox(height: 10),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: 'Centre price (${m.quote})',
             controller: _mid,
+            mono: true,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             inputFormatters: [
               FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))
             ],
-            decoration: InputDecoration(
-              labelText: 'Centre price (${m.quote})',
-              isDense: true,
-              helperText: m.lastText == null
-                  // NULL IS NOT ZERO. A market that has never traded has no
-                  // price to suggest, and suggesting one would be an invention.
-                  ? 'This market has never traded, so there is no last price to '
-                      'centre on. Pick one deliberately.'
-                  : 'last ${m.lastText}',
-              helperMaxLines: 3,
-            ),
+            helper: m.lastText == null
+                // NULL IS NOT ZERO. A market that has never traded has no
+                // price to suggest, and suggesting one would be an invention.
+                ? 'This market has never traded, so there is no last price to '
+                    'centre on. Pick one deliberately.'
+                : 'Last traded at ${m.lastText} ${m.quote}.',
             onChanged: (_) => _requote(m.id),
           ),
-          const SizedBox(height: 10),
+          BkSpace.gapLg,
           Row(children: [
             Expanded(
               child: _Stepper(
-                label: 'Spread (bps)',
+                label: 'Spread',
+                suffix: 'bps',
+                help: '100 bps is 1%',
                 value: _spreadBps,
                 min: 1,
                 max: 10000,
@@ -205,10 +232,11 @@ class _LadderBuilderState extends State<_LadderBuilder> {
                 },
               ),
             ),
-            const SizedBox(width: 10),
+            BkSpace.hMd,
             Expanded(
               child: _Stepper(
                 label: 'Rungs',
+                help: 'orders a side',
                 value: _rungs,
                 min: 1,
                 max: 20,
@@ -220,59 +248,84 @@ class _LadderBuilderState extends State<_LadderBuilder> {
               ),
             ),
           ]),
-          const SizedBox(height: 10),
-          TextField(
+          BkSpace.gapLg,
+          // The labels rename themselves to the pair's own assets: "base
+          // capital" means nothing until it says which coin it is.
+          BkField(
+            label: '${m.base} to sell (asks)',
             controller: _base,
+            mono: true,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             inputFormatters: [
               FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))
             ],
-            // The labels rename themselves to the pair's own assets: "base
-            // capital" means nothing until it says which coin it is.
-            decoration: InputDecoration(
-                labelText: '${m.base} to sell (asks)', isDense: true),
+            helper: 'Spread across the rungs above the centre price.',
             onChanged: (_) => _requote(m.id),
           ),
-          const SizedBox(height: 10),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: '${m.quote} to spend (bids)',
             controller: _quote,
+            mono: true,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             inputFormatters: [
               FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))
             ],
-            decoration: InputDecoration(
-                labelText: '${m.quote} to spend (bids)', isDense: true),
+            helper: 'Spread across the rungs below the centre price.',
             onChanged: (_) => _requote(m.id),
           ),
-          const SizedBox(height: 12),
+          BkSpace.gapLg,
           if (_quoteError != null)
             ExAdvice(_quoteError!, tone: ExTone.warn, icon: Icons.info_outline),
           if (_preview != null) _Preview(q: _preview!, market: m),
           if (_preview != null && _preview!.loses) ...[
-            const SizedBox(height: 8),
-            CheckboxListTile(
-              value: _accepted,
-              onChanged: (v) => setState(() => _accepted = v ?? false),
-              controlAffinity: ListTileControlAffinity.leading,
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              title: const Text(
-                'I understand this spread is below break-even and loses money '
-                'on every round trip.',
-                style: TextStyle(fontSize: 12.5, height: 1.35),
+            BkSpace.gapSm,
+            BkCard(
+              tone: BkCardTone.bad,
+              padding: const EdgeInsets.symmetric(horizontal: BkSpace.sm),
+              child: CheckboxListTile(
+                value: _accepted,
+                onChanged: (v) => setState(() => _accepted = v ?? false),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  'I understand this spread is below break-even and loses '
+                  'money on every round trip.',
+                  style: BkType.bodySm.copyWith(color: Bk.textPrimary),
+                ),
               ),
             ),
           ],
           if (_error != null) ...[
-            const SizedBox(height: 10),
+            BkSpace.gapMd,
             ExAdvice(_error!, tone: ExTone.bad, icon: Icons.error_outline),
           ],
           if (_notice != null) ...[
-            const SizedBox(height: 10),
+            BkSpace.gapMd,
             ExAdvice(_notice!,
                 tone: ExTone.good, icon: Icons.check_circle_outline),
           ],
-          const SizedBox(height: 12),
+          BkSpace.gapLg,
+          if (_preview == null)
+            const Padding(
+              padding: EdgeInsets.only(bottom: BkSpace.sm),
+              child: Text(
+                'Enter a centre price to price the ladder first.',
+                style: BkType.caption,
+              ),
+            )
+          else if (_preview!.loses && !_accepted)
+            const Padding(
+              padding: EdgeInsets.only(bottom: BkSpace.sm),
+              child: Text(
+                'Tick the box above to place a ladder the venue prices as '
+                'below break-even.',
+                style: BkType.caption,
+              ),
+            ),
+          // KEPT AS A FilledButton: the app theme gives it the primary
+          // button's exact fill, height, radius and label weight, and this is
+          // the control the ladder review harness asserts by type.
           FilledButton(
             onPressed:
                 _busy || _preview == null || (_preview!.loses && !_accepted)
@@ -329,28 +382,38 @@ class _Preview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(11),
-      decoration: BoxDecoration(
-        color: Bk.bg2,
-        borderRadius: BorderRadius.circular(Bk.rSm),
-        border: Border.all(color: q.loses ? Bk.bad : Bk.line),
-      ),
+    return BkCard(
+      tone: q.loses ? BkCardTone.bad : BkCardTone.sunken,
+      padding: const EdgeInsets.all(BkSpace.md),
+      radius: BkRadius.sm,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          ExField('Bids', ExText('${q.bidCount}')),
-          ExField('Asks', ExText('${q.askCount}')),
-          ExField('${market.base} committed', ExText(q.baseNeeded)),
-          ExField('${market.quote} committed', ExText(q.quoteNeeded)),
-          ExField('Break-even', ExText('${q.breakEvenBps} bps')),
+          Row(children: [
+            const Expanded(
+              child: Text('What this ladder commits', style: BkType.labelSm),
+            ),
+            if (q.loses) const ExPill('BELOW BREAK-EVEN', tone: ExTone.bad),
+          ]),
+          const SizedBox(height: BkSpace.sm),
+          // The same label/value row the rest of the tab uses, so this card
+          // reads as part of the pane it sits in.
+          BkKeyValue(label: 'Bids', value: ExText('${q.bidCount}')),
+          BkKeyValue(label: 'Asks', value: ExText('${q.askCount}')),
+          BkKeyValue(
+              label: '${market.base} committed', value: ExText(q.baseNeeded)),
+          BkKeyValue(
+              label: '${market.quote} committed', value: ExText(q.quoteNeeded)),
+          BkKeyValue(
+              label: 'Break-even', value: ExText('${q.breakEvenBps} bps')),
           if (q.note.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text(q.note,
-                style: TextStyle(
-                    fontSize: 12,
-                    height: 1.35,
-                    color: q.loses ? Bk.bad : Bk.muted)),
+            const SizedBox(height: BkSpace.sm),
+            Text(
+              q.note,
+              style: q.loses
+                  ? BkType.bodySm.copyWith(color: Bk.statusBad)
+                  : BkType.bodySm,
+            ),
           ],
         ],
       ),
@@ -358,6 +421,8 @@ class _Preview extends StatelessWidget {
   }
 }
 
+/// A number you nudge. Both targets are a full 44pt — a stepper you have to
+/// aim at is a stepper people fight.
 class _Stepper extends StatelessWidget {
   const _Stepper({
     required this.label,
@@ -366,6 +431,8 @@ class _Stepper extends StatelessWidget {
     required this.max,
     required this.step,
     required this.onChanged,
+    this.suffix,
+    this.help,
   });
   final String label;
   final int value;
@@ -374,42 +441,59 @@ class _Stepper extends StatelessWidget {
   final int step;
   final ValueChanged<int> onChanged;
 
+  /// The unit, in the label rather than inside the figure.
+  final String? suffix;
+
+  /// One short line saying what the unit means.
+  final String? help;
+
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: Bk.surface2,
-        borderRadius: BorderRadius.circular(Bk.rMd),
-        border: Border.all(color: Bk.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: const TextStyle(fontSize: 11.5, color: Bk.muted)),
-          Row(children: [
-            IconButton(
-              visualDensity: VisualDensity.compact,
-              icon: const Icon(Icons.remove, size: 16),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: BkSpace.xs, bottom: BkSpace.sm),
+          child: Text(
+            suffix == null ? label : '$label ($suffix)',
+            style: BkType.labelSm,
+          ),
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: Bk.bgRaised2,
+            borderRadius: BkRadius.brMd,
+            border: Border.all(color: Bk.borderStrong),
+          ),
+          child: Row(children: [
+            BkIconButton(
+              icon: Icons.remove_rounded,
+              tooltip: 'Less $label',
+              color: Bk.textSecondary,
               onPressed: value <= min
                   ? null
                   : () => onChanged((value - step).clamp(min, max)),
             ),
             Expanded(
               child: Text('$value',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontWeight: FontWeight.w700)),
+                  textAlign: TextAlign.center, style: BkType.amount),
             ),
-            IconButton(
-              visualDensity: VisualDensity.compact,
-              icon: const Icon(Icons.add, size: 16),
+            BkIconButton(
+              icon: Icons.add_rounded,
+              tooltip: 'More $label',
+              color: Bk.textSecondary,
               onPressed: value >= max
                   ? null
                   : () => onChanged((value + step).clamp(min, max)),
             ),
           ]),
-        ],
-      ),
+        ),
+        if (help != null)
+          Padding(
+            padding: const EdgeInsets.only(left: BkSpace.xs, top: BkSpace.xs),
+            child: Text(help!, style: BkType.caption),
+          ),
+      ],
     );
   }
 }
@@ -435,12 +519,15 @@ class _LadderPositions extends StatelessWidget {
                   ? 'None placed.'
                   : '$open open of ${rows.length}.',
             ),
-            ExDataRows(
-              empty: 'None placed.',
+            ExRows(
+              emptyHeadline: 'None placed.',
+              emptyBody: 'A ladder you place appears here with its spread, '
+                  'what is still resting and what has filled.',
               rows: [
                 for (final p in rows)
-                  ExDataRow(
+                  ExRow(
                     title: p.market,
+                    closed: !p.open,
                     subtitle: '${p.rungs} rungs · centre ${fig(p.mid)}'
                         ' · ${exWhen(p.createdAt)}',
                     fields: [
@@ -452,9 +539,10 @@ class _LadderPositions extends StatelessWidget {
                       ('Filled', ExNum(p.filled)),
                     ],
                     trailing: p.open
-                        ? IconButton(
-                            tooltip: 'Close',
-                            icon: const Icon(Icons.close, size: 18),
+                        ? BkIconButton(
+                            icon: Icons.close_rounded,
+                            tooltip: 'Close this ladder',
+                            destructive: true,
                             onPressed: () => _close(context, p, reload),
                           )
                         : ExPill(p.state),
@@ -467,27 +555,46 @@ class _LadderPositions extends StatelessWidget {
     );
   }
 
+  /// CLOSING IS CONFIRMED, because it is two different things at once: the
+  /// resting orders are cancelled, and the rungs that already filled are real
+  /// trades that closing does not reverse.
   Future<void> _close(BuildContext context, LadderPosition p,
       Future<void> Function() reload) async {
+    final ok = await bkConfirmDestructive(
+      context,
+      title: 'Close this ladder?',
+      message: 'Every order of this ladder still resting on ${p.market} is '
+          'cancelled.',
+      consequence: 'Rungs that have already filled were real trades. Closing '
+          'the ladder does not reverse them.',
+      confirmLabel: 'Close the ladder',
+      cancelLabel: 'Leave it resting',
+    );
+    if (!ok || !context.mounted) return;
     try {
       final r = await c.client.closeLadder(p.id);
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(
-          'Cancelled ${r.cancelled} resting order'
-          '${r.cancelled == 1 ? '' : 's'}.'
-          // NAMED, NOT HIDDEN: a ladder that did its job is mostly filled, and
-          // those fills were real trades that are not reversed by closing it.
-          '${r.alreadyFilledOrGone == 0 ? '' : ' ${r.alreadyFilledOrGone} rung${r.alreadyFilledOrGone == 1 ? '' : 's'} had already filled or gone — those were real trades and are not reversed.'}',
-        ),
-      ));
+      bkSnack(
+        context,
+        'Cancelled ${r.cancelled} resting order'
+        '${r.cancelled == 1 ? '' : 's'}.',
+        tone: BkTone.good,
+        // NAMED, NOT HIDDEN: a ladder that did its job is mostly filled, and
+        // those fills were real trades that are not reversed by closing it.
+        fix: r.alreadyFilledOrGone == 0
+            ? null
+            : '${r.alreadyFilledOrGone} rung'
+                '${r.alreadyFilledOrGone == 1 ? '' : 's'} had already filled '
+                'or gone — those were real trades and are not reversed.',
+      );
       await reload();
       await c.loadAccount();
       await c.loadBadges();
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not close: ${exSay(e)}')));
+      bkSnack(context, 'Could not close: ${exSay(e)}',
+          tone: BkTone.bad,
+          fix: 'The ladder is unchanged — its orders are still resting.');
     }
   }
 }

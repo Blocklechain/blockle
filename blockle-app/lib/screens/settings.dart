@@ -6,12 +6,18 @@ import '../state/app_state.dart';
 import '../services/local_notifications.dart';
 import '../state/multichain_controller.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/tokens.dart';
 import 'drip_screen.dart';
 import 'onboarding.dart';
 import 'wallet_export_screen.dart';
 import '../state/dev_settings.dart';
 import 'developer_screen.dart';
 
+/// Settings: the wallets on this device first (that is where the keys live),
+/// then security and backup, then everything else. Every group is a
+/// [BkTileGroup] so the page reads as a few decisions instead of two dozen
+/// loose rows.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
   @override
@@ -20,6 +26,8 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   List<WalletInfo> _wallets = [];
+  bool _loading = true;
+  String? _walletsError;
 
   @override
   void initState() {
@@ -27,272 +35,346 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _load();
   }
 
+  /// Reads the wallet list. Called once from [initState] and again by
+  /// pull-to-refresh; the skeleton only shows on the FIRST pass, because the
+  /// refresh control is its own progress indicator.
   Future<void> _load() async {
-    final w = await context.read<AppState>().store.list();
-    if (mounted) setState(() => _wallets = w);
+    // `read` (never `watch`) so this is safe to call from initState.
+    final store = context.read<AppState>().store;
+    try {
+      final w = await store.list();
+      if (!mounted) return;
+      setState(() {
+        _wallets = w;
+        _walletsError = null;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _walletsError = '$e';
+        _loading = false;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
-    return SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
+    final mc = context.watch<MultichainController>();
+    final dev = context.watch<DevSettings>();
+
+    return BkScaffold(
+      title: 'Settings',
+      subtitle: 'Your wallets, your keys, and how this app behaves.',
+      scrollable: true,
+      onRefresh: _load,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text('Settings', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
-          const SizedBox(height: 18),
-          _section('Blockle account'),
-          _accountTile(context.watch<MultichainController>()),
-          const SizedBox(height: 10),
-          Container(
-            decoration: BoxDecoration(
-              color: Bk.surface,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Bk.border),
-            ),
-            child: ListTile(
-              leading: const Icon(Icons.water_drop_outlined, color: Bk.accent2),
-              title: const Text('Blockle Drip', style: TextStyle(fontWeight: FontWeight.w600)),
-              subtitle: const Text('Claim free BLOCK every 24 hours',
-                  style: TextStyle(color: Bk.muted, fontSize: 12)),
-              trailing: const Icon(Icons.chevron_right, color: Bk.muted),
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => const DripScreen()),
-              ),
-            ),
+          // ---- wallets -------------------------------------------------
+          const BkSectionHeader(
+            title: 'Wallets on this device',
+            subtitle: 'The active wallet is the one that signs.',
+            padding: EdgeInsets.only(bottom: BkSpace.sm),
           ),
-          const SizedBox(height: 10),
-          Container(
-            decoration: BoxDecoration(
-              color: Bk.surface,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Bk.border),
-            ),
-            // A Row (not ListTile.trailing) so the button keeps its natural width —
-            // in a ListTile the trailing slot gets squeezed by the title/subtitle
-            // and "Allow" wrapped one character per line on narrow screens.
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              child: Row(
-                children: [
-                  const Icon(Icons.notifications_active_outlined, color: Bk.accent),
-                  const SizedBox(width: 16),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('Bot notifications',
-                            style: TextStyle(fontWeight: FontWeight.w600)),
-                        SizedBox(height: 2),
-                        Text('Get a banner when your trading bots act',
-                            style: TextStyle(color: Bk.muted, fontSize: 12)),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  FilledButton(
-                    // Override the theme's Size.fromHeight(52) (== Size(infinity, 52)):
-                    // its infinite MINIMUM width is what collapsed "Allow" to one
-                    // character per line when the button wasn't in a full-width slot.
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Bk.accent,
-                      minimumSize: const Size(72, 44),
-                      padding: const EdgeInsets.symmetric(horizontal: 18),
-                    ),
-                    onPressed: () async {
-                      final messenger = ScaffoldMessenger.of(context);
-                      final ok = await LocalNotifications.instance.requestPermission();
-                      messenger.showSnackBar(SnackBar(
-                          content: Text(ok
-                              ? 'Notifications enabled — your bots will keep you posted.'
-                              : 'Not allowed — enable notifications for Blockle in system settings.')));
-                    },
-                    child: const Text('Allow', maxLines: 1, softWrap: false),
-                  ),
-                ],
+          if (_walletsError != null)
+            BkErrorBanner(
+              message: "Couldn't read the wallets on this device",
+              fix: 'Pull down to try again. Nothing was changed.',
+              detail: _walletsError,
+              onRetry: _load,
+            )
+          else if (_loading)
+            BkCard(padding: EdgeInsets.zero, child: BkSkeleton.tiles(count: 2))
+          else if (_wallets.isEmpty)
+            const BkCard(
+              padding: EdgeInsets.zero,
+              child: BkEmptyState(
+                compact: true,
+                iconName: 'key',
+                headline: 'No wallets yet',
+                body: 'Create one, or import a wallet file you backed up '
+                    'elsewhere.',
               ),
+            )
+          else
+            BkTileGroup(
+              children: [for (final w in _wallets) _walletTile(app, w)],
             ),
-          ),
-          const SizedBox(height: 22),
-          _section('Wallets'),
-          ..._wallets.map((w) => _walletTile(app, w)),
-          const SizedBox(height: 8),
+          BkSpace.gapMd,
           Row(
             children: [
               Expanded(
-                child: OutlinedButton(
-                  onPressed: () => Navigator.push(context,
-                          MaterialPageRoute(builder: (_) => const CreateWalletScreen()))
+                child: BkButton.secondary(
+                  label: 'New wallet',
+                  icon: Icons.add_rounded,
+                  size: BkButtonSize.compact,
+                  onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => const CreateWalletScreen()))
                       .then((_) => _load()),
-                  child: const Text('New'),
                 ),
               ),
-              const SizedBox(width: 10),
+              BkSpace.hSm,
               Expanded(
-                child: OutlinedButton(
-                  onPressed: () => Navigator.push(context,
-                          MaterialPageRoute(builder: (_) => const ImportWalletScreen()))
+                child: BkButton.secondary(
+                  label: 'Import',
+                  icon: Icons.file_download_outlined,
+                  size: BkButtonSize.compact,
+                  onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => const ImportWalletScreen()))
                       .then((_) => _load()),
-                  child: const Text('Import'),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 22),
-          _section('Connected apps'),
-          if (app.connectedOrigins.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 6),
-              child: Text('No sites connected.', style: TextStyle(color: Bk.muted, fontSize: 13)),
-            ),
-          ...app.connectedOrigins.map((o) => Card(
-                child: ListTile(
-                  title: Text(o, style: kMono.copyWith(fontSize: 13)),
-                  trailing: TextButton(
-                    onPressed: () => app.revokeSite(o),
-                    child: const Text('Disconnect', style: TextStyle(color: Bk.bad)),
-                  ),
-                ),
-              )),
-          const SizedBox(height: 22),
-          _section('Security'),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.lock_outline, color: Bk.muted),
-              title: const Text('Lock wallet'),
-              onTap: () {
-                app.store.lock();
-                app.refresh();
-              },
-            ),
-          ),
-          const SizedBox(height: 22),
-          _section('Export'),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.vpn_key_outlined, color: Bk.bad),
-              title: const Text('Export wallet secrets & keys'),
-              subtitle: const Text(
-                  'Recovery phrase, per-chain keys & BTC/LTC/DOGE dump — behind the security gate',
-                  style: TextStyle(color: Bk.muted, fontSize: 12)),
-              trailing: const Icon(Icons.chevron_right, color: Bk.muted),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                    builder: (_) => const ExportSecretsScreen()),
-              ),
-            ),
-          ),
-          const SizedBox(height: 22),
-          _section('Developer'),
-          Card(
-            child: Column(children: [
-              SwitchListTile(
-                dense: true,
-                secondary: const Icon(Icons.code),
-                title: const Text('Developer mode'),
-                subtitle: const Text('Unlock developer tools + per-chain testnets. Off by default.'),
-                value: context.watch<DevSettings>().devMode,
-                onChanged: (v) async {
-                  await context.read<DevSettings>().setDevMode(v);
-                  // Leaving dev mode returns every chain to mainnet (never strand
-                  // a normal user on a testnet).
-                  if (!v && context.mounted) {
-                    await context.read<MultichainController>().clearAllTestnets();
-                  }
+
+          // ---- security + backup ---------------------------------------
+          const BkSectionHeader(title: 'Security & backup'),
+          BkTileGroup(
+            footer: 'A backup is the only way to recover a wallet if this '
+                'phone is lost. Blockle holds no copy of your keys.',
+            children: [
+              BkTile(
+                iconName: 'lock',
+                title: 'Lock wallet now',
+                subtitle: 'Asks for your password again before anything signs',
+                onTap: () {
+                  app.store.lock();
+                  app.refresh();
                 },
               ),
-              if (context.watch<DevSettings>().devMode)
-                ListTile(
-                  dense: true,
-                  leading: const Icon(Icons.terminal),
-                  title: const Text('Developer tools'),
-                  subtitle: const Text('RPC console · testnets · price probe · addresses · liquidity'),
-                  trailing: const Icon(Icons.chevron_right),
+              BkTile(
+                iconName: 'key',
+                title: 'Back up & export keys',
+                subtitle: 'Recovery phrase, per-chain keys, and a BTC/LTC/DOGE '
+                    'wallet.dat — behind the security gate',
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const ExportSecretsScreen()),
+                ),
+              ),
+            ],
+          ),
+
+          // ---- Blockle account -----------------------------------------
+          const BkSectionHeader(
+            title: 'Blockle account',
+            subtitle: 'Optional. It syncs settings, never your keys.',
+          ),
+          _accountSection(mc),
+
+          // ---- free BLOCK ----------------------------------------------
+          const BkSectionHeader(title: 'Free BLOCK'),
+          BkTileGroup(
+            children: [
+              BkTile(
+                iconName: 'gift',
+                title: 'Blockle Drip',
+                subtitle: 'Claim free BLOCK once every 24 hours',
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const DripScreen()),
+                ),
+              ),
+            ],
+          ),
+
+          // ---- notifications -------------------------------------------
+          const BkSectionHeader(title: 'Notifications'),
+          BkTileGroup(
+            children: [
+              BkTile(
+                icon: Icons.notifications_active_outlined,
+                title: 'Bot notifications',
+                subtitle: 'Get a banner when your trading bots act',
+                chevron: false,
+                trailing: BkButton(
+                  label: 'Allow',
+                  variant: BkButtonVariant.secondary,
+                  size: BkButtonSize.compact,
+                  expand: false,
+                  onPressed: _askNotifications,
+                ),
+              ),
+            ],
+          ),
+
+          // ---- connected apps ------------------------------------------
+          const BkSectionHeader(
+            title: 'Connected apps',
+            subtitle: 'Sites allowed to ask this wallet for a signature.',
+          ),
+          if (app.connectedOrigins.isEmpty)
+            const BkCard(
+              padding: EdgeInsets.zero,
+              child: BkEmptyState(
+                compact: true,
+                iconName: 'plug',
+                headline: 'No sites connected',
+                body: 'When you connect a dApp in the in-app browser it will '
+                    'appear here, and you can disconnect it at any time.',
+              ),
+            )
+          else
+            BkTileGroup(
+              children: [
+                for (final o in app.connectedOrigins)
+                  BkTile(
+                    iconName: 'globe',
+                    title: o,
+                    subtitle: 'Can ask you to approve signatures',
+                    chevron: false,
+                    trailing: BkButton(
+                      label: 'Disconnect',
+                      variant: BkButtonVariant.ghost,
+                      size: BkButtonSize.compact,
+                      expand: false,
+                      onPressed: () {
+                        app.revokeSite(o);
+                        bkSnack(context, 'Disconnected $o',
+                            fix: 'It must ask again before it can request a '
+                                'signature.');
+                      },
+                    ),
+                  ),
+              ],
+            ),
+
+          // ---- developer -----------------------------------------------
+          const BkSectionHeader(title: 'Developer'),
+          BkTileGroup(
+            footer: 'Off by default. Leaving developer mode puts every chain '
+                'back on mainnet.',
+            children: [
+              BkTile(
+                icon: Icons.code_rounded,
+                title: 'Developer mode',
+                subtitle: 'Unlocks developer tools and per-chain testnets',
+                chevron: false,
+                onTap: () => _setDevMode(!dev.devMode),
+                trailing: Switch(
+                  value: dev.devMode,
+                  onChanged: _setDevMode,
+                ),
+              ),
+              if (dev.devMode)
+                BkTile(
+                  icon: Icons.terminal_rounded,
+                  title: 'Developer tools',
+                  subtitle: 'RPC console · testnets · price probe · addresses '
+                      '· liquidity',
                   onTap: () => Navigator.of(context).push(
                       MaterialPageRoute(builder: (_) => const DeveloperScreen())),
                 ),
-            ]),
+            ],
           ),
-          _section('About'),
-          Card(
+
+          // ---- about ---------------------------------------------------
+          const BkSectionHeader(title: 'About'),
+          BkCard(
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ListTile(
-                  dense: true,
-                  title: const Text('Network API'),
-                  subtitle: Text(app.chain.apiBase, style: kMono.copyWith(fontSize: 11)),
+                BkKeyValue(
+                  label: 'Network',
+                  hint: 'Where this app reads the BLOCK chain from',
+                  text: app.chain.apiBase,
+                  mono: true,
                 ),
-                const ListTile(
-                  dense: true,
-                  title: Text('Signature scheme'),
-                  subtitle: Text('ML-DSA-44 (FIPS 204) · post-quantum'),
+                const BkDivider(),
+                const BkKeyValue(
+                  label: 'Signatures',
+                  hint: 'How BLOCK transactions are signed',
+                  text: 'ML-DSA-44 (FIPS 204)',
                 ),
-                const ListTile(
-                  dense: true,
-                  title: Text('Blockle'),
-                  subtitle: Text('Non-custodial · keys stay on this device'),
+                const BkDivider(),
+                const BkKeyValue(
+                  label: 'Custody',
+                  hint: 'Who can move your funds',
+                  text: 'You only',
                 ),
               ],
             ),
           ),
+          BkSpace.gapXl,
         ],
       ),
     );
   }
 
-  Widget _accountTile(MultichainController mc) {
+  Future<void> _setDevMode(bool v) async {
+    await context.read<DevSettings>().setDevMode(v);
+    // Leaving dev mode returns every chain to mainnet (never strand a normal
+    // user on a testnet).
+    if (!v && mounted) {
+      await context.read<MultichainController>().clearAllTestnets();
+    }
+  }
+
+  Future<void> _askNotifications() async {
+    final ok = await LocalNotifications.instance.requestPermission();
+    if (!mounted) return;
+    if (ok) {
+      bkSnack(context, 'Notifications are on',
+          tone: BkTone.good, fix: 'Your bots will keep you posted.');
+    } else {
+      bkSnack(context, 'Notifications are still off',
+          tone: BkTone.warn,
+          fix: 'Turn them on for Blockle in your phone’s Settings → '
+              'Notifications.');
+    }
+  }
+
+  // =========================================================================
+  // Blockle account
+  // =========================================================================
+
+  Widget _accountSection(MultichainController mc) {
     final email = mc.agent.copilotEmail;
     if (email == null) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      return BkTileGroup(
+        footer: 'Signing in syncs your plan, copy-trade configs and encrypted '
+            'backup. Your keys never leave this device either way.',
         children: [
-          const Padding(
-            padding: EdgeInsets.only(bottom: 10),
-            child: Text(
-              'Sign in to sync your plan (Blockle Alien / Pro), copy-trade configs, and encrypted backup.',
-              style: TextStyle(color: Bk.muted, fontSize: 13),
-            ),
-          ),
-          FilledButton.icon(
-            onPressed: _accountSignIn,
-            icon: const Icon(Icons.login, size: 18),
-            label: const Text('Sign in to Blockle account'),
+          BkTile(
+            icon: Icons.login_rounded,
+            title: 'Sign in to your Blockle account',
+            subtitle: 'Optional — the wallet works fully without one',
+            onTap: _accountSignIn,
           ),
         ],
       );
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    return BkTileGroup(
       children: [
-        Container(
-          decoration: BoxDecoration(
-            color: Bk.surface,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Bk.border),
-          ),
-          child: ListTile(
-            leading: const Icon(Icons.verified_user_outlined, color: Bk.accent),
-            title: Text(email, style: const TextStyle(fontWeight: FontWeight.w600)),
-            subtitle: const Text('Signed in — every feature is included free',
-                style: TextStyle(color: Bk.muted, fontSize: 12)),
-            trailing: TextButton(
-              onPressed: () {
-                mc.agent.disconnectCopilotAccount();
-                setState(() {});
-              },
-              child: const Text('Sign out', style: TextStyle(color: Bk.bad)),
-            ),
+        BkTile(
+          iconName: 'check-circle',
+          title: email,
+          subtitle: 'Signed in — every feature is included free',
+          chevron: false,
+          trailing: BkButton(
+            label: 'Sign out',
+            variant: BkButtonVariant.ghost,
+            size: BkButtonSize.compact,
+            expand: false,
+            onPressed: () {
+              mc.agent.disconnectCopilotAccount();
+              setState(() {});
+              bkSnack(context, 'Signed out of your Blockle account');
+            },
           ),
         ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton.icon(
-            onPressed: () => _deleteAccount(mc),
-            icon: const Icon(Icons.delete_forever, size: 18, color: Bk.bad),
-            label: const Text('Delete account', style: TextStyle(color: Bk.bad)),
-          ),
+        BkTile(
+          iconName: 'warning',
+          title: 'Delete this account',
+          subtitle: 'Removes the account and its server-side data. Your '
+              'on-device wallet is not touched.',
+          destructive: true,
+          onTap: () => _deleteAccount(mc),
         ),
       ],
     );
@@ -303,207 +385,348 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// the on-device self-custody wallet is NOT touched (it is never stored on the
   /// server — manage it under Wallets).
   Future<void> _deleteAccount(MultichainController mc) async {
-    final pw = TextEditingController();
-    final messenger = ScaffoldMessenger.of(context);
-    bool busy = false;
-    String? err;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dctx) => StatefulBuilder(
-        builder: (dctx, setLocal) => AlertDialog(
-          backgroundColor: Bk.surface,
-          title: const Text('Delete account'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'This permanently deletes your Blockle account and its server-side '
-                'data (profile, sessions, saved bots). This cannot be undone.\n\n'
-                'Your on-device wallet and funds are self-custody and are NOT '
-                'deleted by this — remove them separately under Wallets.',
-                style: TextStyle(color: Bk.muted, fontSize: 13),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: pw,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: 'Confirm your password'),
-              ),
-              if (err != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(err!, style: const TextStyle(color: Bk.bad, fontSize: 12)),
-                ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: busy ? null : () => Navigator.of(dctx).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Bk.bad),
-              onPressed: busy
-                  ? null
-                  : () async {
-                      setLocal(() {
-                        busy = true;
-                        err = null;
-                      });
-                      try {
-                        await mc.agent.deleteCopilotAccount(pw.text);
-                        if (dctx.mounted) Navigator.of(dctx).pop(true);
-                      } catch (e) {
-                        setLocal(() {
-                          busy = false;
-                          err = e.toString().replaceFirst('Exception: ', '');
-                        });
-                      }
-                    },
-              child: const Text('Delete forever'),
-            ),
-          ],
-        ),
-      ),
+    final done = await bkShowSheet<bool>(
+      context,
+      title: 'Delete account',
+      subtitle: 'This cannot be undone.',
+      builder: (_) => _DeleteAccountSheet(mc: mc),
     );
-    if (confirmed == true && mounted) {
+    if (done == true && mounted) {
       setState(() {});
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Your Blockle account was deleted.')),
-      );
+      bkSnack(context, 'Your Blockle account was deleted',
+          tone: BkTone.good,
+          fix: 'Your on-device wallet and funds are untouched.');
     }
   }
 
   Future<void> _accountSignIn() async {
-    final email = TextEditingController();
-    final pw = TextEditingController();
-    final totp = TextEditingController();
     final mc = context.read<MultichainController>();
-    bool busy = false;
-    String? err;
-    await showDialog<void>(
-      context: context,
-      builder: (dctx) => StatefulBuilder(
-        builder: (dctx, setLocal) => AlertDialog(
-          backgroundColor: Bk.surface,
-          title: const Text('Sign in to Blockle account'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: email,
-                autofocus: true,
-                keyboardType: TextInputType.emailAddress,
-                autofillHints: const [AutofillHints.username],
-                decoration: const InputDecoration(labelText: 'Email'),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: pw,
-                obscureText: true,
-                autofillHints: const [AutofillHints.password],
-                decoration: const InputDecoration(labelText: 'Password'),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: totp,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                    labelText: '2FA code (if enabled)'),
-              ),
-              if (err != null) ...[
-                const SizedBox(height: 10),
-                Text(err!, style: const TextStyle(color: Bk.bad, fontSize: 12)),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-                onPressed: busy ? null : () => Navigator.pop(dctx),
-                child: const Text('Cancel')),
-            FilledButton(
-              onPressed: busy
-                  ? null
-                  : () async {
-                      setLocal(() {
-                        busy = true;
-                        err = null;
-                      });
-                      try {
-                        await mc.agent.connectCopilotAccount(
-                          email.text.trim(),
-                          pw.text,
-                          totp: totp.text.trim().isEmpty ? null : totp.text.trim(),
-                        );
-                        if (dctx.mounted) Navigator.pop(dctx);
-                        if (mounted) {
-                          setState(() {});
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Signed in to Blockle account')),
-                          );
-                        }
-                      } catch (e) {
-                        setLocal(() {
-                          busy = false;
-                          err = e.toString().replaceFirst('Exception: ', '');
-                        });
-                      }
-                    },
-              child: busy
-                  ? const SizedBox(
-                      height: 18,
-                      width: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Text('Sign in'),
+    final ok = await bkShowSheet<bool>(
+      context,
+      title: 'Sign in',
+      subtitle: 'Your Blockle account — not your wallet password.',
+      builder: (_) => _SignInSheet(mc: mc),
+    );
+    if (ok == true && mounted) {
+      setState(() {});
+      bkSnack(context, 'Signed in to your Blockle account', tone: BkTone.good);
+    }
+  }
+
+  // =========================================================================
+  // wallet rows
+  // =========================================================================
+
+  Widget _walletTile(AppState app, WalletInfo w) {
+    // One badge, never two: a watch-only wallet CANNOT sign, so that fact has
+    // to survive even when the wallet is the active one.
+    final tag = w.active
+        ? (w.watchOnly ? 'Active · watch-only' : 'Active')
+        : (w.watchOnly ? 'Watch-only' : null);
+    return BkTile(
+      leading: BkIconBadge(
+        icon: w.active
+            ? Icons.radio_button_checked_rounded
+            : Icons.radio_button_unchecked_rounded,
+        color: w.active ? Bk.brand : Bk.textSecondary,
+        fill: w.active ? Bk.brandWash : Bk.bgRaised2,
+      ),
+      title: w.label,
+      subtitle: w.address,
+      chevron: false,
+      // One tap makes a wallet active — it used to take two (menu, then
+      // "Make active"). Everything else is behind the "…" sheet.
+      onTap: w.active
+          ? null
+          : () async {
+              await app.store.select(w.id);
+              app.refresh();
+              await _load();
+              if (mounted) bkSnack(context, '${w.label} is now the active wallet');
+            },
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (tag != null)
+            BkBadge(
+              label: tag,
+              tone: w.active ? BkTone.brand : BkTone.neutral,
+              dot: w.active,
             ),
-          ],
-        ),
+          BkIconButton(
+            icon: Icons.more_horiz_rounded,
+            tooltip: 'More options for ${w.label}',
+            color: Bk.textSecondary,
+            onPressed: () => _walletOptions(app, w),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _section(String t) => Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Text(t.toUpperCase(),
-            style: const TextStyle(
-                color: Bk.muted, fontSize: 12, letterSpacing: 1, fontWeight: FontWeight.w700)),
-      );
-
-  Widget _walletTile(AppState app, WalletInfo w) {
-    return Card(
-      child: ListTile(
-        leading: Icon(w.active ? Icons.radio_button_checked : Icons.radio_button_off,
-            color: w.active ? Bk.accent : Bk.muted),
-        title: Row(
-          children: [
-            Flexible(child: Text(w.label, overflow: TextOverflow.ellipsis)),
-            if (w.watchOnly)
-              const Padding(
-                padding: EdgeInsets.only(left: 8),
-                child: Text('watch', style: TextStyle(color: Bk.muted, fontSize: 11)),
+  Future<void> _walletOptions(AppState app, WalletInfo w) async {
+    await bkShowSheet<void>(
+      context,
+      title: w.label,
+      subtitle: w.watchOnly
+          ? 'Watch-only — it can receive and be viewed, but not sign.'
+          : 'Can sign transactions when unlocked.',
+      builder: (sheetCtx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkCard(
+            tone: BkCardTone.sunken,
+            child: BkKeyValue(label: 'Address', text: w.address, mono: true),
+          ),
+          BkSpace.gapLg,
+          BkTileGroup(
+            children: [
+              if (!w.active)
+                BkTile(
+                  iconName: 'check',
+                  title: 'Make this the active wallet',
+                  subtitle: 'New transactions will be signed by it',
+                  onTap: () async {
+                    Navigator.of(sheetCtx).pop();
+                    await app.store.select(w.id);
+                    app.refresh();
+                    await _load();
+                  },
+                ),
+              BkTile(
+                iconName: 'warning',
+                title: 'Remove from this device',
+                subtitle: 'Deletes its keys from this phone',
+                destructive: true,
+                onTap: () async {
+                  Navigator.of(sheetCtx).pop();
+                  await _removeWallet(app, w);
+                },
               ),
-          ],
-        ),
-        subtitle: Text(w.address, maxLines: 1, overflow: TextOverflow.ellipsis, style: kMono.copyWith(fontSize: 11)),
-        trailing: PopupMenuButton<String>(
-          color: Bk.surface2,
-          onSelected: (v) async {
-            if (v == 'select') {
-              await app.store.select(w.id);
-              app.refresh();
-            } else if (v == 'remove') {
-              await app.store.remove(w.id);
-              await app.syncWalletFlag();
-            }
-            await _load();
-          },
-          itemBuilder: (_) => [
-            if (!w.active) const PopupMenuItem(value: 'select', child: Text('Make active')),
-            const PopupMenuItem(value: 'remove', child: Text('Remove', style: TextStyle(color: Bk.bad))),
-          ],
-        ),
+            ],
+          ),
+          BkSpace.gapSm,
+        ],
       ),
+    );
+  }
+
+  Future<void> _removeWallet(AppState app, WalletInfo w) async {
+    if (!mounted) return;
+    final ok = await bkConfirmDestructive(
+      context,
+      title: 'Remove ${w.label}?',
+      message: 'This deletes the wallet and its keys from this phone.',
+      consequence: w.watchOnly
+          ? 'It only watched an address, so nothing spendable is lost — you '
+              'can add it again any time.'
+          : 'Without a backup file this wallet and anything in it cannot be '
+              'recovered.',
+      confirmLabel: 'Remove wallet',
+      cancelLabel: 'Keep it',
+    );
+    if (!ok) return;
+    await app.store.remove(w.id);
+    await app.syncWalletFlag();
+    await _load();
+    if (mounted) bkSnack(context, 'Removed ${w.label}');
+  }
+}
+
+// ===========================================================================
+// sheets
+// ===========================================================================
+
+/// Sign in to a Blockle account. Keeps its own busy/error state so the sheet's
+/// primary button can show a spinner without rebuilding the page behind it.
+class _SignInSheet extends StatefulWidget {
+  const _SignInSheet({required this.mc});
+  final MultichainController mc;
+  @override
+  State<_SignInSheet> createState() => _SignInSheetState();
+}
+
+class _SignInSheetState extends State<_SignInSheet> {
+  final _email = TextEditingController();
+  final _pw = TextEditingController();
+  final _totp = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _email.dispose();
+    _pw.dispose();
+    _totp.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.mc.agent.connectCopilotAccount(
+        _email.text.trim(),
+        _pw.text,
+        totp: _totp.text.trim().isEmpty ? null : _totp.text.trim(),
+      );
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (e) {
+      setState(() {
+        _busy = false;
+        _error = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ready = _email.text.trim().isNotEmpty && _pw.text.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_error != null) ...[
+          BkErrorBanner(
+            message: "That sign-in didn't go through",
+            fix: 'Check the email and password, then try again.',
+            detail: _error,
+          ),
+          BkSpace.gapLg,
+        ],
+        BkField(
+          label: 'Email',
+          controller: _email,
+          autofocus: true,
+          keyboardType: TextInputType.emailAddress,
+          textInputAction: TextInputAction.next,
+          onChanged: (_) => setState(() {}),
+        ),
+        BkSpace.gapLg,
+        BkField(
+          label: 'Account password',
+          controller: _pw,
+          obscureText: true,
+          textInputAction: TextInputAction.next,
+          helper: 'Not the password that unlocks your wallet.',
+          onChanged: (_) => setState(() {}),
+        ),
+        BkSpace.gapLg,
+        BkField(
+          label: 'Two-factor code',
+          controller: _totp,
+          keyboardType: TextInputType.number,
+          textInputAction: TextInputAction.done,
+          hintText: '000000',
+          mono: true,
+          helper: 'Only if you turned two-factor on for this account.',
+          onSubmitted: (_) {
+            if (ready && !_busy) _submit();
+          },
+        ),
+        BkSpace.gapXl,
+        BkButton.primary(
+          label: 'Sign in',
+          loading: _busy,
+          onPressed: ready && !_busy ? _submit : null,
+          disabledReason: 'Enter your email and account password first.',
+        ),
+        BkSpace.gapSm,
+      ],
+    );
+  }
+}
+
+/// Permanently delete the Blockle account. Re-authenticates with the account
+/// password; the destructive button is the only red thing here and it is
+/// disabled until a password is typed.
+class _DeleteAccountSheet extends StatefulWidget {
+  const _DeleteAccountSheet({required this.mc});
+  final MultichainController mc;
+  @override
+  State<_DeleteAccountSheet> createState() => _DeleteAccountSheetState();
+}
+
+class _DeleteAccountSheetState extends State<_DeleteAccountSheet> {
+  final _pw = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _pw.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.mc.agent.deleteCopilotAccount(_pw.text);
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (e) {
+      setState(() {
+        _busy = false;
+        _error = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_error != null) ...[
+          BkErrorBanner(
+            message: "The account wasn't deleted",
+            fix: 'Check your account password and try again.',
+            detail: _error,
+          ),
+          BkSpace.gapLg,
+        ],
+        const BkNotice(
+          message: 'This deletes your Blockle account and its server-side data '
+              '(profile, sessions, saved bots). It cannot be undone.',
+          tone: BkTone.bad,
+          iconName: 'warning',
+        ),
+        BkSpace.gapMd,
+        const BkNotice(
+          message: 'Your on-device wallet and funds are self-custody and are '
+              'NOT deleted — remove those under Wallets if you want to.',
+          iconName: 'shield',
+        ),
+        BkSpace.gapXl,
+        BkField(
+          label: 'Confirm your account password',
+          controller: _pw,
+          obscureText: true,
+          autofocus: true,
+          textInputAction: TextInputAction.done,
+          onChanged: (_) => setState(() {}),
+          onSubmitted: (_) {
+            if (_pw.text.isNotEmpty && !_busy) _submit();
+          },
+        ),
+        BkSpace.gapXl,
+        BkButton.destructive(
+          label: 'Delete account forever',
+          loading: _busy,
+          onPressed: _pw.text.isNotEmpty && !_busy ? _submit : null,
+          disabledReason: 'Type your account password first.',
+        ),
+        BkSpace.gapSm,
+        // The SAFE option sits bottom-most, where the thumb rests.
+        BkButton.secondary(
+          label: 'Keep my account',
+          onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+        ),
+        BkSpace.gapSm,
+      ],
     );
   }
 }

@@ -110,8 +110,9 @@ final List<Map<String, Object?>> _kMarkets = [
   _mk('TRX', 'USDT', 6, 6, 0, '1', '5'),
   _mk('XRP', 'USDT', 6, 6, 0, '1', '5'),
   _mk('BNB', 'USDT', 18, 6, 0, '0.001', '5', _bnbClosed),
-  // THE MARKET AN EARLIER RULING HID. It is listed, and its price is rendered
-  // strictly in USDT with no dollar sign and no conversion.
+  // WITHHELD BY THE APP: a dollar-stablecoin quote for BLOCK is a BLOCK/USD
+  // price with one extra step, and there is no BLOCK/USD price to show. The
+  // venue lists it; this app does not. See [_kVisibleMarkets].
   _mk('BLOCK', 'USDT', 8, 6, 0, '0.001', '5', null, true),
   _mk('PERBUG', 'USDT', 8, 6, 0, '0.001', '5'),
   _mk('PEP', 'USDT', 8, 6, 0, '10', '5'),
@@ -135,6 +136,17 @@ final List<Map<String, Object?>> _kMarkets = [
   _mk('PEP', 'BLOCK', 8, 8, 0, '10', '0.05', null, true),
   _mk('DINGO', 'BLOCK', 8, 8, 0, '1000', '0.05', null, true),
   _mk('RTM', 'BLOCK', 8, 8, 0, '10', '0.05', null, true),
+];
+
+/// The fixture MINUS what the app withholds.
+///
+/// Every count on the Markets pane is a count of what is on screen, and the
+/// app never lists a BLOCK pair quoted in a dollar stablecoin (BLOCK-USDT,
+/// USDC-BLOCK here) — that price is a USD price for BLOCK. Derived with the
+/// shipped predicate, so the fixture and the rule cannot drift apart.
+final List<Map<String, Object?>> _kVisibleMarkets = [
+  for (final m in _kMarkets)
+    if (!isUsdQuotedBlockMarketId('${m['base']}-${m['quote']}')) m,
 ];
 
 /// The distinct quotes in the fixture, computed the same way the UI must.
@@ -307,12 +319,30 @@ void main() {
 
       // RELATIONAL, not a magic number: the header's count is the payload's
       // length, whatever that length becomes.
-      expect(c.visibleMarkets.length, _kMarkets.length);
-      expect(find.textContaining('${_kMarkets.length} listed'), findsOneWidget);
+      expect(c.visibleMarkets.length, _kVisibleMarkets.length);
+      expect(c.visibleMarkets.length, lessThan(_kMarkets.length),
+          reason: 'the withheld BLOCK/stablecoin pairs must not be listed');
+      // NAMED, not just counted. [_kVisibleMarkets] is derived with the
+      // shipped predicate, so a predicate that stopped recognising one of
+      // these pairs would quietly agree with itself. These two ids are
+      // spelled out so the rule is asserted independently of the code that
+      // implements it.
+      final visibleIds = c.visibleMarkets.map((m) => m.id).toSet();
+      expect(visibleIds, isNot(contains('BLOCK-USDT')),
+          reason: 'a USDT quote for BLOCK is a USD price for BLOCK');
+      expect(visibleIds, isNot(contains('USDC-BLOCK')),
+          reason: 'a USDC base against BLOCK is the same price inverted');
+      expect(visibleIds, contains('BTC-BLOCK'),
+          reason: 'a BLOCK-quoted pair is exactly what IS allowed; '
+              'withholding it too would be the rule misread');
+      expect(find.textContaining('${_kVisibleMarkets.length} listed'),
+          findsOneWidget);
+      // And it says SO, rather than being quietly two markets short.
+      expect(find.textContaining('not shown here'), findsOneWidget);
 
       // And it says how many are shut, from the data rather than from a
       // constant.
-      final shut = _kMarkets.where((m) => m['closed'] != null).length;
+      final shut = _kVisibleMarkets.where((m) => m['closed'] != null).length;
       expect(find.textContaining('$shut closed to new orders'), findsOneWidget);
     });
 
@@ -327,7 +357,7 @@ void main() {
       await _pump(tester, MarketsSection(c: c, onTrade: (_) {}),
           size: const Size(1100, 1600));
 
-      final quotes = _quotesOf(_kMarkets);
+      final quotes = _quotesOf(_kVisibleMarkets);
       expect(quotes.length, greaterThan(2),
           reason: 'a fixture with one or two quotes cannot catch a hardcoded '
               'chip list');
@@ -337,7 +367,7 @@ void main() {
       final chips = tester.widgetList<ChoiceChip>(find.byType(ChoiceChip));
       expect(chips.length, quotes.length + 1);
       for (final q in quotes) {
-        final n = _kMarkets.where((m) => m['quote'] == q).length;
+        final n = _kVisibleMarkets.where((m) => m['quote'] == q).length;
         expect(find.text('$q $n'), findsOneWidget,
             reason: 'no chip for the $q quote');
       }
@@ -978,18 +1008,19 @@ void main() {
 
     testWidgets('A CAVEATED MARKET STILL TAKES ORDERS, with the gap stated',
         (tester) async {
-      // BLOCK-USDT: open, caveated, and listed. The ticket works.
+      // BTC-BLOCK: open, caveated, and listed — a BLOCK quote is fine, it is
+      // a DOLLAR-STABLECOIN quote for BLOCK that is withheld. The ticket works.
       final routes = _routes();
-      routes['GET /public/book/BLOCK-USDT'] = {
+      routes['GET /public/book/BTC-BLOCK'] = {
         'bids': [
-          {'price': '0.041200', 'base': '500'}
+          {'price': '0.04120000', 'base': '500'}
         ],
         'asks': [
-          {'price': '0.042000', 'base': '400'}
+          {'price': '0.04200000', 'base': '400'}
         ],
       };
-      routes['GET /public/trades/BLOCK-USDT'] = <Object>[];
-      final c = await _loaded(tester, routes: routes, select: 'BLOCK-USDT');
+      routes['GET /public/trades/BTC-BLOCK'] = <Object>[];
+      final c = await _loaded(tester, routes: routes, select: 'BTC-BLOCK');
       await _pump(tester, TradeSection(c: c, onPickMarket: () {}));
 
       expect(find.text('KNOWN GAP'), findsOneWidget);

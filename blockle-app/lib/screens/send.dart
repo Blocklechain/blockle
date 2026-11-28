@@ -1,11 +1,33 @@
+// send.dart — the BLOCK / BLOCK-20 send surface.
+//
+// Highest-stakes screen in the wallet, so the layout is ordered the way a
+// person checks a payment: WHO it goes to, HOW MUCH, what the NETWORK FEE is,
+// and what the TOTAL leaving the wallet comes to. Every number carries a label
+// and tabular figures, and the address is shown with both ends readable so it
+// can be verified character by character before anything is signed.
+//
+// The primary action is "Review send" — it opens the shared pre-sign security
+// gate (reviewSend). Nothing is built, signed or broadcast from the footer tap
+// itself, so the easiest tap on the screen is never the irreversible one.
+//
+// PRESENTATION ONLY: the signing path, the amount→base-units conversion, the
+// fee strings and the gate call are untouched. The summary rows below only
+// re-display values this screen already computes. BLOCK amounts never show a
+// fiat value (BkAmount enforces that structurally).
+
 import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../services/open_url.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
-import '../ui/app_icons.dart';
+import '../ui/components.dart';
+import '../ui/motion.dart';
+import '../ui/tokens.dart';
+import 'queue.dart';
 import 'wallet/send_gate.dart';
 
 class SendScreen extends StatefulWidget {
@@ -27,12 +49,44 @@ class _SendScreenState extends State<SendScreen> {
   String? _error;
   String? _ok;
 
+  // Presentation state: validation messages land on the field they belong to,
+  // and a cancelled gate is a notice (nothing went wrong), not an error.
+  String? _toError;
+  String? _amtError;
+  bool _cancelled = false;
+  bool _feeOpen = false;
+
   static const _coin = 100000000;
 
   bool get _isToken => widget.token != null;
   int get _decimals => _isToken ? (widget.token!['decimals'] as int? ?? 0) : 8;
   String get _symbol => _isToken ? (widget.token!['symbol'] as String? ?? 'TOKEN') : 'BLOCK';
   String get _contract => (widget.token!['contract'] ?? widget.token!['address'] ?? '').toString().toLowerCase();
+
+  @override
+  void initState() {
+    super.initState();
+    // Keep the summary and the footer button in step with what is typed.
+    _to.addListener(_onEdit);
+    _amt.addListener(_onEdit);
+    _fee.addListener(_onEdit);
+    _gasLimit.addListener(_onEdit);
+    _gasPrice.addListener(_onEdit);
+  }
+
+  @override
+  void dispose() {
+    _to.dispose();
+    _amt.dispose();
+    _fee.dispose();
+    _gasLimit.dispose();
+    _gasPrice.dispose();
+    super.dispose();
+  }
+
+  void _onEdit() {
+    if (mounted) setState(() {});
+  }
 
   // Exact decimal string -> base units (no float rounding; safe for big amounts).
   String _toBase(String decStr, int decimals) {
@@ -47,20 +101,53 @@ class _SendScreenState extends State<SendScreen> {
     return bi.toString();
   }
 
+  // ---- display-only reads of the values the signer already uses -------------
+
+  double get _amount => double.tryParse(_amt.text.trim().replaceAll(',', '')) ?? 0;
+
+  int get _gasLimitValue {
+    final v = int.tryParse(_gasLimit.text.trim()) ?? 200000;
+    return v < 1 ? 200000 : v;
+  }
+
+  int get _gasPriceValue {
+    final v = int.tryParse(_gasPrice.text.trim()) ?? 10;
+    return v < 1 ? 10 : v;
+  }
+
+  /// The network fee, in BLOCK, exactly as it will be submitted: a token send
+  /// pays gas limit x gas price (in base units); a native send pays the fee
+  /// field directly.
+  double get _feeBlock => _isToken
+      ? (_gasLimitValue * _gasPriceValue) / _coin
+      : (double.tryParse(_fee.text.trim()) ?? 0.001);
+
+  bool get _ready => _to.text.trim().isNotEmpty && _amount > 0 && !_busy;
+
   Future<void> _send() async {
     final app = context.read<AppState>();
     final to = _to.text.trim();
     final amt = double.tryParse(_amt.text.trim().replaceAll(',', ''));
+    setState(() {
+      _toError = null;
+      _amtError = null;
+      _cancelled = false;
+    });
     if (!to.startsWith('block1')) {
-      setState(() => _error = 'Enter a valid block1… address.');
+      BkHaptics.failure();
+      setState(() => _toError =
+          'Blockle addresses start with "block1". Check the address you were given.');
       return;
     }
     if (amt == null || amt <= 0) {
-      setState(() => _error = 'Enter a valid amount.');
+      BkHaptics.failure();
+      setState(() =>
+          _amtError = 'Enter how much $_symbol to send, for example 1.5.');
       return;
     }
     if (!app.store.isUnlocked) {
-      setState(() => _error = 'Wallet is locked — unlock it first.');
+      BkHaptics.failure();
+      setState(() => _error = 'Wallet is locked');
       return;
     }
 
@@ -89,7 +176,7 @@ class _SendScreenState extends State<SendScreen> {
     );
     if (!mounted) return;
     if (!approved) {
-      setState(() => _error = 'Send cancelled — nothing was signed.');
+      setState(() => _cancelled = true);
       return;
     }
 
@@ -117,11 +204,13 @@ class _SendScreenState extends State<SendScreen> {
       final res = await app.chain.submit(raw);
       final txid = (res is Map ? (res['txid'] ?? built['txid']) : built['txid']).toString();
       await app.addPending(txid, _isToken ? 'Send $_symbol' : 'Send');
+      BkHaptics.success();
       setState(() {
         _busy = false;
         _ok = txid;
       });
     } catch (e) {
+      BkHaptics.failure();
       setState(() {
         _busy = false;
         _error = e.toString().replaceFirst('Exception: ', '');
@@ -129,87 +218,368 @@ class _SendScreenState extends State<SendScreen> {
     }
   }
 
+  // ---- build ---------------------------------------------------------------
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text('Send $_symbol')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          if (_isToken)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Text('BLOCK-20 token · the gas fee is paid in BLOCK.',
-                  style: const TextStyle(color: Bk.muted, fontSize: 12)),
+    final sent = _ok;
+    return BkScaffold(
+      title: 'Send $_symbol',
+      subtitle: sent == null
+          ? 'Check the address before you confirm — a sent transfer cannot be reversed.'
+          : 'Your transfer is on its way.',
+      footer: sent == null
+          ? BkButton.primary(
+              label: 'Review send',
+              icon: Icons.north_east_rounded,
+              loading: _busy,
+              onPressed: _ready ? _send : null,
+              disabledReason:
+                  'Enter a recipient address and an amount of $_symbol first.',
+            )
+          : BkButton.primary(
+              label: 'Done',
+              onPressed: () => Navigator.of(context).maybePop(),
             ),
-          TextField(
-            controller: _to,
-            decoration: const InputDecoration(labelText: 'Recipient address', hintText: 'block1…'),
+      scrollable: true,
+      child: sent == null ? _form() : _receipt(sent),
+    );
+  }
+
+  Widget _form() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_error != null) ...[
+          BkErrorBanner(
+            message: _error == 'Wallet is locked'
+                ? 'Your wallet is locked'
+                : "Couldn't send that transfer",
+            fix: _error == 'Wallet is locked'
+                ? 'Go back and unlock your wallet, then try the send again.'
+                : 'Nothing was sent and your coins were not spent. Check your '
+                    'connection and try again.',
+            detail: _error == 'Wallet is locked' ? null : _error,
+            onDismiss: () => setState(() => _error = null),
           ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _amt,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(labelText: 'Amount ($_symbol)', hintText: '0.0'),
+          BkSpace.gapLg,
+        ],
+        if (_cancelled) ...[
+          BkNotice(
+            tone: BkTone.info,
+            icon: Icons.shield_outlined,
+            message: 'Send cancelled at the review step — nothing was signed '
+                'and nothing left your wallet.',
+            onDismiss: () => setState(() => _cancelled = false),
           ),
-          const SizedBox(height: 14),
-          ExpansionTile(
-            tilePadding: EdgeInsets.zero,
-            childrenPadding: EdgeInsets.zero,
-            title: const Text('Advanced · adjust gas / fee', style: TextStyle(color: Bk.muted, fontSize: 13)),
-            children: _isToken
-                ? [
-                    Row(children: [
-                      Expanded(child: TextField(controller: _gasLimit, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Gas limit'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: TextField(controller: _gasPrice, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Gas price'))),
-                    ]),
-                    const Padding(padding: EdgeInsets.only(top: 6), child: Text('Fee = gas limit × gas price (paid in BLOCK).', style: TextStyle(color: Bk.muted, fontSize: 11))),
-                  ]
-                : [
-                    TextField(controller: _fee, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Network fee (BLOCK)')),
-                  ],
+          BkSpace.gapLg,
+        ],
+        if (_isToken) ...[
+          BkNotice(
+            tone: BkTone.info,
+            iconName: 'coin',
+            message:
+                '$_symbol is a BLOCK-20 token. The network fee is paid in BLOCK, '
+                'so keep a little BLOCK in this wallet.',
           ),
-          if (_error != null) ...[
-            const SizedBox(height: 12),
-            Text(_error!, style: const TextStyle(color: Bk.bad)),
-          ],
-          if (_ok != null) ...[
-            const SizedBox(height: 16),
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Bk.good.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Bk.good.withValues(alpha: 0.4)),
+          BkSpace.gapLg,
+        ],
+        BkField(
+          label: 'Recipient address',
+          controller: _to,
+          mono: true,
+          showPaste: true,
+          hintText: 'block1…',
+          autofocus: true,
+          textInputAction: TextInputAction.next,
+          errorText: _toError,
+          helper: _toError == null
+              ? 'Paste the address you were given. Blockle addresses start with "block1".'
+              : null,
+          onChanged: (_) {
+            if (_toError != null) setState(() => _toError = null);
+          },
+        ),
+        if (_to.text.trim().length > 20) ...[
+          BkSpace.gapMd,
+          _AddressCheck(address: _to.text.trim()),
+        ],
+        BkSpace.gapXl,
+        BkField(
+          label: 'Amount',
+          controller: _amt,
+          hintText: '0.0',
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+          errorText: _amtError,
+          helper: _amtError == null ? 'How much $_symbol to send.' : null,
+          trailing: Padding(
+            padding: const EdgeInsets.only(right: BkSpace.md),
+            child: Text(_symbol.toUpperCase(), style: BkType.ticker),
+          ),
+          onChanged: (_) {
+            if (_amtError != null) setState(() => _amtError = null);
+          },
+        ),
+        BkSectionHeader(
+          title: 'Before you confirm',
+          subtitle: 'A sent transfer cannot be undone.',
+          // `trailing:` rather than `actionLabel:` — a BkSectionHeader text
+          // action is a full-width BkButton, which cannot live in a Row.
+          trailing: BkButton.ghost(
+            label: _feeOpen ? 'Done' : 'Change fee',
+            onPressed: () => setState(() => _feeOpen = !_feeOpen),
+          ),
+        ),
+        BkCard(
+          tone: BkCardTone.sunken,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              BkKeyValue(
+                label: 'You send',
+                value: BkAmount.value(
+                  _amount,
+                  symbol: _symbol,
+                  chain: 'block',
+                  decimals: _decimals,
+                  alignEnd: true,
+                ),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(mainAxisSize: MainAxisSize.min, children: [
-                    const Text('Sent', style: TextStyle(color: Bk.good, fontWeight: FontWeight.w700)),
-                    const SizedBox(width: 6),
-                    AppIcons.icon('check', size: 15, color: Bk.good),
-                  ]),
-                  const SizedBox(height: 4),
-                  Text(_ok!, style: kMono.copyWith(fontSize: 11)),
-                  const SizedBox(height: 10),
-                  OutlinedButton.icon(
-                    onPressed: () => openExternal('https://blockle.org/tx/$_ok'),
-                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                    label: const Text('View on explorer'),
-                    style: OutlinedButton.styleFrom(foregroundColor: Bk.good),
+              const BkDivider(),
+              BkKeyValue(
+                label: 'Goes to',
+                hint: 'The recipient address above',
+                text: _to.text.trim().isEmpty
+                    ? '—'
+                    : shortSendAddr(_to.text.trim()),
+                mono: true,
+              ),
+              const BkDivider(),
+              BkKeyValue(
+                label: 'Network fee',
+                hint: _isToken
+                    ? 'Paid in BLOCK, not in $_symbol'
+                    : 'Paid to the miners who include your transfer',
+                value: BkAmount.value(
+                  _feeBlock,
+                  symbol: 'BLOCK',
+                  chain: 'block',
+                  alignEnd: true,
+                ),
+              ),
+              if (_feeOpen) ...[
+                BkSpace.gapSm,
+                if (_isToken)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: BkField(
+                          label: 'Fee limit',
+                          controller: _gasLimit,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly
+                          ],
+                          helper: 'Gas units. 200,000 fits most transfers.',
+                        ),
+                      ),
+                      BkSpace.hMd,
+                      Expanded(
+                        child: BkField(
+                          label: 'Fee per unit',
+                          controller: _gasPrice,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly
+                          ],
+                          helper: 'Gas price. Higher gets included sooner.',
+                        ),
+                      ),
+                    ],
+                  )
+                else
+                  BkField(
+                    label: 'Network fee (BLOCK)',
+                    controller: _fee,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    inputFormatters: [
+                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))
+                    ],
+                    helper: 'Lower is cheaper but can take longer to confirm.',
                   ),
-                ],
-              ),
+                BkSpace.gapSm,
+              ],
+              if (!_isToken) ...[
+                const BkDivider(),
+                BkKeyValue(
+                  label: 'Total leaving your wallet',
+                  hint: 'Amount plus the network fee',
+                  emphasize: true,
+                  value: BkAmount.value(
+                    _amount + _feeBlock,
+                    symbol: 'BLOCK',
+                    chain: 'block',
+                    alignEnd: true,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        BkSpace.gapLg,
+        const Text(
+          'A block takes about ten minutes. Once it is submitted you can follow '
+          'it under Transactions.',
+          style: BkType.caption,
+        ),
+      ],
+    );
+  }
+
+  Widget _receipt(String txid) => SendReceipt(
+        amount: _amount,
+        symbol: _symbol,
+        decimals: _decimals,
+        to: _to.text.trim(),
+        txid: txid,
+      );
+}
+
+/// What a completed send looks like: the amount, who got it, the id, and the
+/// two things a person wants next (follow it, or open it in the explorer).
+///
+/// Extracted so this state can be rendered and checked on its own — it is the
+/// screen a user sees after an irreversible action, and it must never be the
+/// surface that breaks.
+class SendReceipt extends StatelessWidget {
+  const SendReceipt({
+    super.key,
+    required this.amount,
+    required this.symbol,
+    required this.decimals,
+    required this.to,
+    required this.txid,
+  });
+
+  final double amount;
+  final String symbol;
+  final int decimals;
+  final String to;
+  final String txid;
+
+  @override
+  Widget build(BuildContext context) {
+    return BkFadeIn(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const BkBadge(
+                    label: 'Sent', tone: BkTone.good, iconName: 'check'),
+                BkSpace.gapMd,
+                BkAmount.value(
+                  amount,
+                  symbol: symbol,
+                  chain: 'block',
+                  decimals: decimals,
+                  size: BkAmountSize.title,
+                  label: 'You sent',
+                ),
+                BkSpace.gapMd,
+                const BkDivider(),
+                BkKeyValue(
+                  label: 'To',
+                  text: shortSendAddr(to),
+                  mono: true,
+                ),
+                const BkDivider(),
+                BkKeyValue(
+                  label: 'Transaction ID',
+                  hint: 'Tap Explorer to follow it',
+                  text: shortSendAddr(txid),
+                  mono: true,
+                ),
+              ],
             ),
-          ],
-          const SizedBox(height: 22),
-          FilledButton(
-            onPressed: _busy ? null : _send,
-            child: _busy
-                ? const SizedBox(height: 22, width: 22, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Text('Send'),
+          ),
+          BkSpace.gapLg,
+          const BkNotice(
+            tone: BkTone.info,
+            icon: Icons.schedule_rounded,
+            message:
+                'It stays pending until a block includes it — usually about ten '
+                'minutes. You can close this screen; it will still confirm.',
+          ),
+          BkSpace.gapLg,
+          Row(
+            children: [
+              Expanded(
+                child: BkButton.secondary(
+                  label: 'Track it',
+                  icon: Icons.list_alt_rounded,
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const QueueScreen()),
+                  ),
+                ),
+              ),
+              BkSpace.hMd,
+              Expanded(
+                child: BkButton.secondary(
+                  label: 'Explorer',
+                  icon: Icons.open_in_new_rounded,
+                  onPressed: () => openExternal('https://blockle.org/tx/$txid'),
+                ),
+              ),
+            ],
+          ),
+          BkSpace.gapMd,
+          SelectableText(txid, style: BkType.mono),
+        ],
+      ),
+    );
+  }
+}
+
+/// Shows an entered address with BOTH ENDS readable, so a person can verify it
+/// against the one they were given instead of trusting a middle they cannot see.
+class _AddressCheck extends StatelessWidget {
+  const _AddressCheck({required this.address});
+
+  final String address;
+
+  @override
+  Widget build(BuildContext context) {
+    final head = address.substring(0, 12);
+    final tail = address.substring(address.length - 8);
+    final hidden = address.length - 20;
+    return BkCard(
+      tone: BkCardTone.nested,
+      padding: const EdgeInsets.all(BkSpace.md),
+      radius: BkRadius.md,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Does this match the address you were given?',
+              style: BkType.labelSm),
+          BkSpace.gapSm,
+          Text.rich(
+            TextSpan(
+              style: BkType.mono,
+              children: [
+                TextSpan(text: head),
+                TextSpan(
+                  text: hidden > 0 ? ' …$hidden more… ' : '',
+                  style: BkType.mono.copyWith(color: Bk.textTertiary),
+                ),
+                TextSpan(text: tail),
+              ],
+            ),
           ),
         ],
       ),

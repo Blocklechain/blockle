@@ -2,9 +2,13 @@
 //
 // The treasury that every trading bot funds: a 0.05% fee on each bot trade is
 // auto-deposited here as the traded pair's base coin, deepening per-coin reserves
-// ("hot wallets") paired against BLOCK. BLOCK starts at $0.001 with a 50,000-BLOCK
-// seed. Here the user can see the pools grow and SWAP BLOCK ↔ any MoonPay coin
-// against that fee-funded liquidity.
+// ("hot wallets") paired against BLOCK. Here the user can see the pools grow and
+// SWAP BLOCK ↔ any MoonPay coin against that fee-funded liquidity.
+//
+// THE BLOCK RULE ON THIS SURFACE: BLOCK and BLOCK-20 assets are never shown
+// with a fiat value — not a price, not a treasury valuation, not a fill price.
+// Every BLOCK figure here is denominated in BLOCK. Coin-side reserves (USDC,
+// ETH, …) may show USD, and do.
 
 import 'dart:math' as math;
 
@@ -12,56 +16,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../liquidity/liquidity_pool.dart' show SwapQuote;
 import '../multichain/chains/chain_adapter.dart' show AssetRef, Balance, SendRequest;
 import '../state/liquidity_controller.dart';
 import '../services/open_url.dart';
 import '../state/multichain_controller.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/tokens.dart';
 import 'wallet/send_gate.dart';
-
-class LiquidityScreen extends StatelessWidget {
-  const LiquidityScreen({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Blockle Liquidity'),
-        actions: [
-          IconButton(
-            tooltip: 'Refresh prices',
-            icon: const Icon(Icons.refresh),
-            onPressed: () => context.read<LiquidityService>().refreshPrices(),
-          ),
-        ],
-      ),
-      body: Consumer<LiquidityService>(
-        builder: (context, svc, _) {
-          if (!svc.ready) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 40),
-            children: [
-              _Header(svc: svc),
-              const SizedBox(height: 18),
-              _SwapCard(svc: svc),
-              const SizedBox(height: 22),
-              Text('HOT WALLETS',
-                  style: TextStyle(
-                      fontSize: 12, letterSpacing: 0.8, color: Bk.muted, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 4),
-              Text('Fee-funded reserves supplying BLOCK ↔ coin liquidity.',
-                  style: TextStyle(fontSize: 12, color: Bk.faint)),
-              const SizedBox(height: 10),
-              _PoolList(svc: svc),
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
 
 String _fmtUsd(double v) {
   if (v >= 1000) return '\$${v.toStringAsFixed(0)}';
@@ -82,73 +45,6 @@ String _trimAmt(double v) {
   var s = v.toStringAsFixed(8);
   if (s.contains('.')) s = s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
   return s;
-}
-
-class _Header extends StatelessWidget {
-  const _Header({required this.svc});
-  final LiquidityService svc;
-  @override
-  Widget build(BuildContext context) {
-    final price = svc.blockPriceUsd;
-    // Prefer the REAL on-chain custodial balance when the server reports it;
-    // fall back to the accounting treasury figure otherwise.
-    final onchainBal = svc.blockOnchainBalance;
-    final treasury = onchainBal ?? svc.pool.blockTreasury;
-    final treasuryLabel = onchainBal != null ? 'Treasury BLOCK · on-chain' : 'Treasury BLOCK';
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF1B1536), Color(0xFF17172B)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(Bk.rLg),
-        border: Border.all(color: Bk.border),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Text('BLOCK', style: TextStyle(color: Bk.muted, fontSize: 13, fontWeight: FontWeight.w600)),
-          const Spacer(),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(color: Bk.accentGhost, borderRadius: BorderRadius.circular(20)),
-            child: Text('0.05% bot fee → liquidity',
-                style: TextStyle(color: Bk.accent, fontSize: 11, fontWeight: FontWeight.w600)),
-          ),
-        ]),
-        const SizedBox(height: 6),
-        Text('\$${price.toStringAsFixed(price < 0.01 ? 6 : 4)}',
-            style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w800, color: Bk.text)),
-        Text('BLOCK price', style: TextStyle(fontSize: 12, color: Bk.faint)),
-        const SizedBox(height: 16),
-        Row(children: [
-          _stat('Total liquidity', _fmtUsd(svc.tvlUsd)),
-          _stat('Fees collected', _fmtUsd(svc.pool.totalFeesUsd)),
-        ]),
-        const SizedBox(height: 10),
-        Row(children: [
-          _stat(treasuryLabel, _fmtAmt(treasury)),
-          _stat('Source', svc.serverBacked ? 'Server treasury' : 'Local preview'),
-        ]),
-      ]),
-    );
-  }
-
-  Widget _stat(String label, String value) => Expanded(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(label, style: TextStyle(fontSize: 11, color: Bk.faint)),
-          const SizedBox(height: 2),
-          Text(value, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: Bk.text)),
-        ]),
-      );
-}
-
-class _SwapCard extends StatefulWidget {
-  const _SwapCard({required this.svc});
-  final LiquidityService svc;
-  @override
-  State<_SwapCard> createState() => _SwapCardState();
 }
 
 // Which wallet chain holds each swap coin (for the balance read + the payout
@@ -226,7 +122,16 @@ double _gasReserve(String coin) {
   }
 }
 
-class _SwapCardState extends State<_SwapCard> {
+/// Blockle Liquidity: the treasury summary, the swap form (the page's one
+/// primary action, pinned in the footer) and the per-coin hot wallets.
+class LiquidityScreen extends StatefulWidget {
+  const LiquidityScreen({super.key});
+
+  @override
+  State<LiquidityScreen> createState() => _LiquidityScreenState();
+}
+
+class _LiquidityScreenState extends State<LiquidityScreen> {
   final _amt = TextEditingController();
   String _coin = 'USDC';
   bool _blockToCoin = true; // BLOCK -> coin by default
@@ -239,6 +144,7 @@ class _SwapCardState extends State<_SwapCard> {
   // still pays network fees in the native coin, so warn when it's missing.
   double? _nativeGasBal;
   String _nativeSym = '';
+  bool _swapping = false;
 
   @override
   void initState() {
@@ -324,236 +230,202 @@ class _SwapCardState extends State<_SwapCard> {
 
   @override
   Widget build(BuildContext context) {
-    final svc = widget.svc;
+    final svc = context.watch<LiquidityService>();
+    if (!svc.ready) return const _LiquidityLoading();
+
     final amount = double.tryParse(_amt.text.trim()) ?? 0;
     final from = _blockToCoin ? 'BLOCK' : _coin;
     final to = _blockToCoin ? _coin : 'BLOCK';
     final q = amount > 0 ? svc.quote(from, to, amount) : null;
-    final liqUsd = svc.availableLiquidityUsd(_coin);
+    final ready = q != null && q.ok && !_swapping;
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Bk.surface,
-        borderRadius: BorderRadius.circular(Bk.rLg),
-        border: Border.all(color: Bk.border),
+    return BkScaffold.slivers(
+      title: 'Liquidity',
+      subtitle: 'Swap BLOCK against the reserves that bot fees fund.',
+      actions: [
+        BkIconButton(
+          icon: Icons.refresh_rounded,
+          tooltip: 'Refresh coin prices',
+          color: Bk.textSecondary,
+          onPressed: () => svc.refreshPrices(),
+        ),
+      ],
+      onRefresh: () => svc.refreshPrices(),
+      footer: BkButton.primary(
+        label: amount <= 0
+            ? 'Enter an amount'
+            : _blockToCoin
+                ? 'Swap BLOCK for $_coin'
+                : 'Swap $_coin for BLOCK',
+        loading: _swapping,
+        onPressed: ready ? () => _doSwap(svc, from, to, amount) : null,
+        disabledReason: amount <= 0
+            ? 'Type how much $from you want to swap.'
+            : (q?.reason ?? 'This swap cannot be filled right now.'),
       ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          const Text('Swap', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: Bk.text)),
-          const Spacer(),
-          Text('$from → $to', style: TextStyle(color: Bk.muted, fontSize: 13)),
-        ]),
-        const SizedBox(height: 14),
-        // From row
-        Row(children: [
-          Expanded(
-            child: TextField(
-              controller: _amt,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
-              onChanged: (_) => setState(() {}),
-              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: Bk.text),
-              decoration: InputDecoration(
-                hintText: '0.0',
-                hintStyle: TextStyle(color: Bk.faint),
-                filled: true,
-                fillColor: Bk.surface2,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(Bk.rMd), borderSide: BorderSide.none),
+      slivers: [
+        SliverToBoxAdapter(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _TreasuryCard(svc: svc),
+              const BkSectionHeader(
+                title: 'Swap',
+                subtitle: 'Fills against the coin reserve, not an order book.',
               ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          _assetChip(from, selectable: !_blockToCoin),
-        ]),
-        const SizedBox(height: 8),
-        _balanceRow(from),
-        const SizedBox(height: 4),
-        Center(
-          child: IconButton(
-            icon: const Icon(Icons.swap_vert, color: Bk.accent),
-            onPressed: () {
-              setState(() => _blockToCoin = !_blockToCoin);
-              _loadBalance();
-            },
+              BkTileGroup(children: [
+                BkTile(
+                  iconName: 'coin',
+                  title: 'Swap with $_coin',
+                  subtitle: svc.availableLiquidityUsd(_coin) > 0.01
+                      ? '${_fmtUsd(svc.availableLiquidityUsd(_coin))} of $_coin available'
+                      : 'No $_coin liquidity yet — bot fees fund it',
+                  onTap: _pickCoin,
+                ),
+              ]),
+              BkSpace.gapLg,
+              BkCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    BkSegmented<bool>(
+                      label: 'Direction',
+                      value: _blockToCoin,
+                      segments: const [
+                        BkSegment(value: true, label: 'Sell BLOCK'),
+                        BkSegment(value: false, label: 'Buy BLOCK'),
+                      ],
+                      onChanged: (v) {
+                        setState(() => _blockToCoin = v);
+                        _loadBalance();
+                      },
+                    ),
+                    BkSpace.gapLg,
+                    BkField(
+                      label: 'You pay ($from)',
+                      controller: _amt,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))
+                      ],
+                      onChanged: (_) => setState(() {}),
+                      hintText: '0.0',
+                      mono: true,
+                      errorText: (q != null && !q.ok) ? q.reason : null,
+                    ),
+                    BkSpace.gapSm,
+                    _balanceRow(from),
+                    BkSpace.gapLg,
+                    BkKeyValue(
+                      label: 'You receive',
+                      emphasize: true,
+                      value: BkAmount(
+                        amount: (q != null && q.ok) ? _fmtAmt(q.amountOut) : '0',
+                        symbol: to,
+                        chain: _chainForCoin(to),
+                        size: BkAmountSize.title,
+                        alignEnd: true,
+                        approximate: true,
+                        color: (q != null && q.ok) ? null : Bk.textTertiary,
+                      ),
+                    ),
+                    if (q != null && q.ok) ...[
+                      const BkDivider(),
+                      _rateImpactRow(svc, q),
+                    ],
+                    BkSpace.gapMd,
+                    BkNotice(
+                      message: svc.onchainSettlement
+                          ? 'Confirm once and the wallet deposits your $from and '
+                              'the treasury pays out $to on-chain. Nothing moves '
+                              'until you approve the deposit.'
+                          : 'Preview mode — swaps run against the in-wallet '
+                              'treasury model. Reserves are simulated (seeded + '
+                              'fee-funded), not yet on-chain custodial liquidity.',
+                      tone: svc.onchainSettlement ? BkTone.info : BkTone.warn,
+                      icon: svc.onchainSettlement
+                          ? Icons.verified_outlined
+                          : Icons.science_outlined,
+                    ),
+                  ],
+                ),
+              ),
+              const BkSectionHeader(
+                title: 'Hot wallets',
+                subtitle: 'Fee-funded reserves supplying BLOCK ↔ coin liquidity.',
+              ),
+              _PoolList(svc: svc),
+              BkSpace.gapXl,
+            ],
           ),
         ),
-        // To row
-        Row(children: [
-          Expanded(
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
-              decoration: BoxDecoration(color: Bk.surface2, borderRadius: BorderRadius.circular(Bk.rMd)),
-              child: Text(
-                q != null && q.ok ? _fmtAmt(q.amountOut) : '0.0',
-                style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: q != null && q.ok ? Bk.text : Bk.faint),
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          _assetChip(to, selectable: _blockToCoin),
-        ]),
-        const SizedBox(height: 12),
-        Row(children: [
-          Text('$_coin liquidity: ${_fmtUsd(liqUsd)}', style: TextStyle(fontSize: 12, color: Bk.muted)),
-          const Spacer(),
-          Text('1 BLOCK = \$${svc.blockPriceUsd.toStringAsFixed(svc.blockPriceUsd < 0.01 ? 6 : 4)}',
-              style: const TextStyle(fontSize: 12, color: Bk.muted)),
-        ]),
-        if (q != null && q.ok) ...[
-          Builder(builder: (_) {
-            // Effective fill price vs spot — shows the curve moving on this trade.
-            final spot = q.blockPriceUsd;
-            final cu = svc.priceOf(_coin) > 0 ? svc.priceOf(_coin) : 1.0;
-            final eff = _blockToCoin
-                ? (q.amountOut * cu) / q.amountIn // BLOCK→coin: USD out / BLOCK in
-                : (q.amountIn * cu) / q.amountOut; // coin→BLOCK: USD in / BLOCK out
-            final pct = spot > 0 ? (eff / spot - 1) * 100 : 0.0;
-            if (pct.abs() < 0.01) return const SizedBox.shrink();
-            final up = pct > 0;
-            return Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                '${up ? 'Pushes BLOCK price up' : 'Moves BLOCK price down'} '
-                '${pct.abs().toStringAsFixed(pct.abs() >= 1 ? 1 : 2)}% · '
-                'fills at \$${eff.toStringAsFixed(eff < 0.01 ? 6 : 4)}/BLOCK',
-                style: TextStyle(fontSize: 11.5, color: up ? Bk.good : Bk.muted),
-              ),
-            );
-          }),
-        ],
-        if (q != null && !q.ok) ...[
-          const SizedBox(height: 8),
-          Text(q.reason ?? 'Unavailable', style: TextStyle(fontSize: 12, color: Bk.bad)),
-        ],
-        const SizedBox(height: 14),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton(
-            onPressed: (q != null && q.ok) ? () => _doSwap(context, svc, from, to, amount) : null,
-            style: FilledButton.styleFrom(
-              backgroundColor: Bk.accent,
-              padding: const EdgeInsets.symmetric(vertical: 15),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Bk.rMd)),
-            ),
-            child: Text(amount <= 0 ? 'Enter an amount' : 'Swap',
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Text(
-            svc.onchainSettlement
-                ? 'Live — confirm once and the wallet automatically deposits '
-                    '$from and pays out $to on-chain. Nothing moves until you '
-                    'approve the deposit; the payout completes on its own once '
-                    'the deposit confirms.'
-                : 'Preview — swaps run against the in-wallet treasury model. '
-                    'Reserves are simulated (seeded + fee-funded), not yet '
-                    'on-chain custodial liquidity.',
-            style: TextStyle(fontSize: 11, color: Bk.faint, height: 1.35)),
-      ]),
+      ],
     );
   }
 
-  Widget _assetChip(String asset, {required bool selectable}) {
-    if (asset == 'BLOCK' || !selectable) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-        decoration: BoxDecoration(color: Bk.surface3, borderRadius: BorderRadius.circular(Bk.rMd)),
-        child: Text(asset, style: const TextStyle(fontWeight: FontWeight.w700, color: Bk.text)),
+  /// How far this trade moves the BLOCK ↔ coin rate. Shown as a percentage
+  /// only: a BLOCK fill PRICE in dollars is exactly what this app never shows.
+  Widget _rateImpactRow(LiquidityService svc, SwapQuote q) {
+    final spot = q.blockPriceUsd;
+    final cu = svc.priceOf(_coin) > 0 ? svc.priceOf(_coin) : 1.0;
+    final eff = _blockToCoin
+        ? (q.amountOut * cu) / q.amountIn // BLOCK→coin: value out / BLOCK in
+        : (q.amountIn * cu) / q.amountOut; // coin→BLOCK: value in / BLOCK out
+    final pct = spot > 0 ? (eff / spot - 1) * 100 : 0.0;
+    if (pct.abs() < 0.01) {
+      return const BkKeyValue(
+        label: 'Rate impact',
+        hint: 'How much this trade moves the BLOCK rate',
+        text: 'Under 0.01%',
       );
     }
-    return InkWell(
-      onTap: _pickCoin,
-      borderRadius: BorderRadius.circular(Bk.rMd),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-        decoration: BoxDecoration(color: Bk.surface3, borderRadius: BorderRadius.circular(Bk.rMd)),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Text(_coin, style: const TextStyle(fontWeight: FontWeight.w700, color: Bk.text)),
-          const Icon(Icons.expand_more, size: 18, color: Bk.muted),
-        ]),
-      ),
+    final up = pct > 0;
+    return BkKeyValue(
+      label: 'Rate impact',
+      hint: up
+          ? 'This trade pushes the BLOCK rate up'
+          : 'This trade moves the BLOCK rate down',
+      text: '${up ? '+' : '−'}${pct.abs().toStringAsFixed(pct.abs() >= 1 ? 1 : 2)}%',
+      valueColor: up ? Bk.statusGood : Bk.textSecondary,
     );
   }
 
   Future<void> _pickCoin() async {
-    final svc = widget.svc;
+    final svc = context.read<LiquidityService>();
     // Sort the pickable coins by how much liquidity each pool actually has — the
     // deepest first — so the user sees where a swap will fill best.
     final coins = [...kMoonPayCoins]
       ..sort((a, b) => svc.availableLiquidityUsd(b).compareTo(svc.availableLiquidityUsd(a)));
-    final maxLiq = coins.fold<double>(0, (m, c) => svc.availableLiquidityUsd(c) > m ? svc.availableLiquidityUsd(c) : m);
-    final picked = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: Bk.surface,
-      isScrollControlled: true,
-      builder: (_) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(18, 16, 18, 4),
-            child: Align(alignment: Alignment.centerLeft,
-              child: Text('Swap BLOCK for', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: Bk.text))),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
-            child: Align(alignment: Alignment.centerLeft,
-              child: Text('Available liquidity per asset (fee-funded).',
-                  style: TextStyle(fontSize: 12, color: Bk.faint))),
-          ),
-          Flexible(
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                for (final c in coins)
-                  Builder(builder: (_) {
-                    final liqUsd = svc.availableLiquidityUsd(c);
-                    final units = svc.pool.reserves[c] ?? 0;
-                    final has = liqUsd > 0.01;
-                    final frac = maxLiq > 0 ? (liqUsd / maxLiq).clamp(0.0, 1.0) : 0.0;
-                    return ListTile(
-                      onTap: () => Navigator.pop(context, c),
-                      title: Row(children: [
-                        Text(c, style: const TextStyle(color: Bk.text, fontWeight: FontWeight.w700)),
-                        const SizedBox(width: 10),
-                        if (has)
-                          Expanded(
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(3),
-                              child: LinearProgressIndicator(
-                                value: frac, minHeight: 4,
-                                backgroundColor: Bk.surface2,
-                                valueColor: const AlwaysStoppedAnimation(Bk.accent),
-                              ),
-                            ),
-                          )
-                        else
-                          const Spacer(),
-                      ]),
-                      subtitle: Text(
-                        has
-                            ? (svc.onchainBalanceOf(c) != null
-                                ? '${_fmtAmt(units)} $c ledger · ${_fmtAmt(svc.onchainBalanceOf(c)!)} on-chain'
-                                : '${_fmtAmt(units)} $c in pool')
-                            : 'No liquidity yet — bot fees fund it',
-                        style: TextStyle(fontSize: 11.5, color: has ? Bk.muted : Bk.faint),
-                      ),
-                      trailing: Text(has ? _fmtUsd(liqUsd) : '—',
-                          style: TextStyle(color: has ? Bk.text : Bk.faint, fontSize: 13, fontWeight: FontWeight.w700)),
-                    );
-                  }),
-              ],
-            ),
-          ),
-        ]),
+    final picked = await bkShowSheet<String>(
+      context,
+      title: 'Swap with',
+      subtitle: 'Deepest reserves first — a deeper pool fills at a better rate.',
+      builder: (sheetCtx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkTileGroup(children: [
+            for (final c in coins)
+              BkTile(
+                title: c,
+                subtitle: svc.availableLiquidityUsd(c) > 0.01
+                    ? (svc.onchainBalanceOf(c) != null
+                        ? '${_fmtAmt(svc.pool.reserves[c] ?? 0)} $c on the ledger · '
+                            '${_fmtAmt(svc.onchainBalanceOf(c)!)} on-chain'
+                        : '${_fmtAmt(svc.pool.reserves[c] ?? 0)} $c in the pool')
+                    : 'No liquidity yet — bot fees fund it',
+                value: svc.availableLiquidityUsd(c) > 0.01
+                    ? _fmtUsd(svc.availableLiquidityUsd(c))
+                    : '—',
+                valueSub: 'available',
+                onTap: () => Navigator.of(sheetCtx).pop(c),
+              ),
+          ]),
+          BkSpace.gapSm,
+        ],
       ),
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() => _coin = picked);
       if (!_blockToCoin) _loadBalance(); // the coin is the input asset
     }
@@ -564,118 +436,144 @@ class _SwapCardState extends State<_SwapCard> {
     final chainKnown = _chainForCoin(from) != null;
     final bal = _fromBalance;
     final loading = _loadingBal && _balFor != from;
-    final balText = !chainKnown
-        ? '—'
-        : loading
-            ? '…'
-            : bal == null
-                ? '—'
-                : '${_trimAmt(bal)} $from';
     final enabled = (bal ?? 0) > 0;
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [
-        Text('Balance: ', style: TextStyle(fontSize: 12, color: Bk.faint)),
-        Flexible(
-          child: Text(balText,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Bk.text)),
-        ),
-        const Spacer(),
-        for (final p in const [0.25, 0.5, 1.0])
-          Padding(
-            padding: const EdgeInsets.only(left: 6),
-            child: _PctChip(
-              label: p >= 1.0 ? 'MAX' : '${(p * 100).round()}%',
-              onTap: enabled ? () => _fillPct(p) : null,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Text('Your balance', style: BkType.labelSm),
+            BkSpace.hSm,
+            Flexible(
+              child: loading
+                  ? const BkSkeleton(width: 70, height: 12)
+                  : !chainKnown || bal == null
+                      ? const Text('Not in this wallet', style: BkType.bodySm)
+                      : Text(
+                          '${_trimAmt(bal)} $from',
+                          overflow: TextOverflow.ellipsis,
+                          style: BkType.amountSm
+                              .copyWith(color: Bk.textPrimary),
+                        ),
             ),
-          ),
-      ]),
-      if (enabled && !_isTokenCoin(from) && _gasReserve(from) > 0)
-        Padding(
-          padding: const EdgeInsets.only(top: 3),
-          child: Text('MAX keeps ~${_trimAmt(_gasReserve(from))} $from back for gas',
-              style: TextStyle(fontSize: 10.5, color: Bk.faint)),
+          ],
         ),
-      // GAS CHECK: a token swap (USDC/USDT/DAI…) pays its network fee in the
-      // chain's NATIVE coin — warn loudly when the user doesn't hold enough.
-      if (_isTokenCoin(from) &&
-          _balFor == from &&
-          _nativeGasBal != null &&
-          _nativeSym.isNotEmpty &&
-          _nativeGasBal! < _gasReserve(_nativeSym))
-        Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Text(
-            'Not enough $_nativeSym for gas — you hold ${_trimAmt(_nativeGasBal!)} '
-            'but sending $from needs ~${_trimAmt(_gasReserve(_nativeSym))} $_nativeSym '
-            'for the network fee. Top up $_nativeSym first.',
-            style: const TextStyle(fontSize: 11, color: Bk.bad, height: 1.3),
-          ),
+        BkSpace.gapSm,
+        Row(
+          children: [
+            for (final p in const [0.25, 0.5, 1.0])
+              Padding(
+                padding: const EdgeInsets.only(right: BkSpace.sm),
+                child: BkChip(
+                  label: p >= 1.0 ? 'Max' : '${(p * 100).round()}%',
+                  onTap: enabled ? () => _fillPct(p) : null,
+                ),
+              ),
+          ],
         ),
-    ]);
+        if (enabled && !_isTokenCoin(from) && _gasReserve(from) > 0) ...[
+          BkSpace.gapXs,
+          Text(
+            'Max keeps ${_trimAmt(_gasReserve(from))} $from back for the network fee.',
+            style: BkType.caption,
+          ),
+        ],
+        // GAS CHECK: a token swap (USDC/USDT/DAI…) pays its network fee in the
+        // chain's NATIVE coin — warn loudly when the user doesn't hold enough.
+        if (_isTokenCoin(from) &&
+            _balFor == from &&
+            _nativeGasBal != null &&
+            _nativeSym.isNotEmpty &&
+            _nativeGasBal! < _gasReserve(_nativeSym)) ...[
+          BkSpace.gapSm,
+          BkNotice(
+            message: 'Not enough $_nativeSym for the network fee. You hold '
+                '${_trimAmt(_nativeGasBal!)} $_nativeSym but sending $from needs '
+                'about ${_trimAmt(_gasReserve(_nativeSym))}. Top up $_nativeSym first.',
+            tone: BkTone.bad,
+            icon: Icons.local_gas_station_outlined,
+          ),
+        ],
+      ],
+    );
   }
 
-  Future<void> _doSwap(BuildContext context, LiquidityService svc, String from, String to, double amount) async {
-    final messenger = ScaffoldMessenger.of(context);
+  Future<void> _doSwap(
+      LiquidityService svc, String from, String to, double amount) async {
     // On-chain gate live → real settlement: deposit the input asset to the
     // treasury hot wallet, then /settle pays out the output asset.
     if (svc.onchainSettlement) {
       final coin = from == 'BLOCK' ? to : from;
       if (!svc.coinSettlesOnchain(coin)) {
-        messenger.showSnackBar(SnackBar(
-          content: Text('$coin on-chain settlement isn\'t live yet — BLOCK ↔ '
-              '${svc.settleableLabel} settle today.'),
-        ));
+        bkSnack(
+          context,
+          '$coin does not settle on-chain yet',
+          tone: BkTone.warn,
+          fix: 'BLOCK ↔ ${svc.settleableLabel} settle today — pick one of those.',
+        );
         return;
       }
-      await _doOnchainSwap(context, svc, from, to, amount);
+      await _doOnchainSwap(svc, from, to, amount);
       return;
     }
     // Gate off → authoritative accounting preview (no funds move).
+    setState(() => _swapping = true);
     final q = await svc.swap(from, to, amount);
     if (!mounted) return;
+    setState(() => _swapping = false);
     if (q.ok) {
       _amt.clear();
       setState(() {});
-      messenger.showSnackBar(SnackBar(
-        content: Text('Swapped ${_fmtAmt(q.amountIn)} $from → ${_fmtAmt(q.amountOut)} $to'),
-        backgroundColor: Bk.good.withValues(alpha: 0.9),
-      ));
+      bkSnack(
+        context,
+        'Swapped ${_fmtAmt(q.amountIn)} $from for ${_fmtAmt(q.amountOut)} $to',
+        tone: BkTone.good,
+        fix: 'Preview mode — no funds moved on-chain.',
+      );
     } else {
-      messenger.showSnackBar(SnackBar(content: Text(q.reason ?? 'Swap failed')));
+      bkSnack(context, q.reason ?? 'The swap could not be filled',
+          tone: BkTone.bad, fix: 'Try a smaller amount or a deeper pool.');
     }
   }
 
   Future<void> _doOnchainSwap(
-      BuildContext context, LiquidityService svc, String from, String to, double amount) async {
-    final messenger = ScaffoldMessenger.of(context);
+      LiquidityService svc, String from, String to, double amount) async {
     // Where the PAYOUT (the `to` asset) should land = the user's wallet address
     // on the output asset's chain.
     final payoutChain = _chainForCoin(to);
     if (payoutChain == null) {
-      messenger.showSnackBar(SnackBar(content: Text('No wallet address for $to')));
+      bkSnack(context, 'No wallet address for $to',
+          tone: BkTone.bad, fix: 'Pick a coin this wallet holds a chain for.');
       return;
     }
+    setState(() => _swapping = true);
     String? receive;
     try {
       final acct = await context.read<MultichainController>().addressFor(payoutChain);
       receive = acct?.address;
     } catch (_) {}
+    if (!mounted) return;
     if (receive == null || receive.isEmpty) {
-      if (!mounted) return;
-      messenger.showSnackBar(SnackBar(content: Text('Could not derive your $to receive address')));
+      setState(() => _swapping = false);
+      bkSnack(context, 'Could not work out your $to receive address',
+          tone: BkTone.bad,
+          fix: 'Unlock the multi-chain vault in Accounts, then try again.');
       return;
     }
     final receiveAddr = receive;
     final rec = await svc.startOnchainSwap(from, to, amount, receiveAddr);
     if (!mounted) return;
     if (rec == null || rec['ok'] == false || rec['status'] == null) {
-      messenger.showSnackBar(SnackBar(content: Text('${rec?['reason'] ?? rec?['error'] ?? 'Swap unavailable'}')));
+      setState(() => _swapping = false);
+      bkSnack(context, '${rec?['reason'] ?? rec?['error'] ?? 'Swap unavailable'}',
+          tone: BkTone.bad, fix: 'Nothing was sent. Try again in a moment.');
       return;
     }
     final depositAddress = '${rec['depositAddress'] ?? svc.depositAddressFor(from) ?? ''}';
     if (depositAddress.isEmpty) {
-      messenger.showSnackBar(const SnackBar(content: Text('Treasury deposit wallet not ready')));
+      setState(() => _swapping = false);
+      bkSnack(context, 'The treasury deposit wallet is not ready',
+          tone: BkTone.warn, fix: 'Nothing was sent. Try again later.');
       return;
     }
     final id = '${rec['id']}';
@@ -699,9 +597,12 @@ class _SwapCardState extends State<_SwapCard> {
           }
         }
       } catch (_) {}
+      if (!mounted) return;
       if (assetRef == null) {
-        if (!mounted) return;
-        messenger.showSnackBar(SnackBar(content: Text('Could not resolve $from to deposit')));
+        setState(() => _swapping = false);
+        bkSnack(context, 'Could not find $from to deposit',
+            tone: BkTone.bad,
+            fix: 'Refresh your balances in Accounts, then try again.');
         return;
       }
     }
@@ -723,8 +624,10 @@ class _SwapCardState extends State<_SwapCard> {
       resolvedAddress: shortSendAddr(depositAddress),
     );
     if (!mounted) return;
+    setState(() => _swapping = false);
     if (!approved) {
-      messenger.showSnackBar(const SnackBar(content: Text('Swap cancelled — nothing was sent.')));
+      bkSnack(context, 'Swap cancelled — nothing was sent',
+          tone: BkTone.neutral);
       return;
     }
 
@@ -733,10 +636,12 @@ class _SwapCardState extends State<_SwapCard> {
     setState(() {});
     await showModalBottomSheet<void>(
       context: context,
-      backgroundColor: Bk.surface,
       isScrollControlled: true,
       isDismissible: false,
       enableDrag: false,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: Bk.scrim,
       builder: (_) => _AutoSettleSheet(
         svc: svc,
         mc: mc,
@@ -765,32 +670,100 @@ class _SwapCardState extends State<_SwapCard> {
   }
 }
 
-class _PctChip extends StatelessWidget {
-  const _PctChip({required this.label, this.onTap});
-  final String label;
-  final VoidCallback? onTap;
+/// The designed loading state: the shape of the page, before the treasury
+/// answers.
+class _LiquidityLoading extends StatelessWidget {
+  const _LiquidityLoading();
+
+  @override
+  Widget build(BuildContext context) => const BkScaffold(
+        title: 'Liquidity',
+        subtitle: 'Swap BLOCK against the reserves that bot fees fund.',
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            BkCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  BkSkeleton(width: 110, height: 12),
+                  SizedBox(height: BkSpace.md),
+                  BkSkeleton(width: 180, height: 36),
+                  SizedBox(height: BkSpace.lg),
+                  BkSkeleton(height: 12),
+                ],
+              ),
+            ),
+            SizedBox(height: BkSpace.xl),
+            BkCard(padding: EdgeInsets.zero, child: _SkeletonTiles()),
+          ],
+        ),
+      );
+}
+
+/// `BkSkeleton.tiles()` as a const-constructible widget, so the loading page
+/// above can stay a single const tree.
+class _SkeletonTiles extends StatelessWidget {
+  const _SkeletonTiles();
+  @override
+  Widget build(BuildContext context) => BkSkeleton.tiles(count: 3);
+}
+
+/// Treasury summary. The hero figure is the treasury's BLOCK holding — in
+/// BLOCK. Coin-side numbers (fees collected) are USD, which is allowed; the
+/// BLOCK side never is.
+class _TreasuryCard extends StatelessWidget {
+  const _TreasuryCard({required this.svc});
+  final LiquidityService svc;
+
   @override
   Widget build(BuildContext context) {
-    final on = onTap != null;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-        decoration: BoxDecoration(
-          color: on ? Bk.accentGhost : Bk.surface2,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Text(label,
-            style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                color: on ? Bk.accent : Bk.faint)),
+    // Prefer the REAL on-chain custodial balance when the server reports it;
+    // fall back to the accounting treasury figure otherwise.
+    final onchainBal = svc.blockOnchainBalance;
+    final treasury = onchainBal ?? svc.pool.blockTreasury;
+    final pools = svc.pool.reserves.values.where((v) => v > 1e-9).length;
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: BkAmount(
+                  amount: _fmtAmt(treasury),
+                  symbol: 'BLOCK',
+                  chain: 'block',
+                  size: BkAmountSize.hero,
+                  label: onchainBal != null
+                      ? 'Treasury BLOCK · on-chain'
+                      : 'Treasury BLOCK · ledger',
+                ),
+              ),
+              BkSpace.hSm,
+              BkBadge(
+                label: svc.serverBacked ? 'Shared treasury' : 'Local preview',
+                tone: svc.serverBacked ? BkTone.good : BkTone.warn,
+                dot: true,
+              ),
+            ],
+          ),
+          BkSpace.gapLg,
+          BkKeyValue(
+            label: 'Fees collected',
+            hint: 'Every bot trade pays 0.05% into these reserves',
+            text: _fmtUsd(svc.pool.totalFeesUsd),
+          ),
+          const BkDivider(),
+          BkKeyValue(
+            label: 'Coins with reserves',
+            text: '$pools',
+          ),
+        ],
       ),
     );
   }
 }
-
 
 // Fully-automatic on-chain settlement: builds + broadcasts the deposit from the
 // user's wallet (the security gate already cleared), then polls /settle until the
@@ -897,6 +870,7 @@ class _AutoSettleSheetState extends State<_AutoSettleSheet> {
       final st = '${r['status'] ?? ''}';
       if (st == 'settled') {
         await widget.svc.resumePendingSettlements(); // drops it from pending
+        if (!mounted) return;
         setState(() {
           _phase = _Phase.done;
           _payoutTxid = '${r['payoutTxid'] ?? ''}';
@@ -907,11 +881,12 @@ class _AutoSettleSheetState extends State<_AutoSettleSheet> {
         // The payout truly failed (after retries); the server sent the deposit
         // back to the depositing address and reverted the swap.
         await widget.svc.resumePendingSettlements(); // drops it from pending
+        if (!mounted) return;
         setState(() {
           _phase = _Phase.error;
-          _error = 'Payout could not be made — your ${widget.from} deposit was refunded'
+          _error = 'The payout could not be made, so your ${widget.from} deposit was refunded'
               '${r['refundTxid'] != null ? ' (tx ${'${r['refundTxid']}'.length > 18 ? '${r['refundTxid']}'.substring(0, 18) : r['refundTxid']}…)' : ''}. '
-              'Nothing was lost; you can try again.';
+              'Nothing was lost.';
         });
         return;
       }
@@ -927,18 +902,18 @@ class _AutoSettleSheetState extends State<_AutoSettleSheet> {
       // rejected and will be retried) so a stall is never a silent spinner.
       final why = '${r['reason'] ?? r['error'] ?? ''}'.trim();
       setState(() => _status = st == 'paying'
-          ? 'Deposit confirmed — paying out your ${widget.to}… (${i + 1}/$maxTries)'
+          ? 'Deposit confirmed — paying out your ${widget.to}… (${i + 1} of $maxTries)'
           : st == 'refund-pending'
-              ? 'Payout failed — refunding your ${widget.from} deposit… (${i + 1}/$maxTries)${why.isNotEmpty ? ' — $why' : ''}'
-              : 'Confirming deposit… (${i + 1}/$maxTries)${why.isNotEmpty ? ' — $why' : ''}');
+              ? 'Payout failed — refunding your ${widget.from} deposit… (${i + 1} of $maxTries)${why.isNotEmpty ? ' — $why' : ''}'
+              : 'Confirming the deposit… (${i + 1} of $maxTries)${why.isNotEmpty ? ' — $why' : ''}');
       await Future<void>.delayed(const Duration(seconds: 15));
     }
     // Didn't confirm in-window — it stays pending and auto-completes later.
     if (!mounted) return;
     setState(() {
       _phase = _Phase.pending;
-      _status = 'Deposit broadcast. Your ${widget.to} will arrive automatically '
-          'once the deposit confirms — you can close this.';
+      _status = 'Deposit broadcast. Your ${widget.to} arrives automatically once '
+          'the deposit confirms — you can close this.';
     });
   }
 
@@ -949,186 +924,187 @@ class _AutoSettleSheetState extends State<_AutoSettleSheet> {
     final busy = _phase == _Phase.sending || _phase == _Phase.settling;
     // Closeable once the deposit is broadcast — it finishes automatically.
     final canClose = _phase != _Phase.sending;
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 18, 18, 18),
-        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Text(
-                done
-                    ? 'Swap complete'
-                    : err
-                        ? 'Swap failed'
-                        : _phase == _Phase.pending
-                            ? 'Deposit sent'
-                            : 'Swapping…',
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: Bk.text)),
-            const Spacer(),
-            if (canClose)
-              IconButton(icon: const Icon(Icons.close, color: Bk.muted), onPressed: () => Navigator.pop(context)),
-          ]),
-          const SizedBox(height: 2),
-          Text('${_fmtAmt(widget.amountIn)} ${widget.from}  →  ${_fmtAmt(widget.amountOut)} ${widget.to}',
-              style: TextStyle(fontSize: 14, color: Bk.muted, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 18),
-          if (busy) ...[
-            Row(children: [
-              const SizedBox(
-                  height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Bk.accent)),
-              const SizedBox(width: 12),
-              Expanded(child: Text(_status, style: const TextStyle(fontSize: 13.5, color: Bk.text))),
-            ]),
-          ] else if (done) ...[
-            _resultBanner(Bk.good, Icons.check_circle,
-                '${_fmtAmt(widget.amountOut)} ${widget.to} sent to your wallet.'),
+
+    return BkSheet(
+      title: done
+          ? 'Swap complete'
+          : err
+              ? 'Swap failed'
+              : _phase == _Phase.pending
+                  ? 'Deposit sent'
+                  : 'Swapping…',
+      subtitle: '${_fmtAmt(widget.amountIn)} ${widget.from} → '
+          '${_fmtAmt(widget.amountOut)} ${widget.to}',
+      showClose: canClose,
+      actions: busy
+          ? null
+          : BkButton.primary(
+              label: done ? 'Done' : 'Close',
+              onPressed: () => Navigator.of(context).pop(),
+            ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (busy)
+            Row(
+              children: [
+                const SizedBox(
+                  height: 20,
+                  width: 20,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: Bk.brand),
+                ),
+                BkSpace.hMd,
+                Expanded(child: Text(_status, style: BkType.body)),
+              ],
+            )
+          else if (done) ...[
+            BkNotice(
+              message: '${_fmtAmt(widget.amountOut)} ${widget.to} was sent to '
+                  'your wallet.',
+              tone: BkTone.good,
+              icon: Icons.check_circle_outline_rounded,
+            ),
             if ((_payoutTxid ?? '').isNotEmpty) ...[
-              const SizedBox(height: 10),
-              _txRow('Payout transaction', _payoutTxid!, chain: _chainForCoin(widget.to)),
+              BkSpace.gapMd,
+              _TxRow(
+                label: 'Payout transaction',
+                value: _payoutTxid!,
+                chain: _chainForCoin(widget.to),
+              ),
             ],
           ] else if (_phase == _Phase.pending) ...[
-            _resultBanner(Bk.accent, Icons.schedule, _status),
+            BkNotice(
+              message: _status,
+              tone: BkTone.info,
+              icon: Icons.schedule_rounded,
+            ),
             if ((_depositTxid ?? '').isNotEmpty) ...[
-              const SizedBox(height: 10),
-              _txRow('Deposit transaction', _depositTxid!, chain: _chainForCoin(widget.from)),
+              BkSpace.gapMd,
+              _TxRow(
+                label: 'Deposit transaction',
+                value: _depositTxid!,
+                chain: _chainForCoin(widget.from),
+              ),
             ],
           ] else ...[
-            _resultBanner(Bk.bad, Icons.error_outline, _error ?? 'Something went wrong'),
+            BkErrorBanner(
+              message: _error ?? 'Something went wrong',
+              fix: (_depositTxid ?? '').isNotEmpty
+                  ? 'Your deposit was broadcast and still settles automatically '
+                      'once it confirms. Nothing else is needed from you.'
+                  : 'Nothing left your wallet. You can try the swap again.',
+            ),
             if ((_depositTxid ?? '').isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Text('Your deposit ($_depositTxid) was broadcast and will still be '
-                  'settled automatically once it confirms.',
-                  style: TextStyle(fontSize: 11.5, color: Bk.faint, height: 1.35)),
+              BkSpace.gapMd,
+              _TxRow(
+                label: 'Deposit transaction',
+                value: _depositTxid!,
+                chain: _chainForCoin(widget.from),
+              ),
             ],
           ],
-          if (!busy) ...[
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: () => Navigator.pop(context),
-                style: FilledButton.styleFrom(
-                    backgroundColor: Bk.accent,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Bk.rMd))),
-                child: Text(done ? 'Done' : 'Close', style: const TextStyle(fontWeight: FontWeight.w700)),
-              ),
-            ),
-          ],
-        ]),
+          BkSpace.gapSm,
+        ],
       ),
     );
   }
+}
 
-  Widget _resultBanner(Color c, IconData icon, String text) => Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-            color: c.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(Bk.rMd),
-            border: Border.all(color: c.withValues(alpha: 0.4))),
-        child: Row(children: [
-          Icon(icon, color: c),
-          const SizedBox(width: 10),
-          Expanded(child: Text(text, style: const TextStyle(color: Bk.text, fontWeight: FontWeight.w600))),
-        ]),
-      );
+/// A transaction id with the two things a person wants to do with one: copy it,
+/// or open it in an explorer.
+class _TxRow extends StatelessWidget {
+  const _TxRow({required this.label, required this.value, this.chain});
+  final String label;
+  final String value;
+  final String? chain;
 
-  Widget _txRow(String label, String value, {String? chain}) => Container(
-        padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-        decoration: BoxDecoration(color: Bk.surface2, borderRadius: BorderRadius.circular(Bk.rMd)),
-        child: Row(children: [
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(label, style: TextStyle(fontSize: 11, color: Bk.faint)),
-              const SizedBox(height: 2),
-              Text(value, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, color: Bk.text)),
-            ]),
-          ),
-          if (chain != null)
-            IconButton(
-              icon: const Icon(Icons.open_in_new_rounded, size: 18, color: Bk.accent2),
-              tooltip: 'View on explorer',
+  @override
+  Widget build(BuildContext context) => BkCard(
+        tone: BkCardTone.nested,
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.md, BkSpace.sm, BkSpace.xs, BkSpace.sm),
+        radius: BkRadius.md,
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(label, style: BkType.labelSm),
+                  const SizedBox(height: BkSpace.xxs),
+                  Text(value,
+                      overflow: TextOverflow.ellipsis, style: BkType.mono),
+                ],
+              ),
+            ),
+            if (chain != null)
+              BkIconButton(
+                icon: Icons.open_in_new_rounded,
+                tooltip: 'View on explorer',
+                color: Bk.brand,
+                onPressed: () {
+                  final u = context
+                      .read<MultichainController>()
+                      .explorerTxUrl(chain!, value);
+                  if (u != null) openExternal(u);
+                },
+              ),
+            BkIconButton(
+              icon: Icons.copy_rounded,
+              tooltip: 'Copy $label',
+              color: Bk.textSecondary,
               onPressed: () {
-                final u = context.read<MultichainController>().explorerTxUrl(chain, value);
-                if (u != null) openExternal(u);
+                Clipboard.setData(ClipboardData(text: value));
+                bkSnack(context, '$label copied', tone: BkTone.good);
               },
             ),
-          IconButton(
-            icon: const Icon(Icons.copy, size: 18, color: Bk.muted),
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: value));
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('$label copied'), duration: const Duration(seconds: 1)),
-              );
-            },
-          ),
-        ]),
+          ],
+        ),
       );
 }
 
+/// The per-coin hot wallets: what each reserve holds, and whether the real
+/// on-chain balance backs the ledger figure.
 class _PoolList extends StatelessWidget {
   const _PoolList({required this.svc});
   final LiquidityService svc;
+
   @override
   Widget build(BuildContext context) {
     final entries = svc.pool.reserves.entries.where((e) => e.value > 1e-9).toList()
       ..sort((a, b) => svc.availableLiquidityUsd(b.key).compareTo(svc.availableLiquidityUsd(a.key)));
     if (entries.isEmpty) {
-      return Container(
-        padding: const EdgeInsets.all(18),
-        decoration: BoxDecoration(
-            color: Bk.surface, borderRadius: BorderRadius.circular(Bk.rMd), border: Border.all(color: Bk.border)),
-        child: Text(
-          'No reserves yet — run a trading bot and its 0.05% fees will seed the first hot wallet here.',
-          style: TextStyle(color: Bk.muted, fontSize: 13, height: 1.4),
+      return const BkCard(
+        child: BkEmptyState(
+          compact: true,
+          icon: Icons.water_drop_outlined,
+          headline: 'No reserves yet',
+          body: 'Run a trading bot and its 0.05% fees seed the first hot wallet '
+              'here. Until then there is nothing to swap against.',
         ),
       );
     }
-    return Column(
-      children: [
-        for (final e in entries)
-          Container(
-            margin: const EdgeInsets.only(bottom: 10),
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-                color: Bk.surface, borderRadius: BorderRadius.circular(Bk.rMd), border: Border.all(color: Bk.border)),
-            child: Row(children: [
-              Container(
-                width: 38,
-                height: 38,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(color: Bk.surface3, borderRadius: BorderRadius.circular(10)),
-                child: Text(e.key.substring(0, e.key.length >= 3 ? 3 : e.key.length),
-                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12, color: Bk.text)),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('BLOCK / ${e.key}',
-                      style: const TextStyle(fontWeight: FontWeight.w700, color: Bk.text)),
-                  const SizedBox(height: 2),
-                  Builder(builder: (_) {
-                    // Ledger reserve vs the hot wallet's REAL on-chain balance.
-                    // A shortfall (real < ledger) is flagged — swaps are capped
-                    // by the real balance, so this is what's actually payable.
-                    final real = svc.onchainBalanceOf(e.key);
-                    final short = real != null && real < e.value;
-                    return Text(
-                      real != null
-                          ? '${_fmtAmt(e.value)} ledger · ${_fmtAmt(real)} on-chain${short ? ' — fund to unlock' : ''}'
-                          : '${_fmtAmt(e.value)} ${e.key} in reserve',
-                      style: TextStyle(fontSize: 11.5, color: short ? Bk.bad : Bk.muted),
-                    );
-                  }),
-                ]),
-              ),
-              Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-                Text(_fmtUsd(svc.availableLiquidityUsd(e.key)),
-                    style: const TextStyle(fontWeight: FontWeight.w700, color: Bk.text)),
-                Text('fees ${_fmtUsd(svc.pool.feesUsd[e.key] ?? 0)}', style: TextStyle(fontSize: 11, color: Bk.faint)),
-              ]),
-            ]),
-          ),
-      ],
-    );
+    return BkTileGroup(children: [
+      for (final e in entries)
+        BkTile(
+          iconName: 'coin',
+          title: 'BLOCK / ${e.key}',
+          subtitle: _subtitleFor(e.key, e.value),
+          value: _fmtUsd(svc.availableLiquidityUsd(e.key)),
+          valueSub: 'fees ${_fmtUsd(svc.pool.feesUsd[e.key] ?? 0)}',
+        ),
+    ]);
+  }
+
+  /// Ledger reserve vs the hot wallet's REAL on-chain balance. A shortfall
+  /// (real < ledger) is called out — swaps are capped by the real balance, so
+  /// that is what is actually payable.
+  String _subtitleFor(String coin, double ledger) {
+    final real = svc.onchainBalanceOf(coin);
+    if (real == null) return '${_fmtAmt(ledger)} $coin in reserve';
+    final short = real < ledger;
+    return '${_fmtAmt(ledger)} on the ledger · ${_fmtAmt(real)} on-chain'
+        '${short ? ' — needs funding' : ''}';
   }
 }

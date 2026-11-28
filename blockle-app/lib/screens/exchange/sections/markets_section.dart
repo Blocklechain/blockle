@@ -43,12 +43,20 @@
 // AND NO DOLLAR SIGN, ANYWHERE. A price is rendered strictly in its own quote
 // unit — "0.0412 USDT" — with no conversion and no USD column, which is what
 // lets the twelve BLOCK markets stay visible without pricing BLOCK in dollars.
+//
+// THE LOOK IS THE APP'S: rows are kit cards on kit tokens, the price column is
+// `BkType.mono` (tabular, slashed zero) so forty figures line up digit for
+// digit, the state words are `BkBadge`s, and the three states this list can be
+// in — loading, empty, failed — are a skeleton, a `BkEmptyState` and a
+// `BkErrorBanner` with a working Try again.
 
 import 'package:flutter/material.dart';
 
 import '../../../services/exchange_client.dart';
 import '../../../state/exchange_controller.dart';
 import '../../../theme.dart';
+import '../../../ui/components.dart';
+import '../../../ui/tokens.dart';
 import '../../../widgets/chain_icon.dart';
 import '../coin_names.dart';
 import '../exchange_ui.dart';
@@ -119,7 +127,8 @@ class _MarketsSectionState extends State<MarketsSection> {
       children: [
         // ---- the pinned header -------------------------------------------
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 16, 0),
+          padding: const EdgeInsets.fromLTRB(
+              BkSpace.md, BkSpace.md, BkSpace.lg, 0),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -127,30 +136,51 @@ class _MarketsSectionState extends State<MarketsSection> {
                 title: 'Markets',
                 note: _note(all.length, closed),
               ),
-              if (c.marketsError != null) ...[
-                ExError(what: 'the market list', message: c.marketsError!),
-                const SizedBox(height: 12),
-              ],
-              TextField(
-                controller: _q,
-                onChanged: (_) => setState(() {}),
-                textCapitalization: TextCapitalization.characters,
-                decoration: InputDecoration(
-                  prefixIcon: const Icon(Icons.search, size: 20),
-                  hintText: 'Pair or coin name',
-                  isDense: true,
-                  suffixIcon: _q.text.isEmpty
-                      ? null
-                      : IconButton(
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () => setState(_q.clear),
-                        ),
+              // WITHHOLDING IS SAID OUT LOUD. A list that is quietly twelve
+              // markets short reads as a venue with fewer pairs; this says
+              // which ones are missing and why, so the rule is visible rather
+              // than just enforced.
+              if (c.markets.length > all.length) ...[
+                BkNotice(
+                  tone: BkTone.neutral,
+                  icon: Icons.info_outline_rounded,
+                  message:
+                      '${c.markets.length - all.length} BLOCK ${c.markets.length - all.length == 1 ? 'market is' : 'markets are'} '
+                      'not shown here. They are quoted in a dollar stablecoin, '
+                      'and BLOCK is only ever priced in BLOCK — never in '
+                      'dollars, not even through another coin.',
                 ),
+                BkSpace.gapMd,
+              ],
+              if (c.marketsError != null) ...[
+                ExError(
+                  what: 'the market list',
+                  message: c.marketsError!,
+                  onRetry: c.loadMarkets,
+                ),
+                BkSpace.gapMd,
+              ],
+              BkField(
+                label: 'Find a market',
+                controller: _q,
+                icon: Icons.search_rounded,
+                hintText: 'Pair or coin name',
+                onChanged: (_) => setState(() {}),
+                trailing: _q.text.isEmpty
+                    ? null
+                    : BkIconButton(
+                        icon: Icons.close_rounded,
+                        tooltip: 'Clear the search',
+                        color: Bk.textSecondary,
+                        onPressed: () => setState(_q.clear),
+                      ),
               ),
               if (quotes.length > 1) ...[
-                const SizedBox(height: 10),
+                BkSpace.gapSm,
                 SizedBox(
-                  height: 36,
+                  // Tall enough for the chips' own 48pt padded tap target —
+                  // a filter you have to aim at is a filter nobody uses.
+                  height: BkSpace.tap + BkSpace.xs,
                   child: ListView(
                     scrollDirection: Axis.horizontal,
                     children: [
@@ -162,12 +192,12 @@ class _MarketsSectionState extends State<MarketsSection> {
                     ],
                   ),
                 ),
-              ],
-              const SizedBox(height: 10),
+              ] else
+                BkSpace.gapMd,
             ],
           ),
         ),
-        const Divider(height: 1, thickness: 1, color: Bk.line),
+        const BkDivider(),
         // ---- the rows ----------------------------------------------------
         Expanded(child: _rows(c, rows, all.isEmpty)),
       ],
@@ -188,34 +218,54 @@ class _MarketsSectionState extends State<MarketsSection> {
   }
 
   Widget _rows(ExchangeController c, List<ExchangeMarket> rows, bool noneAtAll) {
-    // A SPINNER ONLY WHILE A REQUEST IS ACTUALLY OUT, and never over a list we
-    // already have: a poll tick must not blink the whole screen.
+    // THE SHAPE OF WHAT IS COMING, and only while a request is actually out:
+    // never over a list we already have, because a poll tick must not blink
+    // the whole screen.
     if (noneAtAll && c.loadingMarkets) {
-      return const Center(child: CircularProgressIndicator());
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.md, BkSpace.md, BkSpace.lg, 0),
+        child: Semantics(
+          label: 'Loading markets',
+          child: BkSkeleton.tiles(count: 7),
+        ),
+      );
     }
     if (noneAtAll) {
       // Not an empty list — a statement. The error itself is printed above.
       return Padding(
-        padding: const EdgeInsets.fromLTRB(14, 14, 16, 14),
-        child: ExCard(
-          tone: c.marketsError == null ? ExTone.plain : ExTone.bad,
-          child: Text(c.marketsError == null
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.md, BkSpace.lg, BkSpace.lg, BkSpace.lg),
+        child: BkEmptyState(
+          icon: Icons.storefront_outlined,
+          headline: 'No markets to show',
+          body: c.marketsError == null
               ? 'The venue listed no markets. That is the venue\'s answer, not '
                   'a failed read.'
-              : 'No market list to show — the read above is why.'),
+              : 'No market list to show — the read above is why.',
+          actionLabel: 'Try again',
+          onAction: c.loadMarkets,
         ),
       );
     }
     if (rows.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.fromLTRB(14, 14, 16, 14),
-        child: ExCard(child: Text('No market matches that.')),
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.md, BkSpace.lg, BkSpace.lg, BkSpace.lg),
+        child: BkEmptyState(
+          icon: Icons.search_off_rounded,
+          headline: 'No market matches that.',
+          body: 'Try a ticker, or the coin\'s full name.',
+          actionLabel: 'Clear the search',
+          onAction: () => setState(_q.clear),
+        ),
       );
     }
     return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(14, 10, 16, 40),
+      padding: const EdgeInsets.fromLTRB(
+          BkSpace.md, BkSpace.md, BkSpace.lg, BkSpace.xxxl),
       itemCount: rows.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 6),
+      separatorBuilder: (_, __) => const SizedBox(height: BkSpace.sm),
       itemBuilder: (ctx, i) {
         final m = rows[i];
         return MarketRow(
@@ -228,11 +278,16 @@ class _MarketsSectionState extends State<MarketsSection> {
   }
 
   Widget _chip(String label, bool on, VoidCallback onTap) => Padding(
-        padding: const EdgeInsets.only(right: 6),
-        child: ChoiceChip(
-          label: Text(label),
-          selected: on,
-          onSelected: (_) => onTap(),
+        padding: const EdgeInsets.only(right: BkSpace.sm),
+        child: Center(
+          child: ChoiceChip(
+            label: Text(label),
+            selected: on,
+            // The selected state is already a brand wash; a tick inside the
+            // pill as well is the same fact twice in a 60pt chip.
+            showCheckmark: false,
+            onSelected: (_) => onTap(),
+          ),
         ),
       );
 }
@@ -241,6 +296,11 @@ class _MarketsSectionState extends State<MarketsSection> {
 ///
 /// Public so a test can mount a single row and assert what it says about a
 /// closed or caveated market without driving the whole tab to get there.
+/// Width of the price column. A FIXED column, not a flexible one: forty rows
+/// whose figures start at the same x are scannable, and forty rows whose
+/// figures each start wherever the pair name ended are not.
+const double _kPriceColumn = 124;
+
 class MarketRow extends StatelessWidget {
   const MarketRow({
     super.key,
@@ -256,93 +316,107 @@ class MarketRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final spread = m.spreadPct;
     return Material(
-      color: selected ? Bk.accentGhost : Bk.surface,
-      borderRadius: BorderRadius.circular(Bk.rMd),
+      color: selected ? Bk.brandWash : Bk.bgRaised,
+      borderRadius: BkRadius.brLg,
       child: InkWell(
-        borderRadius: BorderRadius.circular(Bk.rMd),
+        borderRadius: BkRadius.brLg,
         onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(children: [
-                ChainIcon(m.base, symbol: m.base, radius: 14),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(children: [
-                        Flexible(
-                          child: Text(m.pair,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BkRadius.brLg,
+            border: Border.all(
+                color: selected ? Bk.brandWash2 : Bk.borderHair),
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: BkSpace.tap),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                  horizontal: BkSpace.md, vertical: BkSpace.md),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    ChainIcon(m.base, symbol: m.base, radius: 14),
+                    BkSpace.hMd,
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(children: [
+                            Flexible(
+                              child: Text(m.pair,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: BkType.titleSm),
+                            ),
+                            if (!m.open) ...[
+                              BkSpace.hSm,
+                              const ExPill('CLOSED', tone: ExTone.bad),
+                            ] else if (m.caveat != null) ...[
+                              BkSpace.hSm,
+                              const ExPill('KNOWN GAP', tone: ExTone.warn),
+                            ],
+                          ]),
+                          const SizedBox(height: BkSpace.xxs),
+                          Text(coinName(m.base),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  fontWeight: FontWeight.w700, fontSize: 14)),
-                        ),
-                        if (!m.open) ...[
-                          const SizedBox(width: 6),
-                          const ExPill('CLOSED', tone: ExTone.bad),
-                        ] else if (m.caveat != null) ...[
-                          const SizedBox(width: 6),
-                          const ExPill('KNOWN GAP', tone: ExTone.warn),
+                              style: BkType.caption),
                         ],
-                      ]),
-                      Text(coinName(m.base),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 11.5, color: Bk.faint)),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                // THE PRICE, IN ITS OWN QUOTE UNIT AND NOTHING ELSE. No dollar
-                // sign, no conversion, no second currency: `0.0412 USDT` is a
-                // fact about this book.
-                SizedBox(
-                  width: 124,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        // The venue's own decimal string, not the parsed
-                        // double: `0.00000012` must not render as `1.2e-7`.
-                        figStr(m.lastText, m.last),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: kMono.copyWith(fontSize: 12.5),
                       ),
-                      Text(
-                        spread == null
-                            ? m.quote
-                            : '${m.quote} · ${spread.toStringAsFixed(2)}%',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11, color: Bk.muted),
+                    ),
+                    BkSpace.hSm,
+                    // THE PRICE, IN ITS OWN QUOTE UNIT AND NOTHING ELSE. No
+                    // dollar sign, no conversion, no second currency:
+                    // `0.0412 USDT` is a fact about this book. The unit sits
+                    // under the figure so the number is never bare.
+                    SizedBox(
+                      width: _kPriceColumn,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            // The venue's own decimal string, not the parsed
+                            // double: `0.00000012` must not render as `1.2e-7`.
+                            figStr(m.lastText, m.last),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: BkType.mono,
+                          ),
+                          const SizedBox(height: BkSpace.xxs),
+                          Text(
+                            spread == null
+                                ? m.quote
+                                : '${m.quote} · ${spread.toStringAsFixed(2)}% spread',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: BkType.caption,
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                ),
-              ]),
-              // The venue's reason, verbatim. Clamped rather than paraphrased —
-              // a summary of a refusal is a new claim about someone's money.
-              if (m.closed != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  m.closed!,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11.5, color: Bk.muted, height: 1.35),
-                ),
-              ] else if (m.caveat != null) ...[
-                const SizedBox(height: 6),
-                const Text(
-                  'Open, with a known gap — tap for the detail.',
-                  style: TextStyle(fontSize: 11.5, color: Bk.warn),
-                ),
-              ],
-            ],
+                    ),
+                  ]),
+                  // The venue's reason, verbatim. Clamped rather than
+                  // paraphrased — a summary of a refusal is a new claim about
+                  // someone's money.
+                  if (m.closed != null) ...[
+                    BkSpace.gapSm,
+                    Text(
+                      m.closed!,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: BkType.bodySm,
+                    ),
+                  ] else if (m.caveat != null) ...[
+                    BkSpace.gapXs,
+                    Text(
+                      'Open, with a known gap — tap for the detail.',
+                      style: BkType.bodySm.copyWith(color: Bk.statusWarn),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
         ),
       ),

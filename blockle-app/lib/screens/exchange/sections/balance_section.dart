@@ -1,22 +1,32 @@
 // screens/exchange/sections/balance_section.dart — what the VENUE holds for you.
 //
-// THE TWO-POTS EXPLAINER LIVES HERE NOW, and that is the single clearest win
-// from the rail. It used to sit at the top of the tab's one scrolling column,
-// so every visit — including every order placement — paid for it. It is an
+// THE TWO-POTS EXPLAINER LIVES HERE, and that is the single clearest win from
+// the rail. It used to sit at the top of the tab's one scrolling column, so
+// every visit — including every order placement — paid for it. It is an
 // explanation of THIS screen, so this is where it belongs.
 //
 // RESERVED IS SHOWN BESIDE AVAILABLE because "available" alone cannot explain
 // why a visible balance will not place an order, and a customer who thinks
-// their money has gone missing is a support ticket at best.
+// their money has gone missing is a support ticket at best. It is shown as its
+// OWN LABELLED LINE and only when there is something reserved — a row that said
+// "reserved —" was one more figure to read on every asset that had none.
+//
+// NO PORTFOLIO TOTAL, AND NO FIAT. There is no BLOCK/USD oracle and BLOCK
+// amounts are never priced in fiat, so a single headline figure across these
+// assets would have to be invented. Each asset carries its own labelled amount
+// instead.
 
 import 'package:flutter/material.dart';
 
 import '../../../services/exchange_client.dart';
 import '../../../state/exchange_controller.dart';
-import '../../../theme.dart';
+import '../../../ui/components.dart';
+import '../../../ui/tokens.dart';
 import '../../../widgets/chain_icon.dart';
+import '../coin_names.dart';
 import '../exchange_ui.dart';
 import 'deposit_section.dart';
+import 'pending_sections.dart';
 
 class BalanceSection extends StatelessWidget {
   const BalanceSection({
@@ -34,81 +44,99 @@ class BalanceSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (c.loadingAccount && c.balances.isEmpty && c.accountError == null) {
-      return const Center(child: CircularProgressIndicator());
-    }
-
+    final loading =
+        c.loadingAccount && c.balances.isEmpty && c.accountError == null;
     final held = c.balances.where((b) => _nz(b.total)).toList();
 
+    // Held assets first, then the rest alphabetically: presentation order only,
+    // so the coins you actually own are not below nine you do not.
+    final rows = [...c.balances]..sort((a, b) {
+        final ah = _nz(a.total) ? 0 : 1;
+        final bh = _nz(b.total) ? 0 : 1;
+        return ah != bh ? ah - bh : a.asset.compareTo(b.asset);
+      });
+
     return ExBody(children: [
-      ExHeader(
+      ExPaneTitle(
         title: 'Exchange balance',
         note: c.balances.isEmpty
             ? 'Held by the venue for your Blockle account — not in your wallet.'
             : '${held.length} of ${c.balances.length} with a balance. Held by '
                 'the venue for your Blockle account — not in your wallet.',
       ),
+
+      // The two ways money moves, side by side, with the one that brings money
+      // IN as the primary. Both are full-height controls within thumb reach.
       Row(children: [
         Expanded(
-          child: OutlinedButton.icon(
+          child: BkButton.primary(
+            label: 'Deposit',
+            icon: Icons.call_received_rounded,
             onPressed: onDeposit,
-            icon: const Icon(Icons.call_received, size: 18),
-            label: const Text('Deposit'),
-            style: OutlinedButton.styleFrom(minimumSize: const Size(0, 42)),
           ),
         ),
-        const SizedBox(width: 8),
+        BkSpace.hSm,
         Expanded(
-          child: OutlinedButton.icon(
+          child: BkButton.secondary(
+            label: 'Withdraw',
+            icon: Icons.call_made_rounded,
             onPressed: onWithdraw,
-            icon: const Icon(Icons.call_made, size: 18),
-            label: const Text('Withdraw'),
-            style: OutlinedButton.styleFrom(minimumSize: const Size(0, 42)),
           ),
         ),
       ]),
-      const SizedBox(height: 12),
+      BkSpace.gapLg,
 
       // An error here NEVER renders as "you have nothing".
       if (c.accountError != null) ...[
-        ExError(what: 'your balance', message: c.accountError!),
-        const SizedBox(height: 12),
-      ],
-      if (c.accountError == null && c.balances.isEmpty)
-        const ExCard(
-            child: Text('Nothing deposited yet. Send a coin from your wallet to start.')),
-
-      for (final b in c.balances) ...[
-        _BalanceRow(b: b, c: c, onTrade: onTrade),
-        const SizedBox(height: 6),
+        BkErrorBanner(
+          message: "Couldn't read your balance",
+          fix: 'This is a display problem — it says nothing about your funds. '
+              'Try again, or pull down to refresh.',
+          detail: c.accountError,
+          onRetry: () async => c.loadAccount(),
+        ),
+        BkSpace.gapLg,
       ],
 
-      const SizedBox(height: 10),
-      const ExCard(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Reserved is committed to your resting orders',
-              style: TextStyle(fontWeight: FontWeight.w700)),
-          SizedBox(height: 6),
-          Text(
-            'It is still yours — cancel the order and it comes straight back — '
-            'but a new order cannot use it.',
-            style: TextStyle(color: Bk.muted, fontSize: 13, height: 1.4),
+      if (loading)
+        BkCard(
+          tone: BkCardTone.nested,
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+          child: BkSkeleton.tiles(count: 3),
+        )
+      else if (c.accountError == null && c.balances.isEmpty)
+        BkEmptyState(
+          headline: 'Nothing deposited yet',
+          body: 'Coins you send from your wallet to an exchange deposit '
+              'address appear here, usually within a few confirmations.',
+          iconName: 'money-bag',
+          icon: Icons.account_balance_wallet_outlined,
+          actionLabel: 'Get a deposit address',
+          onAction: onDeposit,
+        )
+      else
+        for (final b in rows)
+          Padding(
+            padding: const EdgeInsets.only(bottom: BkSpace.sm),
+            child: _BalanceCard(b: b, c: c, onTrade: onTrade),
           ),
-        ]),
+
+      BkSpace.gapXl,
+      const BkSectionHeader(
+        title: 'How this works',
+        padding: EdgeInsets.only(bottom: BkSpace.sm),
       ),
-      const SizedBox(height: 10),
-      const ExCard(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Your wallet and your exchange balance are separate',
-              style: TextStyle(fontWeight: FontWeight.w700)),
-          SizedBox(height: 6),
-          Text(
-            'The Wallet tab holds coins only you have the keys for. To trade a '
-            'coin here, send it from your wallet to your exchange deposit '
+      const ExExplainer(
+        title: 'Reserved is committed to your resting orders',
+        body: 'It is still yours — cancel the order and it comes straight '
+            'back — but a new order cannot use it.',
+      ),
+      BkSpace.gapSm,
+      const ExExplainer(
+        title: 'Your wallet and your exchange balance are separate',
+        body: 'The Wallet tab holds coins only you have the keys for. To trade '
+            'a coin here, send it from your wallet to your exchange deposit '
             'address. Nothing is moved for you.',
-            style: TextStyle(color: Bk.muted, fontSize: 13, height: 1.4),
-          ),
-        ]),
       ),
     ]);
   }
@@ -119,42 +147,89 @@ class BalanceSection extends StatelessWidget {
   }
 }
 
-class _BalanceRow extends StatelessWidget {
-  const _BalanceRow({required this.b, required this.c, required this.onTrade});
+class _BalanceCard extends StatelessWidget {
+  const _BalanceCard({required this.b, required this.c, required this.onTrade});
   final ExchangeBalance b;
   final ExchangeController c;
   final void Function(String market) onTrade;
 
   @override
   Widget build(BuildContext context) {
-    // The reserved figure renders an EM DASH when it is zero, so a row with
-    // nothing reserved does not look like a row with a tiny reservation.
-    final reserved = (num.tryParse(b.reserved) ?? 0) > 0 ? b.reserved : kEmDash;
+    final reserved = num.tryParse(b.reserved) ?? 0;
     final market = _firstMarketFor(b.asset);
-    return ExCard(
-      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-      child: Row(children: [
-        ChainIcon(b.asset, symbol: b.asset, radius: 14),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(b.asset, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
-            Text('available ${b.available}', style: kMono),
-            Text('total ${b.total}  ·  reserved $reserved',
-                style: const TextStyle(fontSize: 11.5, color: Bk.muted)),
-          ]),
-        ),
-        if (market != null)
-          TextButton(
-            onPressed: () => onTrade(market),
-            child: const Text('Trade'),
+
+    return BkCard(
+      padding: const EdgeInsets.symmetric(
+          horizontal: BkSpace.lg, vertical: BkSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              ChainIcon(b.asset, symbol: b.asset, radius: 15),
+              BkSpace.hMd,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(b.asset, style: BkType.titleSm),
+                    const SizedBox(height: BkSpace.xxs),
+                    Text(coinName(b.asset),
+                        style: BkType.caption,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              BkSpace.hSm,
+              Flexible(
+                child: BkAmount(
+                  amount: figStr(b.available),
+                  symbol: b.asset,
+                  label: 'Available',
+                  alignEnd: true,
+                ),
+              ),
+            ],
           ),
-        IconButton(
-          tooltip: 'Deposit ${b.asset}',
-          icon: const Icon(Icons.call_received, size: 18),
-          onPressed: () => showDepositSheet(context, c, b.asset),
-        ),
-      ]),
+
+          // THE SECOND AND THIRD FIGURES, each with its own label. Reserved
+          // appears only when there IS something reserved.
+          BkKeyValue(label: 'Total held', value: exText(figStr(b.total))),
+          if (reserved > 0)
+            BkKeyValue(
+              label: 'Reserved for open orders',
+              hint: 'Still yours. Cancel the order to free it.',
+              value: exText(figStr(b.reserved)),
+            ),
+
+          BkSpace.gapSm,
+          // WRAP, NOT ROW. Two labelled controls plus the gap between them do
+          // not fit the card's inner width on a narrow phone or at a large
+          // text size — a Row clipped "Trade" off the right edge, which is a
+          // control the user cannot reach. Wrapping puts it on its own line
+          // instead, which is slower to read and never unreachable.
+          Wrap(
+            spacing: BkSpace.sm,
+            runSpacing: BkSpace.sm,
+            children: [
+              BkButton.secondary(
+                label: 'Deposit',
+                size: BkButtonSize.compact,
+                expand: false,
+                icon: Icons.call_received_rounded,
+                onPressed: () => showDepositSheet(context, c, b.asset),
+              ),
+              if (market != null)
+                BkButton.ghost(
+                  label: 'Trade',
+                  onPressed: () => onTrade(market),
+                ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 

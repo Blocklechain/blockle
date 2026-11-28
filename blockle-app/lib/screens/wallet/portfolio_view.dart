@@ -1,9 +1,14 @@
 // portfolio_view.dart — the PORTFOLIO home (docs/design/wallet "PORTFOLIO").
-// Net-worth hero + 30-point sparkline (from portfolio() + the daily snapshot),
-// a by-chain breakdown (stacked bar + legend — the dataviz method: one value
-// axis, the categorical theme), and the holdings list with UNPRICED tokens shown
-// but NOT counted. Send / Receive / Swap. All data is the REAL portfolio engine
-// (portfolio.dart) over the live mark source — nothing mocked.
+// Net-worth hero + the daily-snapshot trend line, a by-chain breakdown (one
+// value axis, one hue — share is encoded by bar LENGTH, not by a generated
+// colour), and the holdings list with unpriced tokens shown but NOT counted.
+// Every row taps through to that asset's detail surface.
+//
+// All data is the REAL portfolio engine (portfolio.dart) over the live mark
+// source — nothing mocked, nothing guessed. BLOCK-denominated holdings never
+// show a fiat figure: `BkAmount` drops it structurally.
+//
+// Built entirely on the shared kit (lib/ui) — see lib/ui/README.md.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -13,14 +18,22 @@ import '../../multichain/denomination.dart' show isBlockDenominated;
 import '../../multichain/portfolio.dart' as pf;
 import '../../state/app_state.dart';
 import '../../state/wallet_controller.dart';
-import '../bots/bots_tokens.dart';
-import '../bots/charts.dart' show Sparkline;
+import '../../theme.dart';
+import '../../ui/charts/sparkline.dart';
+import '../../ui/components.dart';
+import '../../ui/motion.dart';
+import '../../ui/tokens.dart';
+import '../../widgets/chain_icon.dart';
 import '../moonpay_swap.dart';
 import 'wallet_widgets.dart';
 
 class PortfolioView extends StatefulWidget {
   const PortfolioView({super.key, required this.onSend});
-  final void Function() onSend;
+
+  /// Opens the real send flow. Pass [chain] to skip the "which chain?" step —
+  /// an asset row already knows the answer.
+  final void Function({String? chain}) onSend;
+
   @override
   State<PortfolioView> createState() => _PortfolioViewState();
 }
@@ -40,321 +53,500 @@ class _PortfolioViewState extends State<PortfolioView> {
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return RefreshIndicator(
-      color: t.accent,
-      backgroundColor: t.surface,
-      onRefresh: () async => _reload(),
-      child: FutureBuilder<pf.Portfolio>(
-        future: _future,
-        builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return Center(child: CircularProgressIndicator(color: t.accent));
-          }
-          if (snap.hasError || snap.data == null) {
-            return _error(t, '${snap.error ?? 'could not load portfolio'}');
-          }
-          return _body(t, snap.data!);
-        },
-      ),
+    return Column(
+      children: [
+        Expanded(
+          child: BkPullToRefresh(
+            onRefresh: () async => _reload(),
+            child: FutureBuilder<pf.Portfolio>(
+              future: _future,
+              builder: (context, snap) {
+                if (snap.connectionState != ConnectionState.done) {
+                  return _loading();
+                }
+                if (snap.hasError || snap.data == null) {
+                  return _errorState('${snap.error ?? 'no portfolio returned'}');
+                }
+                return BkFadeIn(child: _body(snap.data!));
+              },
+            ),
+          ),
+        ),
+        BkFooterBar(
+          child: BkButton.primary(
+            label: 'Send',
+            icon: Icons.north_east_rounded,
+            onPressed: () => widget.onSend(),
+          ),
+        ),
+      ],
     );
   }
 
-  Widget _body(BotTokens t, pf.Portfolio p) {
+  // ---- the page ------------------------------------------------------------
+
+  Widget _body(pf.Portfolio p) {
     final wc = context.read<WalletController>();
     final spark = wc.nwSpark();
     // BLOCK-denominated holdings (native BLOCK + BLOCK-20/USDB + WBLOCK) are not
     // "unpriced" — they are priced in BLOCK, never USD. Count them separately so
     // they are not mislabeled as unpriced in the net-worth footnote.
-    final blockCount =
-        p.unpriced.where((u) => isBlockDenominated(chain: '${u['chain']}', symbol: '${u['symbol']}')).length;
+    final blockCount = p.unpriced
+        .where((u) => isBlockDenominated(
+            chain: '${u['chain']}', symbol: '${u['symbol']}'))
+        .length;
     final unpricedCount = p.unpriced.length - blockCount;
+
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 90),
+      padding: const EdgeInsets.fromLTRB(
+          BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.xl),
       children: [
-        _hero(t, p, spark, unpricedCount),
-        const SizedBox(height: 16),
-        _byChain(t, p),
-        SectionHead(title: 'Holdings', count: '${p.holdings.length}'),
-        WCard(
-          child: p.holdings.isEmpty
-              ? _empty(t, 'No holdings yet — or the vault is locked.')
-              : Column(
-                  children: [
-                    for (var i = 0; i < p.holdings.length; i++)
-                      _holdingRow(t, p.holdings[i], last: i == p.holdings.length - 1),
-                  ],
-                ),
+        _hero(p, spark, unpricedCount),
+        BkSpace.gapXl,
+        _byChain(p),
+        BkSectionHeader(
+          title: 'Holdings',
+          subtitle: p.holdings.isEmpty
+              ? null
+              : '${p.holdings.length} ${p.holdings.length == 1 ? 'asset' : 'assets'} · tap one for details',
         ),
-        const SizedBox(height: 12),
-        _footnote(t, Icons.info_outline,
-            'Unpriced tokens are shown but not counted in net worth — never guessed.'
-            '${unpricedCount > 0 ? ' ($unpricedCount unpriced)' : ''}'),
-        if (blockCount > 0)
-          _footnote(t, Icons.info_outline,
-              'BLOCK-chain assets are priced in BLOCK (no BLOCK/USD oracle) and '
-              'are not included in the USD net worth above.'),
+        if (p.holdings.isEmpty)
+          BkCard(
+            padding: EdgeInsets.zero,
+            child: BkEmptyState(
+              compact: true,
+              icon: Icons.account_balance_wallet_outlined,
+              headline: 'Nothing here yet',
+              body: 'Your coins and tokens appear here once you hold some — '
+                  'or once the multi-chain vault is unlocked.',
+              actionLabel: 'Open accounts',
+              onAction: () => context.read<AppState>().setTab(1),
+            ),
+          )
+        else
+          BkTileGroup(
+            children: [
+              for (final h in p.holdings) _holdingTile(h),
+            ],
+          ),
+        BkSpace.gapLg,
+        _footnotes(unpricedCount, blockCount),
       ],
     );
   }
 
-  Widget _hero(BotTokens t, pf.Portfolio p, List<double> spark, int unpriced) {
-    // today's change from the last two daily snapshots (honest — "—" if <2).
-    String changeText = '';
-    Color changeColor = t.inkMuted;
+  Widget _hero(pf.Portfolio p, List<double> spark, int unpriced) {
+    return BkCard(
+      padding: const EdgeInsets.fromLTRB(
+          BkSpace.lg, BkSpace.xl, BkSpace.lg, BkSpace.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // The one hero amount on this screen.
+          BkAmount(
+            amount: walletFormatUsd(p.totalUsd),
+            symbol: '',
+            showTicker: false,
+            size: BkAmountSize.hero,
+            label: 'Net worth · all chains',
+          ),
+          BkSpace.gapMd,
+          _changeLine(spark, unpriced),
+          BkSpace.gapLg,
+          if (spark.length >= 2) ...[
+            BkSparkline(
+              values: spark,
+              height: 72,
+              // The shape IN WORDS. A trend carried only by up-green /
+              // down-red is a trend some people cannot read at all.
+              semanticsLabel: 'Net worth, '
+                  '${spark.last >= spark.first ? 'up' : 'down'} over the last '
+                  '${spark.length} daily snapshots',
+            ),
+            BkSpace.gapXs,
+            Text(
+              '${spark.length} daily snapshots, oldest to newest',
+              style: BkType.caption,
+            ),
+          ] else
+            const BkCard(
+              tone: BkCardTone.sunken,
+              padding: EdgeInsets.all(BkSpace.md),
+              child: Text(
+                'The trend line needs a few days of snapshots. One is taken '
+                'automatically each day you open the wallet.',
+                style: BkType.caption,
+              ),
+            ),
+          BkSpace.gapLg,
+          Row(
+            children: [
+              Expanded(
+                child: BkButton.secondary(
+                  label: 'Receive',
+                  icon: Icons.south_west_rounded,
+                  size: BkButtonSize.compact,
+                  onPressed: () => context.read<AppState>().setTab(1),
+                ),
+              ),
+              BkSpace.hSm,
+              Expanded(
+                child: BkButton.secondary(
+                  label: 'Swap',
+                  icon: Icons.swap_horiz_rounded,
+                  size: BkButtonSize.compact,
+                  onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                          builder: (_) => const MoonPaySwapScreen())),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Today's change, from the last two daily snapshots. Honest: when there is
+  /// only one snapshot it says so instead of showing 0.00%.
+  Widget _changeLine(List<double> spark, int unpriced) {
+    final bits = <Widget>[];
     if (spark.length >= 2) {
       final prev = spark[spark.length - 2];
       final now = spark.last;
       final d = now - prev;
       final pct = prev != 0 ? d / prev * 100 : 0;
-      changeColor = d > 0 ? t.gain : (d < 0 ? t.loss : t.inkMuted);
-      changeText =
-          '${d >= 0 ? '▲ +' : '▼ '}${pct.toStringAsFixed(2)}%   ${d >= 0 ? '+' : '−'}\$${d.abs().toStringAsFixed(2)} today';
-    }
-    return WCard(
-      padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('NET WORTH · ALL CHAINS',
-            style: TextStyle(
-                fontSize: 11, letterSpacing: 1.4, fontWeight: FontWeight.w600, color: t.inkFaint)),
-        const SizedBox(height: 9),
-        Text('\$${_grouped(p.totalUsd)}',
-            style: TextStyle(
-                fontSize: 42,
-                height: 1,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -1,
-                color: t.ink,
-                fontFamily: kMonoFamily)),
-        const SizedBox(height: 7),
-        Row(children: [
-          if (changeText.isNotEmpty)
-            Flexible(
-              child: Text(changeText,
-                  style: TextStyle(
-                      fontSize: 13, color: changeColor, fontWeight: FontWeight.w600, fontFamily: kMonoFamily),
-                  overflow: TextOverflow.ellipsis),
-            )
-          else
-            Text('one snapshot so far — a trend builds daily',
-                style: TextStyle(fontSize: 13, color: t.inkMuted)),
-          if (unpriced > 0) ...[
-            Text(' · ', style: TextStyle(color: t.inkFaint)),
-            Text('$unpriced unpriced', style: TextStyle(fontSize: 13, color: t.inkMuted)),
-          ],
-        ]),
-        const SizedBox(height: 14),
-        SizedBox(
-          height: 72,
-          child: spark.length >= 2
-              ? Sparkline(data: spark, up: spark.last >= spark.first)
-              : Center(
-                  child: Text('net-worth sparkline appears after a few daily snapshots',
-                      style: TextStyle(fontSize: 11.5, color: t.inkFaint))),
+      final color =
+          d > 0 ? Bk.statusGood : (d < 0 ? Bk.statusBad : Bk.textSecondary);
+      bits.addAll([
+        Icon(
+          d > 0
+              ? Icons.trending_up_rounded
+              : (d < 0 ? Icons.trending_down_rounded : Icons.trending_flat_rounded),
+          size: 15,
+          color: color,
         ),
-        const SizedBox(height: 16),
-        Row(children: [
-          Expanded(child: _action(t, Icons.north_east, 'Send', primary: true, onTap: widget.onSend)),
-          const SizedBox(width: 9),
-          Expanded(
-              child: _action(t, Icons.south_west, 'Receive',
-                  onTap: () => context.read<AppState>().setTab(1))),
-          const SizedBox(width: 9),
-          Expanded(
-              child: _action(t, Icons.swap_horiz, 'Swap',
-                  onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) => const MoonPaySwapScreen())))),
-        ]),
-      ]),
-    );
+        BkSpace.hXs,
+        Text(
+          '${d >= 0 ? '+' : '-'}${pct.abs().toStringAsFixed(2)}%',
+          style: BkType.amountSm.copyWith(color: color),
+        ),
+        BkSpace.hSm,
+        Flexible(
+          child: Text(
+            '${d >= 0 ? '+' : '-'}${walletFormatUsd(d.abs())} today',
+            style: BkType.caption,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ]);
+    } else {
+      bits.add(const Flexible(
+        child: Text('First snapshot taken — no change to show yet.',
+            style: BkType.caption, overflow: TextOverflow.ellipsis),
+      ));
+    }
+    if (unpriced > 0) {
+      bits.addAll([
+        BkSpace.hSm,
+        BkBadge(
+          label: '$unpriced not counted',
+          tone: BkTone.warn,
+          icon: Icons.info_outline_rounded,
+        ),
+      ]);
+    }
+    return Row(children: bits);
   }
 
-  Widget _action(BotTokens t, IconData ic, String label,
-      {bool primary = false, required VoidCallback onTap}) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 11),
-        decoration: BoxDecoration(
-          color: primary ? t.accent : t.elevated,
-          border: Border.all(color: primary ? t.accent : t.line),
-          borderRadius: BorderRadius.circular(10),
+  // ---- by chain ------------------------------------------------------------
+
+  Widget _byChain(pf.Portfolio p) {
+    final chains = p.byChain.where((c) => (c['usd'] as num) > 0).toList();
+    final wc = context.read<WalletController>();
+    if (chains.isEmpty) {
+      return const BkCard(
+        tone: BkCardTone.sunken,
+        child: Row(
+          children: [
+            Icon(Icons.pie_chart_outline_rounded,
+                size: 18, color: Bk.textTertiary),
+            BkSpace.hMd,
+            Expanded(
+              child: Text(
+                'Nothing priced yet, so there is no split to show. Priced '
+                'assets appear here by chain.',
+                style: BkType.bodySm,
+              ),
+            ),
+          ],
         ),
-        child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          Icon(ic, size: 15, color: primary ? Colors.white : t.ink),
-          const SizedBox(width: 7),
-          Text(label,
-              style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: primary ? Colors.white : t.ink)),
-        ]),
+      );
+    }
+    final top = (chains.first['pct'] as num).toDouble();
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Where your money is', style: BkType.titleSm),
+          BkSpace.gapXs,
+          const Text('Share of net worth, largest first.',
+              style: BkType.caption),
+          BkSpace.gapLg,
+          for (var i = 0; i < chains.length; i++) ...[
+            if (i > 0) BkSpace.gapMd,
+            _chainRow(chains[i], wc, top),
+          ],
+        ],
       ),
     );
   }
 
-  Widget _byChain(BotTokens t, pf.Portfolio p) {
-    final chains = p.byChain.where((c) => (c['usd'] as num) > 0).toList();
-    final wc = context.read<WalletController>();
-    return WCard(
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('BY CHAIN',
-            style: TextStyle(
-                fontSize: 11, letterSpacing: 1.4, fontWeight: FontWeight.w600, color: t.inkFaint)),
-        const SizedBox(height: 14),
-        if (chains.isEmpty)
-          Text('nothing priced yet', style: TextStyle(fontSize: 13, color: t.inkMuted))
-        else ...[
-          ClipRRect(
-            borderRadius: BorderRadius.circular(7),
-            child: SizedBox(
-              height: 12,
-              child: Row(children: [
-                for (final c in chains)
-                  Expanded(
-                    flex: ((c['pct'] as num) * 100).round().clamp(1, 1 << 20),
-                    child: Container(
-                      margin: const EdgeInsets.only(right: 2),
-                      color: colorForChain('${c['chain']}', t),
-                    ),
-                  ),
-              ]),
+  Widget _chainRow(Map<String, dynamic> c, WalletController wc, double topPct) {
+    final pct = (c['pct'] as num).toDouble();
+    final usd = (c['usd'] as num).toDouble();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            ChainIcon('${c['chain']}', radius: 9),
+            BkSpace.hSm,
+            Expanded(
+              child: Text(wc.chainLabel('${c['chain']}'),
+                  style: BkType.bodySm.copyWith(color: Bk.textPrimary),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
             ),
-          ),
-          const SizedBox(height: 16),
-          for (final c in chains) _chainLegendRow(t, c, wc),
-        ],
-      ]),
+            BkSpace.hSm,
+            Text(walletFormatUsd(usd), style: BkType.amountSm),
+            BkSpace.hSm,
+            SizedBox(
+              width: 52,
+              child: Text('${pct.toStringAsFixed(1)}%',
+                  textAlign: TextAlign.right,
+                  style: BkType.amountSm.copyWith(color: Bk.textTertiary)),
+            ),
+          ],
+        ),
+        BkSpace.gapSm,
+        // Length against the LARGEST chain, so the smallest slice is still
+        // visible — the percentage beside it carries the absolute share.
+        BkMeter(fraction: topPct <= 0 ? 0 : pct / topPct),
+      ],
     );
   }
 
-  Widget _chainLegendRow(BotTokens t, Map<String, dynamic> c, WalletController wc) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 9),
-      child: Row(children: [
-        Container(
-          width: 9,
-          height: 9,
-          decoration: BoxDecoration(
-              color: colorForChain('${c['chain']}', t), borderRadius: BorderRadius.circular(3)),
-        ),
-        const SizedBox(width: 10),
-        Text(wc.chainLabel('${c['chain']}'), style: TextStyle(fontSize: 13, color: t.ink)),
-        const Spacer(),
-        Text('\$${_grouped((c['usd'] as num).toDouble())}',
-            style: TextStyle(fontSize: 13, color: t.ink, fontFamily: kMonoFamily)),
-        SizedBox(
-          width: 56,
-          child: Text('${(c['pct'] as num).toStringAsFixed(1)}%',
-              textAlign: TextAlign.right,
-              style: TextStyle(fontSize: 13, color: t.inkFaint, fontFamily: kMonoFamily)),
-        ),
-      ]),
-    );
-  }
+  // ---- holdings ------------------------------------------------------------
 
-  Widget _holdingRow(BotTokens t, Map<String, dynamic> h, {required bool last}) {
+  Widget _holdingTile(Map<String, dynamic> h) {
     final wc = context.read<WalletController>();
     final symbol = '${h['symbol']}';
+    final chain = '${h['chain']}';
+    final asset = (h['asset'] is Map)
+        ? (h['asset'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
     final decimals = (h['decimals'] as num?)?.toInt() ?? 0;
     final amount = _amount('${h['amountBase']}', decimals);
     final priced = h['pricedOk'] == true;
+    final usd = priced ? (h['usd'] as num?)?.toDouble() : null;
     // BLOCK-denominated rows (native BLOCK, BLOCK-20/USDB, WBLOCK) are priced in
-    // BLOCK, never USD — show BLOCK units + an honest "no USD oracle" note.
-    final blockDenom = isBlockDenominated(chain: '${h['chain']}', symbol: symbol);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-      decoration: BoxDecoration(
-        border: last ? null : Border(bottom: BorderSide(color: t.lineSoft)),
+    // BLOCK, never USD — BkAmount drops the fiat value for them structurally.
+    final blockDenom = isBlockDenominated(chain: chain, symbol: symbol);
+    final contract = asset['address']?.toString();
+
+    return BkTile(
+      leading: AssetIcon(
+        chainId: chain,
+        symbol: symbol,
+        isToken: '${asset['kind'] ?? 'native'}' != 'native',
+        logoUri: asset['logo']?.toString(),
+        address: contract,
+        radius: 17,
       ),
-      child: Row(children: [
-        TokenBubble(label: symbol),
-        const SizedBox(width: 13),
-        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(symbol, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.ink)),
-          Text(wc.chainLabel('${h['chain']}'), style: TextStyle(fontSize: 12, color: t.inkMuted)),
-        ]),
-        const Spacer(),
-        Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-          Text(blockDenom ? _fmtBlock(amount, symbol) : '$amount $symbol',
-              style: TextStyle(fontSize: 13, color: t.ink, fontFamily: kMonoFamily)),
-          if (blockDenom)
-            Text('priced in BLOCK',
-                style: TextStyle(fontSize: 12, color: t.inkFaint))
-          else if (priced)
-            Text('\$${_grouped((h['usd'] as num).toDouble())}',
-                style: TextStyle(fontSize: 12, color: t.inkFaint, fontFamily: kMonoFamily))
-          else
-            const WTag('UNPRICED', bordered: true),
-        ]),
-      ]),
+      title: symbol,
+      subtitle: wc.chainLabel(chain),
+      chevron: false,
+      trailing: Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BkAmount(
+            amount: amount,
+            symbol: symbol,
+            chain: chain,
+            usd: usd,
+            alignEnd: true,
+            showTicker: false,
+          ),
+          if (blockDenom) ...[
+            const SizedBox(height: BkSpace.xxs),
+            const Text('in BLOCK only', style: BkType.caption),
+          ] else if (!priced) ...[
+            const SizedBox(height: BkSpace.xs),
+            const BkBadge(label: 'No price', tone: BkTone.warn),
+          ],
+        ],
+      ),
+      onTap: () {
+        final ref = WalletAsset(
+          chain: chain,
+          symbol: symbol,
+          name: asset['name']?.toString(),
+          contract: contract,
+          decimals: decimals,
+          logoUri: asset['logo']?.toString(),
+          amount: amount,
+        );
+        openWalletAsset(context, ref,
+            fallback: () => _assetSheet(h, ref, usd: usd, priced: priced));
+      },
     );
   }
 
-  Widget _footnote(BotTokens t, IconData ic, String text) => Row(
+  /// The fallback detail view for one holding, built only from the numbers
+  /// already on this screen. Its one action is the real send flow, with the
+  /// chain already chosen — one tap instead of three.
+  Future<void> _assetSheet(
+    Map<String, dynamic> h,
+    WalletAsset ref, {
+    double? usd,
+    required bool priced,
+  }) async {
+    final wc = context.read<WalletController>();
+    final price = priced ? (h['priceUsd'] as num?)?.toDouble() : null;
+    final priceLabel =
+        BkFiat.label(price, chain: ref.chain, symbol: ref.symbol);
+    final valueLabel = BkFiat.label(usd, chain: ref.chain, symbol: ref.symbol);
+    await bkShowSheet<void>(
+      context,
+      title: ref.name?.isNotEmpty == true ? ref.name! : ref.symbol,
+      subtitle: wc.chainLabel(ref.chain),
+      builder: (ctx) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(ic, size: 14, color: t.inkFaint),
-          const SizedBox(width: 8),
-          Expanded(
-              child: Text(text, style: TextStyle(fontSize: 12, color: t.inkFaint, height: 1.4))),
+          BkAmount(
+            amount: ref.amount ?? '0',
+            symbol: ref.symbol,
+            chain: ref.chain,
+            size: BkAmountSize.title,
+            label: 'You hold',
+          ),
+          BkSpace.gapLg,
+          BkKeyValue(label: 'Network', text: wc.chainLabel(ref.chain)),
+          if (priceLabel != null)
+            BkKeyValue(label: 'Price per ${ref.symbol}', text: priceLabel),
+          if (valueLabel != null)
+            BkKeyValue(label: 'Value', text: valueLabel, emphasize: true),
+          if (priceLabel == null && valueLabel == null)
+            BkKeyValue(
+              label: 'Value',
+              text: '—',
+              hint: isBlockDenominated(chain: ref.chain, symbol: ref.symbol)
+                  ? 'BLOCK assets are shown in BLOCK — there is no BLOCK/USD rate.'
+                  : 'No price source covers this token, so it is not counted.',
+            ),
+          if ((ref.contract ?? '').isNotEmpty) ...[
+            BkSpace.gapSm,
+            BkKeyValue(
+                label: 'Contract', text: shortAddr(ref.contract!), mono: true),
+          ],
+          BkSpace.gapSm,
+        ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Send ${ref.symbol}',
+          icon: Icons.north_east_rounded,
+          onPressed: () {
+            Navigator.of(sheetCtx).pop();
+            widget.onSend(chain: ref.chain);
+          },
+        ),
+      ),
+    );
+  }
+
+  // ---- footnotes, loading, error ------------------------------------------
+
+  Widget _footnotes(int unpriced, int blockCount) {
+    final lines = <String>[
+      'Unpriced tokens are shown but never counted in net worth — a balance is '
+          'never guessed.${unpriced > 0 ? ' Right now: $unpriced.' : ''}',
+      if (blockCount > 0)
+        'BLOCK-chain assets are shown in BLOCK. There is no BLOCK/US-dollar '
+            'rate, so they are not part of the dollar figure above.',
+    ];
+    return BkCard(
+      tone: BkCardTone.sunken,
+      padding: const EdgeInsets.all(BkSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var i = 0; i < lines.length; i++) ...[
+            if (i > 0) BkSpace.gapSm,
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.only(top: 1),
+                  child: Icon(Icons.info_outline_rounded,
+                      size: 14, color: Bk.textTertiary),
+                ),
+                BkSpace.hSm,
+                Expanded(child: Text(lines[i], style: BkType.caption)),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _loading() => ListView(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.xl),
+        children: [
+          const BkCard(
+            padding: EdgeInsets.fromLTRB(
+                BkSpace.lg, BkSpace.xl, BkSpace.lg, BkSpace.lg),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                BkSkeleton(width: 150, height: 11),
+                SizedBox(height: BkSpace.md),
+                BkSkeleton(width: 220, height: 38, radius: BkRadius.md),
+                SizedBox(height: BkSpace.lg),
+                BkSkeleton(height: 72, radius: BkRadius.md),
+              ],
+            ),
+          ),
+          const BkSectionHeader(title: 'Holdings', subtitle: 'Loading…'),
+          BkCard(padding: EdgeInsets.zero, child: BkSkeleton.tiles(count: 4)),
         ],
       );
 
-  Widget _empty(BotTokens t, String msg) => Padding(
-        padding: const EdgeInsets.all(22),
-        child: Center(child: Text(msg, style: TextStyle(color: t.inkMuted, fontSize: 13))),
+  Widget _errorState(String detail) => ListView(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.xl),
+        children: [
+          BkErrorBanner(
+            message: "Couldn't load your portfolio",
+            fix: 'Check your connection, then try again. Your coins are safe '
+                'either way — this screen only reads balances.',
+            detail: detail,
+            onRetry: () async => _reload(),
+          ),
+        ],
       );
 
-  Widget _error(BotTokens t, String msg) => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Icon(Icons.error_outline, color: t.loss, size: 36),
-            const SizedBox(height: 12),
-            Text(msg, textAlign: TextAlign.center, style: TextStyle(color: t.inkMuted)),
-            const SizedBox(height: 12),
-            OutlinedButton(onPressed: _reload, child: const Text('Retry')),
-          ]),
-        ),
-      );
-
-  /// Render a BLOCK-denominated holding's value in BLOCK-chain units (its own
-  /// symbol) — never a $ figure (there is no BLOCK/USD oracle). [amount] is the
-  /// already-formatted whole-unit amount.
-  static String _fmtBlock(String amount, String symbol) => '$amount $symbol';
-
+  /// Whole-unit display amount from a base-unit string. Exact: the value never
+  /// passes through a double on the way to the screen.
   static String _amount(String base, int decimals) {
     try {
-      final s = formatUnits(base, decimals);
-      final d = double.tryParse(s);
-      if (d == null) return s;
-      // trim to a sane number of significant figures for display
-      if (d == d.roundToDouble() && d.abs() < 1e15) return _grouped(d, maxDec: 0);
-      return _grouped(d, maxDec: 4);
+      return walletFormatAmount(formatUnits(base, decimals));
     } catch (_) {
       return base;
     }
-  }
-
-  static String _grouped(double v, {int maxDec = 2}) {
-    final neg = v < 0;
-    final a = v.abs();
-    final fixed = a.toStringAsFixed(maxDec);
-    final parts = fixed.split('.');
-    final intPart = parts[0];
-    final buf = StringBuffer();
-    for (var i = 0; i < intPart.length; i++) {
-      if (i > 0 && (intPart.length - i) % 3 == 0) buf.write(',');
-      buf.write(intPart[i]);
-    }
-    var out = buf.toString();
-    if (parts.length > 1 && maxDec > 0) {
-      var frac = parts[1].replaceAll(RegExp(r'0+$'), '');
-      if (frac.isNotEmpty) out = '$out.$frac';
-    }
-    return neg ? '−$out' : out;
   }
 }

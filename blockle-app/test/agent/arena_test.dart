@@ -16,7 +16,6 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:blockle_app/agent/arena.dart' as A;
 import 'package:blockle_app/agent/bots.dart' as B;
-import 'package:blockle_app/agent/bot_templates.dart' as T;
 
 Map<String, dynamic> _loadVectors() {
   for (final p in const [

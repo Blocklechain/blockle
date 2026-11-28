@@ -12,6 +12,11 @@
 // WIF, EVM 0x-hex, Solana base58, and the BLOCK ML-DSA key where available) and
 // a shareable / saveable Bitcoin-Core `importwallet` dump for BTC/LTC/DOGE.
 //
+// Presentation note: this is the most dangerous screen in the app, so it says
+// plainly what is at stake before the action, the reveal button is DESTRUCTIVE
+// and sits ABOVE a safe "Not now" (which is what the thumb rests on), and every
+// secret is rendered in the shared mono/tabular style with a copy control.
+//
 // SAFETY: this screen does NOT fork or weaken the gate and does NOT touch the
 // export module's logic — it only calls it. Secrets are rendered on-device,
 // never logged, never sent to any network / agent / telemetry sink.
@@ -27,6 +32,9 @@ import '../multichain/wallet_export.dart' as wx;
 import '../state/app_state.dart';
 import '../state/multichain_controller.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/motion.dart';
+import '../ui/tokens.dart';
 import 'wallet/security_sheet.dart';
 
 /// The gate inputs the export view needs. Settings builds the real one from the
@@ -78,7 +86,9 @@ class ExportSecretsScreen extends StatefulWidget {
 class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
   late WalletExportSource _source;
   bool _busy = false;
-  String? _blocked; // human reason when the gate blocked the export
+
+  /// Human reason + the next step when the gate blocked the export.
+  ({String message, String fix})? _blocked;
   wx.ExportResult? _result;
 
   @override
@@ -136,9 +146,18 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
       } else {
         _result = null;
         _blocked = switch (res.reason) {
-          'locked' => 'Unlock your wallet first, then try again.',
-          'declined' => 'Export cancelled — nothing was revealed.',
-          _ => 'Export was blocked — nothing was revealed.',
+          'locked' => (
+              message: 'Unlock your wallet first, then try again.',
+              fix: 'Your keys cannot be read while the vault is locked.',
+            ),
+          'declined' => (
+              message: 'Export cancelled — nothing was revealed.',
+              fix: 'Start again whenever you are somewhere private.',
+            ),
+          _ => (
+              message: 'Export was blocked — nothing was revealed.',
+              fix: 'Unlock the wallet and try again.',
+            ),
         };
       }
     });
@@ -146,54 +165,88 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Export')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: Bk.bad.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Bk.bad.withValues(alpha: 0.4)),
-            ),
-            child: const Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+    final revealed = _result != null;
+    return BkScaffold(
+      title: 'Export secrets',
+      subtitle: 'Everything here is shown on this device only.',
+      scrollable: true,
+      footer: revealed
+          ? BkButton.secondary(
+              label: 'Done',
+              onPressed: () => Navigator.of(context).maybePop(),
+            )
+          : Column(
               children: [
-                Icon(Icons.warning_amber_rounded, color: Bk.bad),
-                SizedBox(width: 12),
-                Expanded(
-                  child: Text(wx.dangerWarning,
-                      style: TextStyle(height: 1.45, fontSize: 13)),
+                // Disabled while a gate/export is in flight (guards
+                // double-tap). No spinner here: the confirm sheet is the modal
+                // in flight, and an indeterminate spinner would animate
+                // forever behind it.
+                BkButton.destructive(
+                  label: 'Reveal & export secrets',
+                  icon: Icons.vpn_key_outlined,
+                  onPressed: _busy ? null : _export,
+                  disabledReason: 'Waiting for the confirmation you opened.',
+                ),
+                BkSpace.gapSm,
+                // The SAFE option sits bottom-most, where the thumb rests.
+                BkButton.secondary(
+                  label: 'Not now',
+                  onPressed: () => Navigator.of(context).maybePop(),
                 ),
               ],
             ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const BkNotice(
+            message: wx.dangerWarning,
+            tone: BkTone.bad,
+            icon: Icons.warning_amber_rounded,
           ),
-          const SizedBox(height: 18),
-          const Text(
-            'This reveals the recovery phrase, raw seed and every per-chain '
-            'private key for the active account, plus a Bitcoin-Core '
-            'importwallet dump for BTC/LTC/DOGE. You must unlock and confirm '
-            'the danger warning first.',
-            style: TextStyle(color: Bk.muted, height: 1.45),
-          ),
-          const SizedBox(height: 20),
-          if (_result == null)
-            FilledButton.icon(
-              // Disabled while a gate/export is in flight (guards double-tap).
-              // No spinner here: the confirm sheet is the modal in flight, and
-              // an indeterminate spinner would animate forever behind it.
-              onPressed: _busy ? null : _export,
-              style: FilledButton.styleFrom(backgroundColor: Bk.bad),
-              icon: const Icon(Icons.vpn_key_outlined),
-              label: const Text('Reveal & export secrets'),
-            ),
           if (_blocked != null) ...[
-            const SizedBox(height: 14),
-            Text(_blocked!, style: const TextStyle(color: Bk.bad)),
+            BkSpace.gapLg,
+            BkErrorBanner(
+              message: _blocked!.message,
+              fix: _blocked!.fix,
+              onDismiss: () => setState(() => _blocked = null),
+            ),
+          ],
+          if (!revealed) ...[
+            const BkSectionHeader(title: 'What a reveal shows'),
+            const BkCard(
+              tone: BkCardTone.sunken,
+              padding: EdgeInsets.symmetric(
+                  horizontal: BkSpace.lg, vertical: BkSpace.sm),
+              child: Column(
+                children: [
+                  BkKeyValue(
+                    label: 'Your 12-word phrase',
+                    text: 'On screen',
+                    hint: 'Plus the raw seed it derives',
+                  ),
+                  BkKeyValue(
+                    label: 'Per-chain keys',
+                    text: 'BTC · LTC · DOGE · EVM · SOL …',
+                    hint: 'One secret key per network, with its address',
+                  ),
+                  BkKeyValue(
+                    label: 'Bitcoin-Core backup',
+                    text: 'importwallet file',
+                    hint: 'For restoring BTC / LTC / DOGE in Core',
+                  ),
+                ],
+              ),
+            ),
+            BkSpace.gapLg,
+            const Text(
+              'You will be asked to unlock and to confirm the warning above '
+              'before anything appears. Nobody from Blockle will ever ask you '
+              'for these.',
+              style: BkType.bodySm,
+            ),
           ],
           if (_result != null) ..._results(_result!),
+          BkSpace.gapXl,
         ],
       ),
     );
@@ -203,15 +256,16 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
     final out = <Widget>[];
     final mn = r.mnemonic;
     if (mn != null) {
-      out.add(_block('Recovery phrase', mn.mnemonic, mono: true));
+      out.add(_head('RECOVERY'));
+      out.add(_block('Recovery phrase', mn.mnemonic));
       if (mn.passphrase.isNotEmpty) {
-        out.add(_block('Passphrase', mn.passphrase, mono: true));
+        out.add(_block('Passphrase', mn.passphrase));
       }
-      out.add(_block('Seed (hex)', mn.seedHex, mono: true));
+      out.add(_block('Seed (hex)', mn.seedHex));
     }
     final keys = r.keys;
     if (keys != null) {
-      out.add(_head('Private keys'));
+      out.add(_head('PRIVATE KEYS'));
       const order = [
         'bitcoin',
         'litecoin',
@@ -235,52 +289,38 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
     if (block != null) out.add(_keyCard('block', block));
     final dumps = r.dumps;
     if (dumps != null && dumps.isNotEmpty) {
-      out.add(_head('Bitcoin-Core importwallet dumps'));
+      out.add(_head('BITCOIN-CORE IMPORTWALLET DUMPS'));
       for (final e in dumps.entries) {
-        out.add(_dumpCard(e.key, e.value['filename']!, e.value['text']!));
+        out.add(_dumpCard(e.value['filename']!, e.value['text']!));
       }
     }
     return out;
   }
 
-  Widget _head(String t) => Padding(
-        padding: const EdgeInsets.only(top: 22, bottom: 4),
-        child: Text(t.toUpperCase(),
-            style: const TextStyle(
-                color: Bk.muted,
-                fontSize: 12,
-                letterSpacing: 1,
-                fontWeight: FontWeight.w700)),
-      );
+  /// Section eyebrow. Kept uppercase: these headings separate secrets, and the
+  /// extra weight is the point.
+  Widget _head(String t) => BkSectionHeader(title: t);
 
-  Widget _block(String label, String value, {bool mono = false}) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 14),
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(14),
+  /// One revealed secret: label, a copy control, and the value in the shared
+  /// mono/tabular style so a transcription mistake is visible.
+  Widget _block(String label, String value) => Padding(
+        padding: const EdgeInsets.only(top: BkSpace.md),
+        child: BkCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  Expanded(
-                    child: Text(label,
-                        style: const TextStyle(
-                            color: Bk.muted, fontWeight: FontWeight.w700)),
-                  ),
-                  _copyBtn(value),
+                  Expanded(child: Text(label, style: BkType.titleSm)),
+                  _copyBtn(label, value),
                 ],
               ),
-              const SizedBox(height: 8),
-              SelectableText(value,
-                  style: mono ? kMono.copyWith(fontSize: 12) : null),
+              BkSpace.gapSm,
+              SelectableText(value, style: BkType.mono),
             ],
           ),
         ),
-      ),
-    );
-  }
+      );
 
   Widget _keyCard(String chain, wx.ChainKey k) {
     final secret = k.wif ?? k.privateKey ?? k.secretKey ?? '';
@@ -297,91 +337,94 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
     final label =
         labels[chain] ?? (chain[0].toUpperCase() + chain.substring(1));
     return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(label,
-                        style: const TextStyle(fontWeight: FontWeight.w700)),
-                  ),
-                  if (k.scheme != null)
-                    Text(k.scheme!,
-                        style: const TextStyle(color: Bk.muted, fontSize: 11)),
-                  _copyBtn(secret),
+      padding: const EdgeInsets.only(top: BkSpace.md),
+      child: BkCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(child: Text(label, style: BkType.titleSm)),
+                if (k.scheme != null) ...[
+                  BkBadge(label: k.scheme!),
+                  BkSpace.hSm,
                 ],
-              ),
-              const SizedBox(height: 6),
-              const Text('Address', style: _tiny),
-              SelectableText(k.address, style: kMono.copyWith(fontSize: 11)),
-              const SizedBox(height: 6),
-              Text(k.wif != null ? 'WIF' : 'Private key', style: _tiny),
-              SelectableText(secret, style: kMono.copyWith(fontSize: 11)),
-            ],
-          ),
+                _copyBtn('$label key', secret),
+              ],
+            ),
+            BkSpace.gapMd,
+            const Text('Address', style: BkType.labelSm),
+            const SizedBox(height: BkSpace.xxs),
+            SelectableText(k.address, style: BkType.mono),
+            BkSpace.gapMd,
+            Text(k.wif != null ? 'WIF (private key)' : 'Private key',
+                style: BkType.labelSm),
+            const SizedBox(height: BkSpace.xxs),
+            SelectableText(secret, style: BkType.mono),
+          ],
         ),
       ),
     );
   }
 
-  Widget _dumpCard(String chain, String filename, String text) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(14),
+  Widget _dumpCard(String filename, String text) => Padding(
+        padding: const EdgeInsets.only(top: BkSpace.md),
+        child: BkCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(filename,
-                  style: const TextStyle(fontWeight: FontWeight.w700)),
-              const SizedBox(height: 8),
-              SelectableText(text, style: kMono.copyWith(fontSize: 11)),
-              const SizedBox(height: 8),
+              Text(filename, style: BkType.titleSm),
+              BkSpace.gapSm,
+              BkCard(
+                tone: BkCardTone.sunken,
+                padding: const EdgeInsets.all(BkSpace.md),
+                radius: BkRadius.sm,
+                child: SelectableText(text, style: BkType.mono),
+              ),
+              BkSpace.gapMd,
               Row(
                 children: [
-                  TextButton.icon(
-                    onPressed: () => _copy(text),
-                    icon: const Icon(Icons.copy, size: 16),
-                    label: const Text('Copy'),
+                  BkButton.secondary(
+                    label: 'Copy',
+                    icon: Icons.copy_rounded,
+                    size: BkButtonSize.compact,
+                    expand: false,
+                    onPressed: () => _copy(filename, text),
                   ),
-                  TextButton.icon(
+                  BkSpace.hSm,
+                  BkButton.ghost(
+                    label: 'Share',
+                    icon: Icons.ios_share_rounded,
                     onPressed: () => Share.share(text, subject: filename),
-                    icon: const Icon(Icons.ios_share, size: 16),
-                    label: const Text('Share'),
                   ),
-                  TextButton.icon(
+                  BkSpace.hSm,
+                  BkButton.ghost(
+                    label: 'Save',
+                    icon: Icons.save_alt_rounded,
                     onPressed: () => _save(filename, text),
-                    icon: const Icon(Icons.save_alt, size: 16),
-                    label: const Text('Save'),
                   ),
                 ],
               ),
             ],
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _copyBtn(String value) => IconButton(
-        tooltip: 'Copy',
-        icon: const Icon(Icons.copy, size: 18),
-        onPressed: () => _copy(value),
       );
 
-  static const TextStyle _tiny = TextStyle(color: Bk.muted, fontSize: 11);
+  Widget _copyBtn(String what, String value) => BkIconButton(
+        icon: Icons.copy_rounded,
+        tooltip: 'Copy $what',
+        color: Bk.textSecondary,
+        onPressed: () => _copy(what, value),
+      );
 
-  void _copy(String value) {
+  void _copy(String what, String value) {
     Clipboard.setData(ClipboardData(text: value));
+    BkHaptics.success();
     if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Copied')));
+      bkSnack(context, 'Copied $what',
+          tone: BkTone.warn,
+          fix: 'Your clipboard now holds a secret — paste it where you need '
+              'it, then copy something else.');
     }
   }
 

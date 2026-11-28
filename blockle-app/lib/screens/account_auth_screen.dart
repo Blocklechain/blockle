@@ -2,12 +2,18 @@
 // and the [requireAccount] gate. Any page that needs a signed-in account calls
 // `await requireAccount(context)`; if the user isn't signed in it pushes this
 // screen (not a dead end), and returns whether they ended up signed in.
+//
+// Presentation is built entirely on the shared kit (lib/ui/*): one segmented
+// control picks the mode, the fields are labelled above, and the single primary
+// action lives in the scaffold footer where a thumb reaches it.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../state/multichain_controller.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/tokens.dart';
 
 /// True if a Blockle account session is active; otherwise push the sign-in /
 /// sign-up screen and return whether the user signed in. [reason] is shown at
@@ -31,8 +37,11 @@ class AccountAuthScreen extends StatefulWidget {
 class _AccountAuthScreenState extends State<AccountAuthScreen> {
   bool _signUp = false;
   bool _busy = false;
+  bool _showPassword = false;
   String? _error;
   String? _notice;
+  String? _emailError;
+  String? _passwordError;
   final _email = TextEditingController();
   final _password = TextEditingController();
   final _username = TextEditingController();
@@ -52,17 +61,29 @@ class _AccountAuthScreenState extends State<AccountAuthScreen> {
     final email = _email.text.trim();
     final pw = _password.text;
     if (!email.contains('@') || pw.isEmpty) {
-      setState(() => _error = 'Enter your email and password.');
+      setState(() {
+        _error = null;
+        _emailError = email.contains('@')
+            ? null
+            : 'Enter the email address you use for Blockle.';
+        _passwordError = pw.isEmpty ? 'Enter your password.' : null;
+      });
       return;
     }
     if (_signUp && pw.length < 10) {
-      setState(() => _error = 'Password must be at least 10 characters.');
+      setState(() {
+        _error = null;
+        _emailError = null;
+        _passwordError = 'Use at least 10 characters.';
+      });
       return;
     }
     setState(() {
       _busy = true;
       _error = null;
       _notice = null;
+      _emailError = null;
+      _passwordError = null;
     });
     try {
       if (_signUp) {
@@ -91,111 +112,128 @@ class _AccountAuthScreenState extends State<AccountAuthScreen> {
     }
   }
 
+  bool get _ready =>
+      _email.text.trim().contains('@') && _password.text.isNotEmpty;
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Bk.bg,
-      appBar: AppBar(title: Text(_signUp ? 'Create account' : 'Sign in')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
+    final reason = widget.reason;
+    return BkScaffold(
+      title: _signUp ? 'Create your account' : 'Sign in',
+      subtitle: _signUp
+          ? 'An account syncs your plan and bot settings. Your wallet keys never leave this device.'
+          : 'Sign in to your Blockle account. Your wallet keys stay on this device.',
+      scrollable: true,
+      footer: BkButton.primary(
+        label: _signUp ? 'Create account' : 'Sign in',
+        loading: _busy,
+        onPressed: _ready ? _submit : null,
+        disabledReason: 'Enter your email and password first.',
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (widget.reason != null) ...[
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Bk.accent.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Bk.accent.withValues(alpha: 0.4)),
-              ),
-              child: Text(widget.reason!,
-                  style: const TextStyle(color: Bk.text, fontSize: 13, height: 1.4)),
-            ),
-            const SizedBox(height: 16),
+          if ((reason ?? '').isNotEmpty) ...[
+            BkNotice(message: reason!, icon: Icons.lock_outline_rounded),
+            BkSpace.gapLg,
           ],
-          Text(
-            _signUp
-                ? 'Create a Blockle account to sync your plan, copy-trade configs, '
-                    'and run server-side bots. Your wallet keys stay on this device.'
-                : 'Sign in to your Blockle account.',
-            style: const TextStyle(color: Bk.muted, fontSize: 13, height: 1.5),
+          BkSegmented<bool>(
+            value: _signUp,
+            onChanged: (v) => setState(() {
+              _signUp = v;
+              _error = null;
+              _notice = null;
+              _emailError = null;
+              _passwordError = null;
+            }),
+            segments: const [
+              BkSegment(value: false, label: 'Sign in'),
+              BkSegment(value: true, label: 'Create account'),
+            ],
           ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _email,
-            keyboardType: TextInputType.emailAddress,
-            autofillHints: const [AutofillHints.email],
-            decoration: const InputDecoration(labelText: 'Email'),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _password,
-            obscureText: true,
-            autofillHints: const [AutofillHints.password],
-            decoration: InputDecoration(
-                labelText: 'Password',
-                helperText: _signUp ? 'At least 10 characters' : null),
-          ),
-          if (_signUp) ...[
-            const SizedBox(height: 12),
-            TextField(
-              controller: _username,
-              decoration: const InputDecoration(
-                  labelText: 'Username (optional)', hintText: 'public handle'),
-            ),
-          ] else ...[
-            const SizedBox(height: 12),
-            TextField(
-              controller: _totp,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                  labelText: '2FA code (if enabled)', hintText: '000000'),
-            ),
-          ],
+          BkSpace.gapLg,
           if (_notice != null) ...[
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Bk.good.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Bk.good.withValues(alpha: 0.4)),
-              ),
-              child: Text(_notice!, style: const TextStyle(color: Bk.good, fontSize: 12.5)),
+            BkNotice(
+              message: _notice!,
+              tone: BkTone.good,
+              icon: Icons.mark_email_read_outlined,
+              onDismiss: () => setState(() => _notice = null),
             ),
+            BkSpace.gapLg,
           ],
           if (_error != null) ...[
-            const SizedBox(height: 14),
-            Text(_error!, style: const TextStyle(color: Bk.bad, fontSize: 13)),
+            BkErrorBanner(
+              message: _signUp
+                  ? "Couldn't create your account"
+                  : "Couldn't sign you in",
+              fix: _error,
+              onDismiss: () => setState(() => _error = null),
+            ),
+            BkSpace.gapLg,
           ],
-          const SizedBox(height: 18),
-          FilledButton(
-            onPressed: _busy ? null : _submit,
-            style: FilledButton.styleFrom(
-                minimumSize: const Size.fromHeight(50), backgroundColor: Bk.accent),
-            child: _busy
-                ? const SizedBox(
-                    width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                : Text(_signUp ? 'Create account' : 'Sign in',
-                    style: const TextStyle(fontWeight: FontWeight.w700, color: Colors.white)),
+          BkField(
+            label: 'Email',
+            controller: _email,
+            keyboardType: TextInputType.emailAddress,
+            textInputAction: TextInputAction.next,
+            enabled: !_busy,
+            autofocus: true,
+            hintText: 'you@example.com',
+            errorText: _emailError,
+            icon: Icons.alternate_email_rounded,
+            onChanged: (_) => setState(() => _emailError = null),
           ),
-          const SizedBox(height: 12),
-          Center(
-            child: TextButton(
-              onPressed: _busy
-                  ? null
-                  : () => setState(() {
-                        _signUp = !_signUp;
-                        _error = null;
-                        _notice = null;
-                      }),
-              child: Text(
-                _signUp
-                    ? 'Already have an account? Sign in'
-                    : "New to Blockle? Create an account",
-                style: const TextStyle(color: Bk.accent),
-              ),
+          BkSpace.gapLg,
+          BkField(
+            label: 'Password',
+            controller: _password,
+            obscureText: !_showPassword,
+            enabled: !_busy,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) {
+              if (_ready && !_busy) _submit();
+            },
+            helper: _signUp ? 'At least 10 characters.' : null,
+            errorText: _passwordError,
+            icon: Icons.lock_outline_rounded,
+            onChanged: (_) => setState(() => _passwordError = null),
+            trailing: BkIconButton(
+              icon: _showPassword
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined,
+              tooltip: _showPassword ? 'Hide password' : 'Show password',
+              color: Bk.textSecondary,
+              onPressed: () => setState(() => _showPassword = !_showPassword),
             ),
           ),
+          BkSpace.gapLg,
+          if (_signUp)
+            BkField(
+              label: 'Public handle (optional)',
+              controller: _username,
+              enabled: !_busy,
+              hintText: 'How others see you on leaderboards',
+              helper: 'You can add or change this later.',
+            )
+          else
+            BkField(
+              label: 'Two-factor code (optional)',
+              controller: _totp,
+              keyboardType: TextInputType.number,
+              enabled: !_busy,
+              hintText: '000000',
+              mono: true,
+              helper: 'Only needed if you turned on two-factor authentication.',
+            ),
+          BkSpace.gapXl,
+          Text(
+            _signUp
+                ? 'Creating an account sends you a verification email. Once you '
+                    'confirm it, come back here and sign in.'
+                : 'No account yet? Switch to Create account above — it is free.',
+            style: BkType.caption,
+          ),
+          BkSpace.gapLg,
         ],
       ),
     );

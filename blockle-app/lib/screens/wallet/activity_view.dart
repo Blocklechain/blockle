@@ -1,15 +1,23 @@
 // activity_view.dart — the ACTIVITY surface (docs/design/wallet "ACTIVITY").
 // The aggregated cross-chain feed from activity(), showing the security-decoder
-// labels (same decode as the pre-sign preview) and FLAGGED counterparties inline.
-// Honest "unavailable" notes per chain when no indexer is wired — never a fake
-// empty feed. Read-only.
+// labels (the same decode as the pre-sign preview) and flagged counterparties
+// inline. Honest "no history source for this chain" notices — never a fake
+// empty feed, never an invented timestamp or amount. Read-only.
+//
+// Built entirely on the shared kit (lib/ui) — see lib/ui/README.md.
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../multichain/activity.dart' as act;
+import '../../multichain/chains/chain_adapter.dart' show formatUnits;
+import '../../services/open_url.dart';
 import '../../state/wallet_controller.dart';
-import '../bots/bots_tokens.dart';
+import '../../theme.dart';
+import '../../ui/components.dart';
+import '../../ui/motion.dart';
+import '../../ui/tokens.dart';
 import 'wallet_widgets.dart';
 
 class ActivityView extends StatefulWidget {
@@ -33,164 +41,268 @@ class _ActivityViewState extends State<ActivityView> {
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return RefreshIndicator(
-      color: t.accent,
-      backgroundColor: t.surface,
+    return BkPullToRefresh(
       onRefresh: () async => _reload(),
       child: FutureBuilder<act.ActivityResult>(
         future: _future,
         builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return Center(child: CircularProgressIndicator(color: t.accent));
-          }
+          if (snap.connectionState != ConnectionState.done) return _loading();
+          if (snap.hasError) return _errorState('${snap.error}');
           final res = snap.data;
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 90),
-            children: [
-              const SectionHead(title: 'Activity', count: 'all chains'),
-              if (res == null || res.items.isEmpty)
-                WCard(child: _emptyOrNotes(t, res)),
-              if (res != null && res.items.isNotEmpty)
-                WCard(
-                  child: Column(children: [
-                    for (var i = 0; i < res.items.length; i++)
-                      _row(t, res.items[i], last: i == res.items.length - 1),
-                  ]),
-                ),
-              if (res != null && res.notes.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                for (final n in res.notes) _note(t, '${n['note']}'),
+          final items = res?.items ?? const <Map<String, dynamic>>[];
+          final notes = res?.notes ?? const <Map<String, dynamic>>[];
+          return BkFadeIn(
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(
+                  BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.xl),
+              children: [
+                if (items.isEmpty)
+                  _emptyState(notes.isNotEmpty)
+                else ...[
+                  BkSectionHeader(
+                    title: 'Recent activity',
+                    subtitle:
+                        '${items.length} across every chain · tap one to open it in the explorer',
+                    padding: const EdgeInsets.only(bottom: BkSpace.sm),
+                  ),
+                  BkCard(
+                    padding: EdgeInsets.zero,
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < items.length; i++) ...[
+                          if (i > 0) const BkDivider(indent: BkSpace.lg),
+                          _row(items[i]),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+                if (notes.isNotEmpty) ...[
+                  const BkSectionHeader(
+                    title: 'Chains without a history source',
+                    subtitle:
+                        'These are not empty — the wallet simply has nothing to read them with yet.',
+                  ),
+                  for (final n in notes) ...[
+                    BkNotice(
+                      message: _noteText(n),
+                      tone: BkTone.info,
+                      icon: Icons.cloud_off_rounded,
+                    ),
+                    BkSpace.gapSm,
+                  ],
+                ],
               ],
-            ],
+            ),
           );
         },
       ),
     );
   }
 
-  Widget _emptyOrNotes(BotTokens t, act.ActivityResult? res) => Padding(
-        padding: const EdgeInsets.all(22),
-        child: Column(children: [
-          Icon(Icons.history, color: t.inkFaint, size: 30),
-          const SizedBox(height: 10),
-          Text(
-            (res?.notes.isNotEmpty ?? false)
-                ? 'No history to show yet — the per-chain indexers are not configured.'
-                : 'No activity yet.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: t.inkMuted, fontSize: 13),
-          ),
-        ]),
-      );
+  // ---- one entry -----------------------------------------------------------
 
-  Widget _row(BotTokens t, Map<String, dynamic> a, {required bool last}) {
+  Widget _row(Map<String, dynamic> a) {
     final wc = context.read<WalletController>();
     final kind = '${a['kind']}';
     final direction = '${a['direction']}';
     final flagged = a['flagged'] == true;
+    final status = '${a['status'] ?? 'confirmed'}';
+    final pending = status.toLowerCase() != 'confirmed';
     final counterparty = a['counterparty'];
-    final summary = a['summary'] == null ? _fallbackLead(kind, direction) : '${a['summary']}';
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-      decoration: BoxDecoration(
-        border: last ? null : Border(bottom: BorderSide(color: t.lineSoft)),
+    final txid = '${a['txid'] ?? ''}';
+    final explorer = a['explorerUrl']?.toString();
+    final summary =
+        a['summary'] == null ? _fallbackLead(kind, direction) : '${a['summary']}';
+    final amt = _amountOf(a);
+
+    final when = walletRelativeTime(a['ts'] as num?);
+    final subtitle = [
+      wc.chainLabel('${a['chain']}'),
+      if (when.isNotEmpty) when,
+      if (counterparty != null) shortAddr('$counterparty'),
+    ].join(' · ');
+
+    return BkTile(
+      leading: BkIconBadge(
+        icon: _iconFor(kind, direction),
+        color: flagged
+            ? Bk.statusBad
+            : (direction == 'in' ? Bk.statusGood : Bk.textSecondary),
+        fill: flagged ? Bk.statusBadWash : Bk.bgRaised2,
       ),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Container(
-          width: 34,
-          height: 34,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: t.elevated,
-            border: Border.all(color: t.line),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Icon(_iconFor(kind, direction), size: 16, color: t.inkMuted),
-        ),
-        const SizedBox(width: 13),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Flexible(
-                child: Text(summary,
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.ink),
-                    overflow: TextOverflow.ellipsis),
-              ),
-              if (flagged) ...[
-                const SizedBox(width: 8),
-                _flag(t),
-              ],
-            ]),
-            const SizedBox(height: 2),
-            Text(
-              '${wc.chainLabel('${a['chain']}')} · ${a['status']}'
-              '${counterparty != null ? ' · ${shortAddr('$counterparty')}' : ''}',
-              style: TextStyle(fontSize: 12, color: t.inkMuted),
-              overflow: TextOverflow.ellipsis,
+      title: summary,
+      subtitle: subtitle,
+      chevron: false,
+      trailing: Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (amt != null)
+            BkAmount(
+              amount: amt.text,
+              symbol: amt.symbol,
+              chain: '${a['chain']}',
+              sign: amt.sign,
+              alignEnd: true,
+              showTicker: amt.symbol.isNotEmpty,
             ),
-          ]),
-        ),
-        if (a['amountBase'] != null) ...[
-          const SizedBox(width: 10),
-          Text(
-            '${direction == 'in' ? '+' : direction == 'out' ? '−' : ''}${a['amountBase']}',
-            style: TextStyle(
-                fontSize: 12.5,
-                color: direction == 'in'
-                    ? t.gain
-                    : direction == 'out'
-                        ? t.ink
-                        : t.inkMuted,
-                fontFamily: kMonoFamily),
-          ),
+          if (flagged) ...[
+            const SizedBox(height: BkSpace.xs),
+            const BkBadge(
+              label: 'Flagged',
+              tone: BkTone.bad,
+              icon: Icons.warning_amber_rounded,
+            ),
+          ] else if (pending) ...[
+            const SizedBox(height: BkSpace.xs),
+            BkBadge(label: _statusWord(status), tone: BkTone.warn, dot: true),
+          ],
         ],
-      ]),
+      ),
+      onTap: () => _open(explorer, txid),
+      onLongPress: txid.isEmpty ? null : () => _copyId(txid),
     );
   }
 
-  Widget _flag(BotTokens t) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-        decoration: BoxDecoration(color: t.lossGhost, borderRadius: BorderRadius.circular(6)),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(Icons.warning_amber_rounded, size: 11, color: t.loss),
-          const SizedBox(width: 4),
-          Text('flagged',
-              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: t.loss)),
-        ]),
+  void _open(String? explorer, String txid) {
+    if (explorer != null && explorer.isNotEmpty) {
+      openExternal(explorer);
+      return;
+    }
+    if (txid.isNotEmpty) {
+      _copyId(txid);
+      return;
+    }
+    bkSnack(context, 'Nothing more to show for this entry',
+        fix: 'It arrived without a transaction id.');
+  }
+
+  void _copyId(String txid) {
+    Clipboard.setData(ClipboardData(text: txid));
+    bkSnack(context, 'Transaction ID copied', tone: BkTone.good);
+  }
+
+  // ---- states --------------------------------------------------------------
+
+  Widget _emptyState(bool hasNotes) => BkCard(
+        padding: EdgeInsets.zero,
+        child: BkEmptyState(
+          icon: Icons.history_rounded,
+          headline: hasNotes ? 'Nothing to show yet' : 'No activity yet',
+          body: hasNotes
+              ? 'No chain in this wallet has a history source wired up, so '
+                  'there is nothing to read. This is not a claim that your '
+                  'accounts are empty — see the note below.'
+              : 'Transfers, swaps and approvals appear here as soon as they '
+                  'happen, newest first.',
+          actionLabel: 'Check again',
+          onAction: _reload,
+        ),
       );
 
-  Widget _note(BotTokens t, String text) => Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Icon(Icons.info_outline, size: 13, color: t.inkFaint),
-          const SizedBox(width: 7),
-          Expanded(
-              child: Text(text, style: TextStyle(fontSize: 11.5, color: t.inkFaint, height: 1.4))),
-        ]),
+  Widget _loading() => ListView(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.xl),
+        children: [
+          const BkSectionHeader(
+            title: 'Recent activity',
+            subtitle: 'Reading every chain…',
+            padding: EdgeInsets.only(bottom: BkSpace.sm),
+          ),
+          BkCard(padding: EdgeInsets.zero, child: BkSkeleton.tiles(count: 5)),
+        ],
       );
+
+  Widget _errorState(String detail) => ListView(
+        padding: const EdgeInsets.fromLTRB(
+            BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.xl),
+        children: [
+          BkErrorBanner(
+            message: "Couldn't load your activity",
+            fix: 'Check your connection, then try again. Nothing is wrong with '
+                'your accounts — this screen only reads history.',
+            detail: detail,
+            onRetry: () async => _reload(),
+          ),
+        ],
+      );
+
+  // ---- presentation helpers ------------------------------------------------
+
+  /// Human-readable amount for an entry, or null when the feed gave none.
+  /// Base units are converted with the asset's own decimals — the raw base
+  /// integer is never shown, because 1000000 USDC and 1 USDC look identical.
+  _ActAmount? _amountOf(Map<String, dynamic> a) {
+    final base = a['amountBase'];
+    if (base == null) return null;
+    final asset = (a['asset'] is Map)
+        ? (a['asset'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
+    final decimals = (asset['decimals'] as num?)?.toInt();
+    final symbol = '${asset['symbol'] ?? ''}';
+    var text = '$base';
+    if (decimals != null) {
+      try {
+        text = walletFormatAmount(formatUnits('$base', decimals));
+      } catch (_) {
+        text = walletFormatAmount('$base');
+      }
+    } else {
+      text = walletFormatAmount(text);
+    }
+    final dir = '${a['direction']}';
+    return _ActAmount(
+      text: text,
+      symbol: symbol,
+      sign: dir == 'in' ? 1 : (dir == 'out' ? -1 : null),
+    );
+  }
+
+  static String _noteText(Map<String, dynamic> n) {
+    final note = '${n['note'] ?? ''}'.trim();
+    if (note.isNotEmpty) return note;
+    return 'No history source for ${n['chain'] ?? 'this chain'} yet.';
+  }
+
+  static String _statusWord(String status) {
+    final s = status.toLowerCase();
+    if (s == 'pending' || s == 'unconfirmed') return 'Pending';
+    if (s == 'failed' || s == 'error') return 'Failed';
+    return status.isEmpty
+        ? 'Pending'
+        : status[0].toUpperCase() + status.substring(1);
+  }
 
   static String _fallbackLead(String kind, String direction) {
     switch (kind) {
       case 'approval':
-        return 'Token approval';
+        return 'Gave a contract spending permission';
       case 'token-transfer':
-        return direction == 'in' ? 'Received token' : 'Sent token';
+        return direction == 'in' ? 'Received tokens' : 'Sent tokens';
       case 'transfer':
         return direction == 'in' ? 'Received' : 'Sent';
       case 'nft':
         return 'NFT transfer';
       default:
-        return 'Contract interaction';
+        return 'Interacted with a contract';
     }
   }
 
   static IconData _iconFor(String kind, String direction) {
     if (kind == 'approval') return Icons.verified_user_outlined;
-    if (kind == 'contract') return Icons.code;
+    if (kind == 'contract') return Icons.code_rounded;
     if (kind == 'nft') return Icons.image_outlined;
-    if (direction == 'in') return Icons.south_west;
-    if (direction == 'out') return Icons.north_east;
-    return Icons.swap_horiz;
+    if (direction == 'in') return Icons.south_west_rounded;
+    if (direction == 'out') return Icons.north_east_rounded;
+    return Icons.swap_horiz_rounded;
   }
+}
+
+/// A feed entry's amount, already formatted for display.
+class _ActAmount {
+  const _ActAmount({required this.text, required this.symbol, this.sign});
+  final String text;
+  final String symbol;
+  final int? sign;
 }

@@ -8,8 +8,11 @@
 // registered with /api/dex/register after the launch confirms and shown on the
 // token page — it can never affect funds.
 //
-// RULES HONORED: BLOCK-20 prices are shown in BLOCK ONLY (never USD); no emoji
-// in product UI (icons + gradients carry the flash).
+// RULES HONORED: BLOCK-20 prices are shown in BLOCK ONLY (never USD) — every
+// amount goes through [BkAmount], which drops a fiat value for BLOCK-denominated
+// assets structurally. No emoji in product UI. Presentation is entirely the
+// shared kit (lib/ui): BkScaffold + BkSheet + BkCard/BkTile/BkAmount/BkKeyValue,
+// on BkSpace/BkRadius/BkDur and `Bk`'s semantic roles.
 
 import 'dart:async';
 import 'dart:convert';
@@ -25,6 +28,9 @@ import 'package:provider/provider.dart';
 import '../services/open_url.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/motion.dart';
+import '../ui/tokens.dart';
 import 'queue.dart';
 import 'wallet/send_gate.dart';
 
@@ -52,21 +58,39 @@ String _fmtB(double n, {int max = 8}) {
   return s;
 }
 
-/// Brand detection for token links — the right symbol per destination.
-/// (Material ships telegram/discord glyphs; X gets a bold letter mark.)
-({IconData? icon, String? letter, String label}) _linkBrand(String url) {
+/// Brand detection for token links — the right glyph and a human label per
+/// destination. (Material ships telegram/discord glyphs; everything else gets
+/// the generic link glyph and is named by its label instead.)
+({IconData icon, String label}) _linkBrand(String url) {
   final u = url.toLowerCase();
   if (u.contains('x.com') || u.contains('twitter.com')) {
-    return (icon: null, letter: 'X', label: 'X');
+    return (icon: Icons.alternate_email_rounded, label: 'X');
   }
   if (u.contains('t.me') || u.contains('telegram')) {
-    return (icon: Icons.telegram, letter: null, label: 'Telegram');
+    return (icon: Icons.telegram, label: 'Telegram');
   }
   if (u.contains('discord.gg') || u.contains('discord.com')) {
-    return (icon: Icons.discord, letter: null, label: 'Discord');
+    return (icon: Icons.discord, label: 'Discord');
   }
   final host = Uri.tryParse(url)?.host ?? '';
-  return (icon: Icons.language_rounded, letter: null, label: host.isEmpty ? 'Website' : host);
+  return (
+    icon: Icons.language_rounded,
+    label: host.isEmpty ? 'Website' : host,
+  );
+}
+
+/// Present one of this screen's sheets. Same configuration `bkShowSheet` uses
+/// (transparent background, the kit scrim, safe area) — these bodies are
+/// stateful AND own their action row, so they build their own [BkSheet].
+Future<T?> _showBlockshotSheet<T>(BuildContext context, Widget sheet) {
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: Colors.transparent,
+    barrierColor: Bk.scrim,
+    builder: (_) => sheet,
+  );
 }
 
 class BlockshotScreen extends StatefulWidget {
@@ -75,22 +99,19 @@ class BlockshotScreen extends StatefulWidget {
   State<BlockshotScreen> createState() => _BlockshotScreenState();
 }
 
-class _BlockshotScreenState extends State<BlockshotScreen>
-    with SingleTickerProviderStateMixin {
+class _BlockshotScreenState extends State<BlockshotScreen> {
   List<Map<String, dynamic>> _pools = [];
   Set<String> _hidden = {};
   Map<String, Map<String, dynamic>> _meta = {}; // token -> {logo, description, links}
   final Map<String, double> _lastPrice = {};
   final Map<String, int> _flash = {}; // token -> +1 up / -1 down, cleared after paint
   bool _loading = true;
+  String? _error;
   Timer? _poll;
-  late final AnimationController _pulse;
 
   @override
   void initState() {
     super.initState();
-    _pulse = AnimationController(vsync: this, duration: const Duration(seconds: 2))
-      ..repeat(reverse: true);
     _load();
     _loadMeta();
     _poll = Timer.periodic(const Duration(seconds: 8), (_) => _load());
@@ -99,14 +120,24 @@ class _BlockshotScreenState extends State<BlockshotScreen>
   @override
   void dispose() {
     _poll?.cancel();
-    _pulse.dispose();
     super.dispose();
   }
 
   Future<void> _load() async {
     final app = context.read<AppState>();
-    final pools = await app.chain.pools();
-    final hidden = await _BlockshotModeration.hidden();
+    List<Map<String, dynamic>> pools;
+    Set<String> hidden;
+    try {
+      pools = await app.chain.pools();
+      hidden = await _BlockshotModeration.hidden();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.toString().replaceFirst('Exception: ', '');
+      });
+      return;
+    }
     if (!mounted) return;
     _hidden = hidden;
     for (final p in pools) {
@@ -122,6 +153,7 @@ class _BlockshotScreenState extends State<BlockshotScreen>
     setState(() {
       _pools = pools;
       _loading = false;
+      _error = null;
     });
     if (_flash.isNotEmpty) {
       Future.delayed(const Duration(milliseconds: 900), () {
@@ -173,309 +205,307 @@ class _BlockshotScreenState extends State<BlockshotScreen>
     _loadMeta();
   }
 
+  void _openLaunch() {
+    BkHaptics.tap();
+    _showBlockshotSheet<void>(context, _LaunchSheet(onLaunched: _refreshAll));
+  }
+
+  void _openToken(Map<String, dynamic> p) {
+    BkHaptics.select();
+    _showBlockshotSheet<void>(
+      context,
+      _TokenSheet(
+        pool: p,
+        meta: _meta['${p['token']}'],
+        onTraded: _refreshAll,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Bk.bg,
-      body: SafeArea(
-        child: RefreshIndicator(
-          onRefresh: () async => _refreshAll(),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 110),
-            children: [
-              _hero(),
-              const SizedBox(height: 14),
-              _launchCta(),
-              const SizedBox(height: 20),
-              _sectionHead('TRENDING', Icons.local_fire_department_rounded, Bk.accent),
-              const SizedBox(height: 6),
-              if (_loading)
-                const Padding(
-                  padding: EdgeInsets.all(30),
-                  child: Center(child: CircularProgressIndicator(color: Bk.accent)),
-                )
-              else if (_pools.isEmpty)
-                _emptyState()
-              else
-                ..._trending.take(10).map(_tokenRow),
-              if (_fresh.isNotEmpty) ...[
-                const SizedBox(height: 18),
-                _sectionHead('JUST LAUNCHED', Icons.rocket_launch_rounded, Bk.accent2),
-                const SizedBox(height: 6),
-                ..._fresh.take(6).map((p) => _tokenRow(p, fresh: true)),
-              ],
-            ],
-          ),
-        ),
+    return BkScaffold(
+      title: 'Blockshot',
+      subtitle: 'Launch a BLOCK-20 token in one signed transaction, and trade '
+          'every launch against its own pool.',
+      showBack: false,
+      scrollable: true,
+      onRefresh: () async => _refreshAll(),
+      // The one primary action on the board, pinned where the thumb is.
+      footer: BkButton.primary(
+        label: 'Launch a token',
+        iconName: 'launch',
+        icon: Icons.rocket_launch_rounded,
+        onPressed: _openLaunch,
       ),
-    );
-  }
-
-  Widget _hero() {
-    return AnimatedBuilder(
-      animation: _pulse,
-      builder: (context, _) {
-        final t = _pulse.value;
-        return Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                Color.lerp(const Color(0xFF2A1458), const Color(0xFF131B4D), t)!,
-                Color.lerp(const Color(0xFF0E2A3A), const Color(0xFF0B3A2E), t)!,
-              ],
-            ),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: Bk.accent.withValues(alpha: 0.35 + 0.2 * t)),
-            boxShadow: [
-              BoxShadow(
-                color: Bk.accent.withValues(alpha: 0.10 + 0.08 * t),
-                blurRadius: 24,
-                spreadRadius: 1,
-              ),
-            ],
-          ),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              const Text('BLOCKSHOT',
-                  style: TextStyle(
-                      fontSize: 26,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 2.5,
-                      color: Bk.text)),
-              const SizedBox(width: 10),
-              Container(
-                width: 9,
-                height: 9,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: Bk.good.withValues(alpha: 0.5 + 0.5 * t),
-                  boxShadow: [
-                    BoxShadow(color: Bk.good.withValues(alpha: 0.6 * t), blurRadius: 8)
-                  ],
-                ),
-              ),
-              Text('  LIVE',
-                  style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.5,
-                      color: Bk.good.withValues(alpha: 0.7 + 0.3 * t))),
-            ]),
-            const SizedBox(height: 4),
-            const Text('Launch a token in one transaction. Trade every launch on the curve.',
-                style: TextStyle(fontSize: 12.5, color: Bk.muted, height: 1.4)),
-            const SizedBox(height: 14),
-            Row(children: [
-              _heroStat('${_pools.length}', 'tokens live'),
-              const SizedBox(width: 22),
-              _heroStat('${_fmtB(_totalLiqBlock, max: 2)} BLOCK', 'locked in pools'),
-              const SizedBox(width: 22),
-              _heroStat(_tip > 0 ? '#$_tip' : '—', 'block height'),
-            ]),
-          ]),
-        );
-      },
-    );
-  }
-
-  Widget _heroStat(String v, String l) => Column(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(v,
-              style: const TextStyle(
-                  fontSize: 16, fontWeight: FontWeight.w800, color: Bk.text,
-                  fontFeatures: [FontFeature.tabularFigures()])),
-          Text(l, style: const TextStyle(fontSize: 10.5, color: Bk.faint)),
+          if (_error != null) ...[
+            BkErrorBanner(
+              message: "Couldn't reach the Blockle chain",
+              fix: 'The board shows the last data it had. Pull down to try '
+                  'again.',
+              detail: _error,
+              onRetry: () async => _refreshAll(),
+            ),
+            BkSpace.gapLg,
+          ],
+          _boardSummary(),
+          const BkSectionHeader(
+            title: 'Trending',
+            subtitle: 'Deepest pools first — the easiest to trade in and out of',
+          ),
+          if (_loading && _pools.isEmpty)
+            _loadingRows()
+          else if (_visible.isEmpty)
+            BkEmptyState(
+              iconName: 'launch',
+              icon: Icons.rocket_launch_outlined,
+              headline: 'No tokens on the board yet',
+              body: 'Nothing has been launched here. The first launch gets the '
+                  'whole board to itself.',
+              actionLabel: 'Launch the first one',
+              onAction: _openLaunch,
+            )
+          else
+            BkTileGroup(
+              children: [
+                for (final p in _trending.take(10)) _TokenRow(
+                      pool: p,
+                      logo: _meta['${p['token']}']?['logo'] as String?,
+                      flash: _flash['${p['token']}'] ?? 0,
+                      onTap: () => _openToken(p),
+                    ),
+              ],
+            ),
+          if (_fresh.isNotEmpty) ...[
+            const BkSectionHeader(
+              title: 'Just launched',
+              subtitle: 'Newest first. New pools are thin — expect big price '
+                  'moves',
+            ),
+            BkTileGroup(
+              children: [
+                for (final p in _fresh.take(6)) _TokenRow(
+                      pool: p,
+                      logo: _meta['${p['token']}']?['logo'] as String?,
+                      flash: _flash['${p['token']}'] ?? 0,
+                      fresh: true,
+                      onTap: () => _openToken(p),
+                    ),
+              ],
+            ),
+          ],
+          BkSpace.gapXl,
+          const Text(
+            'Anyone can launch a token here and nobody vets them. Treat every '
+            'launch as unproven, and never put in more than you would walk '
+            'away from.',
+            style: BkType.caption,
+          ),
+          BkSpace.gapLg,
         ],
-      );
+      ),
+    );
+  }
 
-  Widget _launchCta() {
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.mediumImpact();
-        showModalBottomSheet(
-          context: context,
-          isScrollControlled: true,
-          backgroundColor: Colors.transparent,
-          builder: (_) => _LaunchSheet(onLaunched: _refreshAll),
-        );
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(colors: [Bk.accent, Color(0xFF37E0C8)]),
-          borderRadius: BorderRadius.circular(16),
-          boxShadow: [
-            BoxShadow(color: Bk.accent.withValues(alpha: 0.35), blurRadius: 18, offset: const Offset(0, 6)),
+  /// The board's one bold moment: how much BLOCK is actually locked in these
+  /// pools — the only number here that tells you whether the board is real.
+  Widget _boardSummary() => BkCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Expanded(
+                  child: Text('Pool liquidity', style: BkType.labelSm),
+                ),
+                BkBadge(label: 'Live', tone: BkTone.good, dot: true),
+              ],
+            ),
+            BkSpace.gapSm,
+            BkSwap(
+              showFirst: !_loading || _pools.isNotEmpty,
+              first: BkAmount(
+                amount: _fmtB(_totalLiqBlock, max: 2),
+                symbol: 'BLOCK',
+                chain: 'block',
+                size: BkAmountSize.hero,
+              ),
+              second: const BkSkeleton(width: 180, height: 38),
+            ),
+            BkSpace.gapLg,
+            const BkDivider(),
+            BkSpace.gapMd,
+            Row(
+              children: [
+                Expanded(
+                  child: _Stat(
+                    label: 'Tokens live',
+                    value: '${_visible.length}',
+                  ),
+                ),
+                Expanded(
+                  child: _Stat(
+                    label: 'Chain height',
+                    value: _tip > 0 ? '$_tip' : '—',
+                  ),
+                ),
+                const Expanded(
+                  child: _Stat(
+                    label: 'Pool fee',
+                    value: '0.30%',
+                    hint: 'Paid to liquidity providers',
+                  ),
+                ),
+              ],
+            ),
           ],
         ),
-        child: const Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          Icon(Icons.rocket_launch_rounded, color: Colors.white, size: 20),
-          SizedBox(width: 9),
-          Text('LAUNCH YOUR TOKEN',
-              style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w900,
-                  fontSize: 15,
-                  letterSpacing: 1.2)),
-        ]),
-      ),
-    );
-  }
-
-  Widget _sectionHead(String title, IconData icon, Color c) => Row(children: [
-        Icon(icon, size: 16, color: c),
-        const SizedBox(width: 6),
-        Text(title,
-            style: TextStyle(
-                fontSize: 12, fontWeight: FontWeight.w900, letterSpacing: 1.6, color: c)),
-      ]);
-
-  Widget _emptyState() => Container(
-        padding: const EdgeInsets.all(26),
-        decoration: BoxDecoration(
-          color: Bk.surface,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Bk.border),
-        ),
-        child: const Column(children: [
-          Icon(Icons.rocket_launch_outlined, size: 38, color: Bk.muted),
-          SizedBox(height: 10),
-          Text('No tokens yet — be the FIRST launch.',
-              style: TextStyle(color: Bk.text, fontWeight: FontWeight.w700)),
-          SizedBox(height: 4),
-          Text('The first mover gets the whole board to itself.',
-              style: TextStyle(color: Bk.muted, fontSize: 12)),
-        ]),
       );
 
-  Widget _tokenRow(Map<String, dynamic> p, {bool fresh = false}) {
-    final id = '${p['token']}';
-    final sym = '${p['symbol'] ?? '?'}';
-    final name = '${p['name'] ?? ''}';
-    final px = _poolPrice(p);
-    final liq = ((p['blockReserve'] as num?) ?? 0) / _coin * 2;
-    final tip = (p['height'] as num?)?.toInt() ?? 0;
-    final created = (p['createdHeight'] as num?)?.toInt() ?? 0;
-    final locked = ((p['lockedUntil'] as num?)?.toInt() ?? 0) > tip;
+  Widget _loadingRows() => DecoratedBox(
+        decoration: BoxDecoration(
+          color: Bk.bgRaised,
+          borderRadius: BkRadius.brLg,
+          border: Border.all(color: Bk.borderHair),
+        ),
+        child: BkSkeleton.tiles(count: 4),
+      );
+}
+
+/// A labelled non-money number. Not a [BkAmount] on purpose — a count or a
+/// block height is not money — but still tabular so columns line up.
+class _Stat extends StatelessWidget {
+  const _Stat({required this.label, required this.value, this.hint});
+  final String label;
+  final String value;
+  final String? hint;
+
+  @override
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: BkType.labelSm),
+          const SizedBox(height: BkSpace.xxs),
+          Text(value, style: BkType.amount),
+          if ((hint ?? '').isNotEmpty) ...[
+            const SizedBox(height: BkSpace.xxs),
+            Text(hint!, style: BkType.caption),
+          ],
+        ],
+      );
+}
+
+/// One row of the board. The price is the only coloured thing: it goes green
+/// or red for ~1s when the pool price moves, instead of tinting the whole row.
+class _TokenRow extends StatelessWidget {
+  const _TokenRow({
+    required this.pool,
+    required this.logo,
+    required this.flash,
+    required this.onTap,
+    this.fresh = false,
+  });
+
+  final Map<String, dynamic> pool;
+  final String? logo;
+  final int flash;
+  final VoidCallback onTap;
+  final bool fresh;
+
+  @override
+  Widget build(BuildContext context) {
+    final sym = '${pool['symbol'] ?? '?'}';
+    final name = '${pool['name'] ?? ''}';
+    final px = _poolPrice(pool);
+    final liq = ((pool['blockReserve'] as num?) ?? 0) / _coin * 2;
+    final tip = (pool['height'] as num?)?.toInt() ?? 0;
+    final created = (pool['createdHeight'] as num?)?.toInt() ?? 0;
+    final locked = ((pool['lockedUntil'] as num?)?.toInt() ?? 0) > tip;
     final ageBlocks = tip - created;
     final isNew = ageBlocks >= 0 && ageBlocks < 144; // < ~24h at 10-min blocks
-    final flash = _flash[id] ?? 0;
-    final logo = _meta[id]?['logo'] as String?;
 
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 500),
-      margin: const EdgeInsets.only(bottom: 9),
-      decoration: BoxDecoration(
-        color: flash == 1
-            ? Bk.good.withValues(alpha: 0.10)
-            : flash == -1
-                ? Bk.bad.withValues(alpha: 0.10)
-                : Bk.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-            color: flash == 1
-                ? Bk.good.withValues(alpha: 0.5)
-                : flash == -1
-                    ? Bk.bad.withValues(alpha: 0.5)
-                    : Bk.border),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: () {
-          HapticFeedback.selectionClick();
-          showModalBottomSheet(
-            context: context,
-            isScrollControlled: true,
-            backgroundColor: Colors.transparent,
-            builder: (_) => _TokenSheet(pool: p, meta: _meta[id], onTraded: _refreshAll),
-          );
-        },
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(children: [
-            _tokenAvatar(sym, logo),
-            const SizedBox(width: 11),
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Row(children: [
-                  Text(sym,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w800, fontSize: 15, color: Bk.text)),
-                  const SizedBox(width: 7),
-                  if (isNew || fresh) _chip('NEW', Bk.accent2),
-                  if (locked) _chip('LP LOCKED', Bk.good),
-                ]),
-                const SizedBox(height: 2),
-                Text(name.isEmpty ? 'BLOCK-20' : name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 11.5, color: Bk.muted)),
-              ]),
+    final priceColor = flash == 1
+        ? Bk.statusGood
+        : flash == -1
+            ? Bk.statusBad
+            : null;
+
+    return BkTile(
+      onTap: onTap,
+      chevron: true,
+      leading: _TokenAvatar(symbol: sym, logo: logo),
+      title: sym,
+      subtitle: name.isEmpty ? 'BLOCK-20 token' : name,
+      trailing: Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BkAmount(
+            amount: _fmtB(px),
+            symbol: 'BLOCK',
+            chain: 'block',
+            color: priceColor,
+            alignEnd: true,
+          ),
+          const SizedBox(height: BkSpace.xxs),
+          Text('${_fmtB(liq, max: 2)} BLOCK pooled',
+              style: BkType.caption),
+          if (isNew || fresh || locked) ...[
+            const SizedBox(height: BkSpace.sm),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: BkSpace.xs,
+              runSpacing: BkSpace.xs,
+              children: [
+                if (isNew || fresh)
+                  const BkBadge(label: 'New', tone: BkTone.brand),
+                if (locked)
+                  const BkBadge(label: 'LP locked', tone: BkTone.good),
+              ],
             ),
-            Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-              Text('${_fmtB(px)} BLOCK',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 13.5,
-                      color: flash == 1
-                          ? Bk.good
-                          : flash == -1
-                              ? Bk.bad
-                              : Bk.text,
-                      fontFeatures: const [FontFeature.tabularFigures()])),
-              const SizedBox(height: 2),
-              Text('${_fmtB(liq, max: 2)} BLOCK liq',
-                  style: const TextStyle(fontSize: 10.5, color: Bk.faint)),
-            ]),
-            const SizedBox(width: 6),
-            const Icon(Icons.chevron_right_rounded, color: Bk.muted, size: 20),
-          ]),
-        ),
+          ],
+        ],
       ),
     );
   }
 }
 
-Widget _chip(String t, Color c) => Container(
-      margin: const EdgeInsets.only(right: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: c.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(t,
-          style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w900, letterSpacing: 0.8, color: c)),
-    );
+/// The token's logo, or its initial in the kit's standard icon container when
+/// no logo has been registered (or the image fails to load).
+class _TokenAvatar extends StatelessWidget {
+  const _TokenAvatar({required this.symbol, required this.logo, this.size = 38});
+  final String symbol;
+  final String? logo;
+  final double size;
 
-Widget _tokenAvatar(String sym, String? logo) {
-  final mono = Container(
-    width: 42,
-    height: 42,
-    decoration: BoxDecoration(
-      gradient: LinearGradient(colors: [
-        Bk.accent.withValues(alpha: 0.8),
-        Bk.accent2.withValues(alpha: 0.8),
-      ]),
-      borderRadius: BorderRadius.circular(12),
-    ),
-    alignment: Alignment.center,
-    child: Text(sym.isEmpty ? '?' : sym[0],
-        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 18)),
-  );
-  if (logo == null || logo.isEmpty) return mono;
-  return ClipRRect(
-    borderRadius: BorderRadius.circular(12),
-    child: Image.network(logo,
-        width: 42, height: 42, fit: BoxFit.cover, errorBuilder: (_, __, ___) => mono),
-  );
+  @override
+  Widget build(BuildContext context) {
+    final monogram = BkIconBadge(
+      size: size,
+      color: Bk.brand,
+      fill: Bk.brandWash,
+      custom: Text(
+        symbol.isEmpty ? '?' : symbol[0].toUpperCase(),
+        style: BkType.titleSm.copyWith(color: Bk.brand),
+      ),
+    );
+    if (logo == null || logo!.isEmpty) return monogram;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(size * 0.32),
+      child: Image.network(
+        logo!,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => monogram,
+      ),
+    );
+  }
 }
 
-/// Shared shell for both sheets: DRAG-DOWN CLOSES (DraggableScrollableSheet),
-/// grab-handle + a BACK button in the header row.
 /// Content moderation for launched tokens (user-generated content): a server
 /// REPORT endpoint plus a local HIDE/block list so a user never sees a token
 /// they've flagged again. Required by App Store Guideline 1.2 (UGC).
@@ -524,53 +554,6 @@ class _BlockshotModeration {
   }
 }
 
-Widget _sheetShell(BuildContext context,
-    {required String title,
-    Widget? headerTrailing,
-    required List<Widget> Function(ScrollController) children}) {
-  return DraggableScrollableSheet(
-    expand: false,
-    initialChildSize: 0.88,
-    minChildSize: 0.45,
-    maxChildSize: 0.95,
-    builder: (ctx, scroll) => Container(
-      decoration: const BoxDecoration(
-        color: Bk.bg2,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
-      child: ListView(
-        controller: scroll,
-        padding: const EdgeInsets.fromLTRB(18, 10, 18, 28),
-        children: [
-          Center(
-            child: Container(
-                width: 42, height: 4,
-                decoration: BoxDecoration(
-                    color: Bk.border, borderRadius: BorderRadius.circular(4))),
-          ),
-          const SizedBox(height: 8),
-          Row(children: [
-            IconButton(
-              icon: const Icon(Icons.arrow_back_rounded, color: Bk.text),
-              tooltip: 'Back',
-              onPressed: () => Navigator.of(context).pop(),
-            ),
-            Expanded(
-              child: Text(title,
-                  style: const TextStyle(
-                      fontSize: 19, fontWeight: FontWeight.w900, color: Bk.text)),
-            ),
-            if (headerTrailing != null) headerTrailing,
-          ]),
-          const SizedBox(height: 6),
-          ...children(scroll),
-        ],
-      ),
-    ),
-  );
-}
-
 /// Open the Blockshot buy/sell sheet for a token by its contract id — used
 /// from the wallet page's owned-token rows. Fetches the live pool + metadata;
 /// shows a short notice if the token has no AMM pool yet.
@@ -584,8 +567,12 @@ Future<void> openBlockshotTrade(BuildContext context, String contractId,
   }
   if (pool == null) {
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('No trading pool for this token yet.')));
+      bkSnack(
+        context,
+        'This token has no trading pool yet',
+        tone: BkTone.warn,
+        fix: 'It can only be sent, not traded, until someone opens a pool.',
+      );
     }
     return;
   }
@@ -599,11 +586,9 @@ Future<void> openBlockshotTrade(BuildContext context, String contractId,
     }
   } catch (_) {}
   if (!context.mounted) return;
-  showModalBottomSheet(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    builder: (_) => _TokenSheet(pool: pool!, meta: meta, onTraded: onTraded ?? () {}),
+  _showBlockshotSheet<void>(
+    context,
+    _TokenSheet(pool: pool, meta: meta, onTraded: onTraded ?? () {}),
   );
 }
 
@@ -630,6 +615,7 @@ class _TokenSheetState extends State<_TokenSheet> {
   bool _buy = true;
   bool _busy = false;
   String? _error;
+  String? _errorFix;
   String? _okTxid;
   double _okAmount = 0;
   final _amt = TextEditingController();
@@ -640,6 +626,12 @@ class _TokenSheetState extends State<_TokenSheet> {
   void initState() {
     super.initState();
     _loadBalance();
+  }
+
+  @override
+  void dispose() {
+    _amt.dispose();
+    super.dispose();
   }
 
   Future<void> _loadBalance() async {
@@ -655,39 +647,47 @@ class _TokenSheetState extends State<_TokenSheet> {
 
   // ---- UGC moderation (App Store Guideline 1.2) --------------------------
   Future<void> _report() async {
-    final reasons = ['Spam or scam', 'Hateful or abusive', 'Sexual content',
+    const reasons = ['Spam or scam', 'Hateful or abusive', 'Sexual content',
       'Impersonation', 'Other'];
-    final reason = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: Bk.bg2,
-      builder: (bctx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text('Report this token',
-                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-          ),
+    final reason = await bkShowSheet<String>(
+      context,
+      title: 'Report $_sym',
+      subtitle: 'Tell Blockle what is wrong and it goes to review. You can '
+          'also hide it just for yourself.',
+      builder: (sheetCtx) => BkTileGroup(
+        children: [
           for (final r in reasons)
-            ListTile(title: Text(r), onTap: () => Navigator.of(bctx).pop(r)),
-          const SizedBox(height: 8),
-        ]),
+            BkTile(
+              title: r,
+              onTap: () => Navigator.of(sheetCtx).pop(r),
+            ),
+        ],
       ),
     );
     if (reason == null || !mounted) return;
     final origin = Uri.parse(context.read<AppState>().chain.apiBase).origin;
     await _BlockshotModeration.report(origin, _token, _sym, reason);
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Thanks — reported to Blockle for review.')));
+    bkSnack(context, 'Reported to Blockle for review',
+        tone: BkTone.good, fix: 'Thanks — we look at every report.');
   }
 
   Future<void> _hide() async {
+    final ok = await bkConfirmDestructive(
+      context,
+      title: 'Hide $_sym?',
+      message: '$_sym disappears from the Blockshot board on this device and '
+          'stops showing up in any list here.',
+      consequence: 'Hiding is permanent on this device — there is no un-hide '
+          'screen.',
+      confirmLabel: 'Hide $_sym',
+      cancelLabel: 'Keep showing it',
+    );
+    if (!ok) return;
     await _BlockshotModeration.hide(_token);
     if (!mounted) return;
     widget.onTraded(); // board re-filters hidden tokens on refresh
     Navigator.of(context).pop();
-    ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$_sym hidden — you won\'t see it again.')));
   }
 
   Map<String, dynamic> get p => widget.pool;
@@ -701,6 +701,9 @@ class _TokenSheetState extends State<_TokenSheet> {
   String get _description => '${widget.meta?['description'] ?? ''}';
   List<String> get _links =>
       ((widget.meta?['links'] as List?) ?? const []).map((e) => '$e').toList();
+  bool get _lpLocked =>
+      (((p['lockedUntil'] as num?)?.toInt() ?? 0) >
+          ((p['height'] as num?)?.toInt() ?? 0));
 
   double _out(double amt, double inRes, double outRes) {
     if (amt <= 0 || inRes <= 0 || outRes <= 0) return 0;
@@ -712,21 +715,33 @@ class _TokenSheetState extends State<_TokenSheet> {
   double get _estOut =>
       _buy ? _out(_amountIn, _blockRes, _tokRes) : _out(_amountIn, _tokRes, _blockRes);
 
+  void _fail(String message, String fix) {
+    setState(() {
+      _busy = false;
+      _error = message;
+      _errorFix = fix;
+    });
+  }
+
   Future<void> _trade() async {
     final app = context.read<AppState>();
     if (_amountIn <= 0) {
-      setState(() => _error = 'Enter an amount.');
+      _fail('Enter an amount first',
+          'Type how much you want to ${_buy ? 'spend' : 'sell'}, or tap one '
+          'of the shortcuts.');
       return;
     }
     if (!app.store.isUnlocked) {
-      setState(() => _error = 'Wallet is locked — unlock it first.');
+      _fail('Your wallet is locked',
+          'Unlock it on the Wallet tab, then come back — nothing was signed.');
       return;
     }
     // Guard: selling more than you hold would SILENTLY no-op on-chain (the
     // pool contract refunds nothing and burns the gas) — refuse up front.
     if (!_buy && _tokBal != null && _amountIn > _tokBal! + 1e-9) {
-      setState(() => _error =
-          'You only hold ${_fmtB(_tokBal!, max: 6)} $_sym — lower the amount.');
+      _fail('That is more $_sym than you hold',
+          'You hold ${_fmtB(_tokBal!, max: 6)} $_sym — lower the amount or '
+          'tap 100%.');
       return;
     }
     final out = _estOut;
@@ -739,6 +754,7 @@ class _TokenSheetState extends State<_TokenSheet> {
     setState(() {
       _busy = true;
       _error = null;
+      _errorFix = null;
       _okTxid = null;
     });
     try {
@@ -757,10 +773,9 @@ class _TokenSheetState extends State<_TokenSheet> {
       );
       if (!mounted) return;
       if (!approved) {
-        setState(() {
-          _busy = false;
-          _error = 'Cancelled — nothing was signed.';
-        });
+        _fail('Cancelled — nothing was signed',
+            'Your funds did not move. Change the amount and review again when '
+            'you are ready.');
         return;
       }
       final addr = app.store.address!;
@@ -777,7 +792,7 @@ class _TokenSheetState extends State<_TokenSheet> {
       final res = await app.chain.submit(raw);
       final txid = (res is Map ? (res['txid'] ?? built['txid']) : built['txid']).toString();
       await app.addPending(txid, _buy ? 'Buy $_sym' : 'Sell $_sym');
-      HapticFeedback.heavyImpact();
+      BkHaptics.success();
       setState(() {
         _busy = false;
         _okTxid = txid;
@@ -792,10 +807,11 @@ class _TokenSheetState extends State<_TokenSheet> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = e.toString().replaceFirst('Exception: ', '');
-      });
+      _fail(
+        _buy ? "The buy didn't go through" : "The sell didn't go through",
+        'Nothing left your wallet. '
+            '${e.toString().replaceFirst('Exception: ', '')}',
+      );
     }
   }
 
@@ -803,111 +819,165 @@ class _TokenSheetState extends State<_TokenSheet> {
   Widget build(BuildContext context) {
     final hist = _spark[_token] ?? const <double>[];
     final up = hist.length >= 2 && hist.last >= hist.first;
+    final unit = _buy ? 'BLOCK' : _sym;
+
     return Stack(children: [
-      _sheetShell(
-        context,
+      BkSheet(
         title: _sym,
-        headerTrailing: Row(mainAxisSize: MainAxisSize.min, children: [
-          _tokenAvatar(_sym, _logo),
-          PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert, color: Bk.muted),
-            tooltip: 'More',
-            onSelected: (v) {
-              if (v == 'report') _report();
-              if (v == 'hide') _hide();
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'report', child: Text('Report token')),
-              PopupMenuItem(value: 'hide', child: Text('Hide this token')),
-            ],
-          ),
-        ]),
-        children: (_) => [
-          Row(children: [
-            Expanded(
-              child: Text('${p['name'] ?? 'BLOCK-20'}',
-                  style: const TextStyle(fontSize: 12, color: Bk.muted)),
-            ),
-            Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-              Text('${_fmtB(_px)} BLOCK',
-                  style: TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w900,
-                      color: up ? Bk.good : Bk.bad,
-                      fontFeatures: const [FontFeature.tabularFigures()])),
-              const Text('per token', style: TextStyle(fontSize: 10.5, color: Bk.faint)),
-            ]),
-          ]),
-          if (_description.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text(_description,
-                style: const TextStyle(fontSize: 12.5, color: Bk.muted, height: 1.45)),
-          ],
-          if (_links.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Wrap(spacing: 8, runSpacing: 8, children: [
-              for (final l in _links) _linkChip(l),
-            ]),
-          ],
-          const SizedBox(height: 14),
-          if (hist.length >= 2)
-            SizedBox(
-              height: 64,
-              child: CustomPaint(
-                size: Size.infinite,
-                painter: _SparkPainter(hist, up ? Bk.good : Bk.bad),
+        subtitle: '${p['name'] ?? 'BLOCK-20 token'} · traded against BLOCK',
+        actions: BkButton.primary(
+          label: _buy ? 'Review buy' : 'Review sell',
+          loading: _busy,
+          onPressed: _busy ? null : _trade,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // PRICE — the sheet's prominent number, in BLOCK only. There is no
+            // BLOCK/USD oracle and BkAmount would drop a fiat value anyway.
+            BkCard(
+              child: Row(
+                children: [
+                  _TokenAvatar(symbol: _sym, logo: _logo, size: 46),
+                  BkSpace.hLg,
+                  Expanded(
+                    child: BkAmount(
+                      amount: _fmtB(_px),
+                      symbol: 'BLOCK',
+                      chain: 'block',
+                      size: BkAmountSize.title,
+                      label: 'Price per $_sym',
+                      color: hist.length >= 2
+                          ? (up ? Bk.statusGood : Bk.statusBad)
+                          : null,
+                    ),
+                  ),
+                ],
               ),
             ),
-          const SizedBox(height: 14),
-          Row(children: [
-            Expanded(child: _poolStat('Liquidity', '${_fmtB(_blockRes * 2, max: 2)} BLOCK')),
-            const SizedBox(width: 8),
-            Expanded(child: _poolStat('Pool $_sym', _fmtB(_tokRes, max: 2))),
-            const SizedBox(width: 8),
-            Expanded(
-                child: _poolStat(
-                    'LP lock',
-                    (((p['lockedUntil'] as num?)?.toInt() ?? 0) >
-                            ((p['height'] as num?)?.toInt() ?? 0))
-                        ? 'LOCKED'
-                        : 'open')),
-          ]),
-          const SizedBox(height: 16),
-          Row(children: [
-            Expanded(child: _sideBtn('BUY', true, Bk.good)),
-            const SizedBox(width: 8),
-            Expanded(child: _sideBtn('SELL', false, Bk.bad)),
-          ]),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _amt,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            onChanged: (_) => setState(() {}),
-            style: const TextStyle(
-                fontSize: 22, fontWeight: FontWeight.w800, color: Bk.text),
-            decoration: InputDecoration(
-              hintText: '0.0',
-              suffixText: _buy ? 'BLOCK' : _sym,
-              suffixStyle: const TextStyle(color: Bk.muted, fontWeight: FontWeight.w700),
-              filled: true,
-              fillColor: Bk.surface,
-              border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+
+            if (_description.isNotEmpty) ...[
+              BkSpace.gapMd,
+              Text(_description, style: BkType.bodySm),
+            ],
+            if (_links.isNotEmpty) ...[
+              BkSpace.gapMd,
+              Wrap(
+                spacing: BkSpace.sm,
+                runSpacing: BkSpace.sm,
+                children: [
+                  for (final l in _links)
+                    BkChip(
+                      label: _linkBrand(l).label,
+                      icon: _linkBrand(l).icon,
+                      onTap: () => openExternal(l),
+                    ),
+                ],
+              ),
+            ],
+
+            const BkSectionHeader(
+              title: 'Price this session',
+              padding: EdgeInsets.only(top: BkSpace.xl, bottom: BkSpace.sm),
             ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              for (final v in _buy ? [10, 50, 250] : [25, 50, 100])
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ActionChip(
-                    backgroundColor: Bk.surface,
-                    side: const BorderSide(color: Bk.border),
-                    label: Text(_buy ? '$v BLOCK' : '$v%',
-                        style: const TextStyle(fontSize: 11.5, color: Bk.text)),
-                    onPressed: () {
-                      HapticFeedback.selectionClick();
+            if (hist.length >= 2)
+              SizedBox(
+                height: 64,
+                child: CustomPaint(
+                  size: Size.infinite,
+                  painter: _SparkPainter(
+                      hist, up ? Bk.statusGood : Bk.statusBad),
+                ),
+              )
+            else
+              // Honest: there is no stored history, only what this session saw.
+              const BkCard(
+                tone: BkCardTone.sunken,
+                padding: EdgeInsets.all(BkSpace.md),
+                child: Text(
+                  'No price moves recorded yet. A line appears here once the '
+                  'pool price changes while the app is open.',
+                  style: BkType.caption,
+                ),
+              ),
+
+            const BkSectionHeader(title: 'The pool'),
+            BkCard(
+              child: Column(
+                children: [
+                  BkKeyValue(
+                    label: 'Liquidity',
+                    hint: 'Deeper pools move less when you trade',
+                    value: BkAmount(
+                      amount: _fmtB(_blockRes * 2, max: 2),
+                      symbol: 'BLOCK',
+                      chain: 'block',
+                      alignEnd: true,
+                    ),
+                  ),
+                  BkKeyValue(
+                    label: '$_sym in the pool',
+                    text: _fmtB(_tokRes, max: 2),
+                  ),
+                  BkKeyValue(
+                    label: 'LP lock',
+                    hint: _lpLocked
+                        ? 'The launcher cannot pull the pool yet'
+                        : 'The launcher can withdraw the pool at any time',
+                    value: BkBadge(
+                      label: _lpLocked ? 'Locked' : 'Open',
+                      tone: _lpLocked ? BkTone.good : BkTone.warn,
+                    ),
+                  ),
+                  const BkKeyValue(
+                    label: 'Trading fee',
+                    text: '0.30%',
+                    hint: 'Taken by the pool on every swap',
+                  ),
+                ],
+              ),
+            ),
+
+            const BkSectionHeader(title: 'Trade'),
+            BkSegmented<bool>(
+              value: _buy,
+              onChanged: (v) => setState(() {
+                _buy = v;
+                _error = null;
+                _errorFix = null;
+              }),
+              segments: [
+                BkSegment(
+                    value: true,
+                    label: 'Buy $_sym',
+                    icon: Icons.south_west_rounded),
+                BkSegment(
+                    value: false,
+                    label: 'Sell $_sym',
+                    icon: Icons.north_east_rounded),
+              ],
+            ),
+            BkSpace.gapLg,
+            BkField(
+              label: _buy ? 'BLOCK to spend' : '$_sym to sell',
+              controller: _amt,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              hintText: '0.0',
+              onChanged: (_) => setState(() {}),
+              trailing: Padding(
+                padding: const EdgeInsets.only(right: BkSpace.md),
+                child: Text(unit, style: BkType.ticker),
+              ),
+            ),
+            BkSpace.gapMd,
+            Wrap(
+              spacing: BkSpace.sm,
+              runSpacing: BkSpace.sm,
+              children: [
+                for (final v in _buy ? const [10, 50, 250] : const [25, 50, 100])
+                  BkChip(
+                    label: _buy ? '$v BLOCK' : '$v%',
+                    onTap: () {
                       if (_buy) {
                         _amt.text = '$v';
                       } else {
@@ -920,129 +990,127 @@ class _TokenSheetState extends State<_TokenSheet> {
                       setState(() {});
                     },
                   ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          if (!_buy)
-            Text('Your balance: ${_tokBal == null ? '…' : _fmtB(_tokBal!, max: 6)} $_sym',
-                style: const TextStyle(fontSize: 11.5, color: Bk.faint)),
-          Text(
-            _amountIn > 0
-                ? (_buy
-                    ? 'You receive about ${_fmtB(_estOut)} $_sym'
-                    : 'You receive about ${_fmtB(_estOut)} BLOCK')
-                : 'Quotes walk the live pool curve — big orders move the price.',
-            style: const TextStyle(fontSize: 12, color: Bk.muted),
-          ),
-          const SizedBox(height: 12),
-          FilledButton(
-            onPressed: _busy ? null : _trade,
-            style: FilledButton.styleFrom(
-                backgroundColor: _buy ? Bk.good : Bk.bad,
-                minimumSize: const Size.fromHeight(52)),
-            child: Text(
-                _busy ? 'Working…' : (_buy ? 'BUY $_sym' : 'SELL $_sym'),
-                style: const TextStyle(
-                    fontWeight: FontWeight.w900, fontSize: 15, color: Colors.white)),
-          ),
-          if (_okTxid != null) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(11),
-              decoration: BoxDecoration(
-                color: Bk.good.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Bk.good.withValues(alpha: 0.4)),
-              ),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(
-                    '${_buy ? "Bought" : "Sold"} — about ${_fmtB(_okAmount)} ${_buy ? _sym : "BLOCK"} incoming once the block confirms.',
-                    style: const TextStyle(color: Bk.good, fontSize: 12.5)),
-                const SizedBox(height: 6),
-                Row(children: [
-                  TextButton(
-                    onPressed: () => openExternal('https://blockle.org/tx/$_okTxid'),
-                    child: const Text('View on explorer',
-                        style: TextStyle(color: Bk.accent2, fontSize: 12)),
+              ],
+            ),
+            BkSpace.gapLg,
+            BkCard(
+              tone: BkCardTone.nested,
+              padding: const EdgeInsets.symmetric(
+                  horizontal: BkSpace.lg, vertical: BkSpace.sm),
+              child: Column(
+                children: [
+                  if (!_buy)
+                    BkKeyValue(
+                      label: 'Your $_sym balance',
+                      value: _tokBal == null
+                          ? const BkSkeleton(width: 70, height: 13)
+                          : BkAmount(
+                              amount: _fmtB(_tokBal!, max: 6),
+                              symbol: _sym,
+                              chain: 'block',
+                              alignEnd: true,
+                            ),
+                    ),
+                  BkKeyValue(
+                    label: 'You receive',
+                    emphasize: true,
+                    hint: 'Walks the live pool curve — a big order moves the '
+                        'price against you',
+                    value: _amountIn > 0
+                        ? BkAmount(
+                            amount: _fmtB(_estOut),
+                            symbol: _buy ? _sym : 'BLOCK',
+                            chain: 'block',
+                            approximate: true,
+                            alignEnd: true,
+                          )
+                        : const Text('—', style: BkType.amount),
                   ),
-                  TextButton(
+                  const BkKeyValue(
+                    label: 'Price protection',
+                    text: '2%',
+                    hint: 'The swap fails rather than fill worse than this',
+                  ),
+                ],
+              ),
+            ),
+
+            if (_okTxid != null) ...[
+              BkSpace.gapLg,
+              BkNotice(
+                tone: BkTone.good,
+                icon: Icons.check_circle_outline_rounded,
+                message:
+                    '${_buy ? "Bought" : "Sold"} — about ${_fmtB(_okAmount)} '
+                    '${_buy ? _sym : "BLOCK"} arrives once the block confirms.',
+              ),
+              BkSpace.gapSm,
+              Row(
+                children: [
+                  BkButton.ghost(
+                    label: 'Track in queue',
+                    icon: Icons.schedule_rounded,
                     onPressed: () => Navigator.of(context).push(
                         MaterialPageRoute(builder: (_) => const QueueScreen())),
-                    child: const Text('Track in queue',
-                        style: TextStyle(color: Bk.accent2, fontSize: 12)),
                   ),
-                ]),
-              ]),
+                  BkButton.ghost(
+                    label: 'View on explorer',
+                    icon: Icons.open_in_new_rounded,
+                    onPressed: () =>
+                        openExternal('https://blockle.org/tx/$_okTxid'),
+                  ),
+                ],
+              ),
+            ],
+
+            if (_error != null) ...[
+              BkSpace.gapLg,
+              BkErrorBanner(
+                message: _error!,
+                fix: _errorFix ?? 'Try again.',
+                onDismiss: () => setState(() {
+                  _error = null;
+                  _errorFix = null;
+                }),
+              ),
+            ],
+
+            // UGC moderation, moved out of a three-dot popup into the body so
+            // both actions have a real 44pt target and a plain description.
+            const BkSectionHeader(title: 'Something wrong with this token?'),
+            Row(
+              children: [
+                BkButton.secondary(
+                  label: 'Report it',
+                  icon: Icons.flag_outlined,
+                  size: BkButtonSize.compact,
+                  expand: false,
+                  onPressed: _report,
+                ),
+                BkSpace.hSm,
+                BkButton(
+                  label: 'Hide it',
+                  variant: BkButtonVariant.destructive,
+                  size: BkButtonSize.compact,
+                  expand: false,
+                  icon: Icons.visibility_off_outlined,
+                  onPressed: _hide,
+                ),
+              ],
             ),
+            BkSpace.gapSm,
+            const Text(
+              'Reports go to Blockle for review. Hiding only affects this '
+              'device.',
+              style: BkType.caption,
+            ),
+            BkSpace.gapSm,
           ],
-          if (_error != null) ...[
-            const SizedBox(height: 10),
-            Text(_error!, style: const TextStyle(color: Bk.bad, fontSize: 12.5)),
-          ],
-        ],
+        ),
       ),
       if (_confetti) const Positioned.fill(child: IgnorePointer(child: _Confetti())),
     ]);
   }
-
-  Widget _linkChip(String url) {
-    final b = _linkBrand(url);
-    return ActionChip(
-      backgroundColor: Bk.surface,
-      side: const BorderSide(color: Bk.border),
-      avatar: b.icon != null
-          ? Icon(b.icon, size: 15, color: Bk.accent2)
-          : const Text('X',
-              style: TextStyle(
-                  color: Bk.accent2, fontWeight: FontWeight.w900, fontSize: 13)),
-      label: Text(b.label, style: const TextStyle(fontSize: 11.5, color: Bk.text)),
-      onPressed: () => openExternal(url),
-    );
-  }
-
-  Widget _sideBtn(String label, bool buy, Color c) {
-    final sel = _buy == buy;
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.selectionClick();
-        setState(() => _buy = buy);
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        decoration: BoxDecoration(
-          color: sel ? c.withValues(alpha: 0.18) : Bk.surface,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: sel ? c : Bk.border, width: sel ? 1.6 : 1),
-        ),
-        alignment: Alignment.center,
-        child: Text(label,
-            style: TextStyle(
-                fontWeight: FontWeight.w900,
-                letterSpacing: 1.2,
-                color: sel ? c : Bk.muted)),
-      ),
-    );
-  }
-
-  Widget _poolStat(String l, String v) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-        decoration: BoxDecoration(
-          color: Bk.surface,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: Bk.border),
-        ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(l, style: const TextStyle(fontSize: 10, color: Bk.faint)),
-          const SizedBox(height: 2),
-          Text(v,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.w700, color: Bk.text)),
-        ]),
-      );
 }
 
 /* ============================= LAUNCH SHEET ============================= */
@@ -1067,6 +1135,7 @@ class _LaunchSheetState extends State<_LaunchSheet> {
   double _seedPct = 50; // % of supply into the pool
   bool _busy = false;
   String? _error;
+  String? _errorFix;
   String? _okTxid;
   bool _confetti = false;
   Uint8List? _imageBytes;
@@ -1076,6 +1145,38 @@ class _LaunchSheetState extends State<_LaunchSheet> {
   int get _seedTok => (_supplyN * _seedPct / 100).floor();
   double get _startPx => _seedTok > 0 ? _seedBlock / _seedTok : 0;
 
+  /// What stops the launch button, in the user's words. Null when ready.
+  String? get _blocker {
+    if (_name.text.trim().isEmpty) return 'Give your token a name first.';
+    if (_sym.text.trim().isEmpty) return 'Choose a ticker, like MOON.';
+    if (_sym.text.trim().length > 8) {
+      return 'A ticker can be at most 8 characters.';
+    }
+    if (_supplyN <= 0) return 'Total supply has to be above zero.';
+    if (_seedTok <= 0) return 'Put at least some supply into the pool.';
+    return null;
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _sym.dispose();
+    _supply.dispose();
+    _desc.dispose();
+    for (final c in _links) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void _fail(String message, String fix) {
+    setState(() {
+      _busy = false;
+      _error = message;
+      _errorFix = fix;
+    });
+  }
+
   Future<void> _pickImage() async {
     try {
       final x = await ImagePicker().pickImage(
@@ -1083,16 +1184,20 @@ class _LaunchSheetState extends State<_LaunchSheet> {
       if (x == null) return;
       final bytes = await x.readAsBytes();
       if (bytes.length > 300 * 1024) {
-        setState(() => _error = 'Image too large — pick something under 300 KB.');
+        _fail('That image is too large',
+            'Pick something under 300 KB — a square logo works best.');
         return;
       }
       setState(() {
         _imageBytes = bytes;
         _imageMime = (x.name.toLowerCase().endsWith('.png')) ? 'image/png' : 'image/jpeg';
         _error = null;
+        _errorFix = null;
       });
     } catch (e) {
-      setState(() => _error = 'Could not pick an image: $e');
+      _fail("Couldn't open that image",
+          'Check photo permissions for Blockle and try again. '
+          '${e.toString().replaceFirst('Exception: ', '')}');
     }
   }
 
@@ -1144,25 +1249,20 @@ class _LaunchSheetState extends State<_LaunchSheet> {
     final app = context.read<AppState>();
     final name = _name.text.trim();
     final sym = _sym.text.trim().toUpperCase();
-    if (name.isEmpty || sym.isEmpty) {
-      setState(() => _error = 'Name and ticker are required.');
-      return;
-    }
-    if (sym.length > 8) {
-      setState(() => _error = 'Ticker must be 8 characters or fewer.');
-      return;
-    }
-    if (_supplyN <= 0 || _seedTok <= 0) {
-      setState(() => _error = 'Supply and pool seed must be above zero.');
+    final blocker = _blocker;
+    if (blocker != null) {
+      _fail('Not ready to launch yet', blocker);
       return;
     }
     if (!app.store.isUnlocked) {
-      setState(() => _error = 'Wallet is locked — unlock it first.');
+      _fail('Your wallet is locked',
+          'Unlock it on the Wallet tab, then come back — nothing was signed.');
       return;
     }
     setState(() {
       _busy = true;
       _error = null;
+      _errorFix = null;
     });
     try {
       final seedBase = BigInt.from(_seedBlockBase);
@@ -1179,10 +1279,8 @@ class _LaunchSheetState extends State<_LaunchSheet> {
       );
       if (!mounted) return;
       if (!approved) {
-        setState(() {
-          _busy = false;
-          _error = 'Cancelled — nothing was signed.';
-        });
+        _fail('Cancelled — nothing was signed',
+            'No BLOCK left your wallet and no token was created.');
         return;
       }
       final addr = app.store.address!;
@@ -1196,7 +1294,7 @@ class _LaunchSheetState extends State<_LaunchSheet> {
       final res = await app.chain.submit(raw);
       final txid = (res is Map ? (res['txid'] ?? built['txid']) : built['txid']).toString();
       await app.addPending(txid, 'Launch $sym');
-      HapticFeedback.heavyImpact();
+      BkHaptics.success();
       setState(() {
         _busy = false;
         _okTxid = txid;
@@ -1212,233 +1310,319 @@ class _LaunchSheetState extends State<_LaunchSheet> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = e.toString().replaceFirst('Exception: ', '');
-      });
+      _fail("The launch didn't go through",
+          'Nothing was created and your BLOCK is untouched. '
+          '${e.toString().replaceFirst('Exception: ', '')}');
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final ticker =
+        _sym.text.trim().isEmpty ? 'your token' : _sym.text.trim().toUpperCase();
+
     return Stack(children: [
-      _sheetShell(
-        context,
+      BkSheet(
         title: 'Launch a token',
-        headerTrailing: const Icon(Icons.rocket_launch_rounded, color: Bk.accent, size: 22),
-        children: (_) => [
-          const Text(
-              'One signed transaction deploys your BLOCK-20, mints the supply, and opens its trading pool. Live on the board the moment it confirms.',
-              style: TextStyle(fontSize: 12, color: Bk.muted, height: 1.4)),
-          const SizedBox(height: 16),
-          // Optional token image (shown as the logo on the board + token page).
-          Row(children: [
-            GestureDetector(
-              onTap: _pickImage,
-              child: Container(
-                width: 64,
-                height: 64,
-                decoration: BoxDecoration(
-                  color: Bk.surface,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: Bk.border),
-                  image: _imageBytes != null
-                      ? DecorationImage(image: MemoryImage(_imageBytes!), fit: BoxFit.cover)
-                      : null,
-                ),
-                child: _imageBytes == null
-                    ? const Icon(Icons.add_photo_alternate_outlined, color: Bk.muted)
-                    : null,
+        subtitle: 'One signed transaction creates your BLOCK-20, mints the '
+            'supply and opens its trading pool.',
+        actions: BkButton.primary(
+          label: 'Review and launch',
+          loading: _busy,
+          onPressed: (_busy || _blocker != null) ? null : _launch,
+          disabledReason: _blocker,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const BkSectionHeader(
+              title: 'The basics',
+              padding: EdgeInsets.only(bottom: BkSpace.md),
+            ),
+            BkField(
+              label: 'Name',
+              controller: _name,
+              hintText: 'Moon Rocket',
+              onChanged: (_) => setState(() {}),
+            ),
+            BkSpace.gapLg,
+            BkField(
+              label: 'Ticker',
+              controller: _sym,
+              hintText: 'MOON',
+              helper: 'Up to 8 characters. Shown everywhere the token is.',
+              inputFormatters: [UpperCaseFormatter()],
+              onChanged: (_) => setState(() {}),
+            ),
+            BkSpace.gapLg,
+            BkField(
+              label: 'Total supply',
+              controller: _supply,
+              keyboardType: TextInputType.number,
+              helper: 'How many tokens will ever exist. This cannot change '
+                  'later.',
+              onChanged: (_) => setState(() {}),
+            ),
+
+            const BkSectionHeader(
+              title: 'How it looks',
+              subtitle: 'Optional, and purely cosmetic — it can never affect '
+                  'funds',
+            ),
+            BkCard(
+              tone: BkCardTone.nested,
+              child: Row(
+                children: [
+                  BkPressable(
+                    onTap: _pickImage,
+                    semanticLabel: 'Choose a token image',
+                    child: Container(
+                      width: 64,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        color: Bk.bgRaised,
+                        borderRadius: BkRadius.brMd,
+                        border: Border.all(color: Bk.borderStrong),
+                        image: _imageBytes != null
+                            ? DecorationImage(
+                                image: MemoryImage(_imageBytes!),
+                                fit: BoxFit.cover)
+                            : null,
+                      ),
+                      child: _imageBytes == null
+                          ? const Icon(Icons.add_photo_alternate_outlined,
+                              color: Bk.textSecondary)
+                          : null,
+                    ),
+                  ),
+                  BkSpace.hMd,
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Token image', style: BkType.titleSm),
+                        const SizedBox(height: BkSpace.xxs),
+                        Text(
+                          _imageBytes == null
+                              ? 'Square, under 300 KB. Shown on the board and '
+                                  'the token page.'
+                              : 'Looks good. Tap the image to change it.',
+                          style: BkType.bodySm,
+                        ),
+                        if (_imageBytes != null) ...[
+                          BkSpace.gapSm,
+                          BkButton(
+                            label: 'Remove image',
+                            variant: BkButtonVariant.destructive,
+                            size: BkButtonSize.compact,
+                            expand: false,
+                            onPressed: () =>
+                                setState(() => _imageBytes = null),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const Text('Token image (optional)',
-                    style: TextStyle(
-                        fontSize: 12.5, fontWeight: FontWeight.w700, color: Bk.text)),
-                Text(
-                    _imageBytes == null
-                        ? 'Square works best — shown on the board and token page.'
-                        : 'Looks good. Tap to change.',
-                    style: const TextStyle(fontSize: 11, color: Bk.muted)),
-                if (_imageBytes != null)
-                  TextButton(
-                    onPressed: () => setState(() => _imageBytes = null),
-                    style: TextButton.styleFrom(padding: EdgeInsets.zero),
-                    child: const Text('Remove',
-                        style: TextStyle(color: Bk.bad, fontSize: 11.5)),
-                  ),
-              ]),
+            BkSpace.gapLg,
+            BkField(
+              label: 'Description',
+              controller: _desc,
+              hintText: 'What is this token about?',
+              maxLines: 3,
+              minLines: 3,
+              onChanged: (_) => setState(() {}),
             ),
-          ]),
-          const SizedBox(height: 12),
-          _field('Name', _name, hint: 'Moon Rocket'),
-          const SizedBox(height: 10),
-          _field('Ticker', _sym, hint: 'MOON', caps: true),
-          const SizedBox(height: 10),
-          _field('Total supply', _supply, hint: '1000000', number: true),
-          const SizedBox(height: 10),
-          _field('Description (optional)', _desc,
-              hint: 'What is this token about?', lines: 3),
-          const SizedBox(height: 12),
-          const Text('Links (optional)',
-              style:
-                  TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Bk.text)),
-          const SizedBox(height: 6),
-          for (var i = 0; i < _links.length; i++) ...[
-            Row(children: [
-              // Brand icon auto-detects X / Telegram / Discord as they type.
-              SizedBox(
-                width: 30,
-                child: Builder(builder: (_) {
-                  final b = _linkBrand(_links[i].text);
-                  return b.icon != null
-                      ? Icon(b.icon, size: 18, color: Bk.accent2)
-                      : const Center(
-                          child: Text('X',
-                              style: TextStyle(
-                                  color: Bk.accent2,
-                                  fontWeight: FontWeight.w900,
-                                  fontSize: 15)));
+            BkSpace.gapLg,
+            const Text('Links', style: BkType.labelSm),
+            BkSpace.gapSm,
+            for (var i = 0; i < _links.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: BkSpace.sm),
+                child: Row(
+                  children: [
+                    // The glyph auto-detects X / Telegram / Discord as they type.
+                    SizedBox(
+                      width: 26,
+                      child: Icon(_linkBrand(_links[i].text).icon,
+                          size: 18, color: Bk.textSecondary),
+                    ),
+                    BkSpace.hSm,
+                    Expanded(
+                      child: BkField(
+                        label: i == 0 ? 'Website or social' : 'Another link',
+                        controller: _links[i],
+                        hintText:
+                            i == 0 ? 'https://yourtoken.xyz' : 'https://…',
+                        keyboardType: TextInputType.url,
+                        onChanged: (_) => setState(() {}),
+                      ),
+                    ),
+                    if (_links.length > 1)
+                      BkIconButton(
+                        icon: Icons.close_rounded,
+                        tooltip: 'Remove this link',
+                        color: Bk.textSecondary,
+                        onPressed: () => setState(() {
+                          _links.removeAt(i).dispose();
+                        }),
+                      ),
+                  ],
+                ),
+              ),
+            if (_links.length < 8)
+              BkButton.ghost(
+                label: 'Add another link',
+                icon: Icons.add_rounded,
+                onPressed: () =>
+                    setState(() => _links.add(TextEditingController())),
+              ),
+
+            const BkSectionHeader(
+              title: 'The opening pool',
+              subtitle: 'What people can trade against the moment it confirms',
+            ),
+            BkCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  BkAmount(
+                    amount: _fmtB(_seedBlock, max: 2),
+                    symbol: 'BLOCK',
+                    chain: 'block',
+                    size: BkAmountSize.title,
+                    label: 'BLOCK you put in',
+                  ),
+                  BkSpace.gapSm,
+                  // Logarithmic: equal slider travel multiplies the seed, so
+                  // 0.1, 1, 10 and 100 BLOCK are all easy to hit precisely.
+                  Slider(
+                    value: _seedT,
+                    min: 0,
+                    max: 1,
+                    activeColor: Bk.brand,
+                    onChanged: (v) => setState(() => _seedT = v),
+                  ),
+                  const Text('Minimum 0.1 BLOCK. More BLOCK means a steadier '
+                      'price at the start.', style: BkType.caption),
+                  BkSpace.gapLg,
+                  const BkDivider(),
+                  BkSpace.gapMd,
+                  const Text('Supply into the pool', style: BkType.labelSm),
+                  const SizedBox(height: BkSpace.xxs),
+                  Text('${_seedPct.round()}%', style: BkType.amountTitle),
+                  Slider(
+                    value: _seedPct,
+                    min: 10,
+                    max: 100,
+                    divisions: 90,
+                    activeColor: Bk.brand,
+                    onChanged: (v) => setState(() => _seedPct = v),
+                  ),
+                  Text(
+                    'You keep ${100 - _seedPct.round()}% of the supply in your '
+                    'own wallet.',
+                    style: BkType.caption,
+                  ),
+                ],
+              ),
+            ),
+
+            const BkSectionHeader(title: 'Before you sign'),
+            BkCard(
+              tone: BkCardTone.nested,
+              child: Column(
+                children: [
+                  BkKeyValue(
+                    label: 'Starting price',
+                    hint: 'Set by the ratio you chose above',
+                    value: BkAmount(
+                      amount: _fmtB(_startPx),
+                      symbol: 'BLOCK',
+                      chain: 'block',
+                      alignEnd: true,
+                    ),
+                  ),
+                  BkKeyValue(
+                    label: 'Tokens into the pool',
+                    text: '$_seedTok $ticker',
+                  ),
+                  BkKeyValue(
+                    label: 'Tokens you keep',
+                    text: '${_supplyN - _seedTok} $ticker',
+                  ),
+                  BkKeyValue(
+                    label: 'You pay',
+                    emphasize: true,
+                    hint: 'Plus a network fee, paid in BLOCK',
+                    value: BkAmount(
+                      amount: _fmtB(_seedBlock, max: 2),
+                      symbol: 'BLOCK',
+                      chain: 'block',
+                      alignEnd: true,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            BkSpace.gapMd,
+            const BkNotice(
+              tone: BkTone.warn,
+              icon: Icons.warning_amber_rounded,
+              message: 'A launch is one on-chain transaction and cannot be '
+                  'undone, renamed or re-supplied. Check the name, ticker and '
+                  'supply before you sign.',
+            ),
+
+            if (_okTxid != null) ...[
+              BkSpace.gapLg,
+              const BkNotice(
+                tone: BkTone.good,
+                icon: Icons.check_circle_outline_rounded,
+                message: 'Launched. Your token hits the board as soon as the '
+                    'next block confirms, and your image and links attach '
+                    'right after.',
+              ),
+              BkSpace.gapSm,
+              BkButton.ghost(
+                label: 'View on explorer',
+                icon: Icons.open_in_new_rounded,
+                onPressed: () => openExternal('https://blockle.org/tx/$_okTxid'),
+              ),
+            ],
+
+            if (_error != null) ...[
+              BkSpace.gapLg,
+              BkErrorBanner(
+                message: _error!,
+                fix: _errorFix ?? 'Try again.',
+                onDismiss: () => setState(() {
+                  _error = null;
+                  _errorFix = null;
                 }),
               ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _field('', _links[i],
-                    hint: i == 0 ? 'https://yourtoken.xyz' : 'https://…', dense: true),
-              ),
-              if (_links.length > 1)
-                IconButton(
-                  icon: const Icon(Icons.close_rounded, size: 18, color: Bk.muted),
-                  onPressed: () => setState(() => _links.removeAt(i)),
-                ),
-            ]),
-            const SizedBox(height: 6),
+            ],
+            BkSpace.gapSm,
           ],
-          if (_links.length < 8)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () => setState(() => _links.add(TextEditingController())),
-                icon: const Icon(Icons.add_rounded, size: 17, color: Bk.accent2),
-                label: const Text('Add link',
-                    style: TextStyle(color: Bk.accent2, fontSize: 12.5)),
-              ),
-            ),
-          const SizedBox(height: 10),
-          Text('Pool seed — ${_fmtB(_seedBlock, max: 2)} BLOCK  (min 0.1)',
-              style: const TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.w700, color: Bk.text)),
-          // Logarithmic: equal slider travel multiplies the seed, so 0.1, 1,
-          // 10 and 100 BLOCK are all easy to hit precisely.
-          Slider(
-            value: _seedT,
-            min: 0,
-            max: 1,
-            activeColor: Bk.accent,
-            onChanged: (v) => setState(() => _seedT = v),
-          ),
-          Text('Supply into the pool — ${_seedPct.round()}%  (you keep ${100 - _seedPct.round()}%)',
-              style: const TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.w700, color: Bk.text)),
-          Slider(
-            value: _seedPct,
-            min: 10,
-            max: 100,
-            divisions: 90,
-            activeColor: Bk.accent2,
-            onChanged: (v) => setState(() => _seedPct = v),
-          ),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Bk.surface,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Bk.border),
-            ),
-            child: Column(children: [
-              _kv('Starting price',
-                  '${_fmtB(_startPx)} BLOCK per ${_sym.text.trim().isEmpty ? "token" : _sym.text.trim().toUpperCase()}'),
-              _kv('Pool opens with', '${_fmtB(_seedBlock, max: 2)} BLOCK + $_seedTok tokens'),
-              _kv('You keep', '${_supplyN - _seedTok} tokens'),
-              _kv('Cost', '${_fmtB(_seedBlock, max: 2)} BLOCK + gas'),
-            ]),
-          ),
-          const SizedBox(height: 14),
-          FilledButton(
-            onPressed: _busy ? null : _launch,
-            style: FilledButton.styleFrom(
-                backgroundColor: Bk.accent, minimumSize: const Size.fromHeight(52)),
-            child: Text(_busy ? 'Launching…' : 'LAUNCH IT',
-                style: const TextStyle(
-                    fontWeight: FontWeight.w900, fontSize: 15, color: Colors.white)),
-          ),
-          if (_okTxid != null) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(11),
-              decoration: BoxDecoration(
-                color: Bk.good.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Bk.good.withValues(alpha: 0.4)),
-              ),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const Text(
-                    'LAUNCHED — your token hits the board as soon as the next block confirms. Your image and links attach automatically right after.',
-                    style: TextStyle(color: Bk.good, fontSize: 12.5, height: 1.4)),
-                TextButton(
-                  onPressed: () => openExternal('https://blockle.org/tx/$_okTxid'),
-                  style: TextButton.styleFrom(padding: EdgeInsets.zero),
-                  child: const Text('View on explorer',
-                      style: TextStyle(color: Bk.accent2, fontSize: 12)),
-                ),
-              ]),
-            ),
-          ],
-          if (_error != null) ...[
-            const SizedBox(height: 10),
-            Text(_error!, style: const TextStyle(color: Bk.bad, fontSize: 12.5)),
-          ],
-        ],
+        ),
       ),
       if (_confetti) const Positioned.fill(child: IgnorePointer(child: _Confetti())),
     ]);
   }
+}
 
-  Widget _field(String label, TextEditingController c,
-      {String? hint, bool number = false, bool caps = false, int lines = 1, bool dense = false}) {
-    return TextField(
-      controller: c,
-      keyboardType: number ? TextInputType.number : TextInputType.text,
-      textCapitalization: caps ? TextCapitalization.characters : TextCapitalization.none,
-      maxLines: lines,
-      onChanged: (_) => setState(() {}),
-      style: const TextStyle(color: Bk.text, fontWeight: FontWeight.w600),
-      decoration: InputDecoration(
-        labelText: label.isEmpty ? null : label,
-        hintText: hint,
-        isDense: dense,
-        labelStyle: const TextStyle(color: Bk.muted, fontSize: 12.5),
-        filled: true,
-        fillColor: Bk.surface,
-        border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-      ),
-    );
-  }
-
-  Widget _kv(String k, String v) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Row(children: [
-          Text(k, style: const TextStyle(fontSize: 12, color: Bk.muted)),
-          const Spacer(),
-          Flexible(
-              child: Text(v,
-                  textAlign: TextAlign.right,
-                  style: const TextStyle(
-                      fontSize: 12, fontWeight: FontWeight.w700, color: Bk.text))),
-        ]),
+/// Keeps the ticker field upper-case as it is typed, so what the user sees is
+/// what gets launched (the launch already upper-cases it).
+class UpperCaseFormatter extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(
+          TextEditingValue oldValue, TextEditingValue newValue) =>
+      TextEditingValue(
+        text: newValue.text.toUpperCase(),
+        selection: newValue.selection,
+        composing: TextRange.empty,
       );
 }
 
@@ -1517,7 +1701,7 @@ class _ConfettiState extends State<_Confetti> with SingleTickerProviderStateMixi
 
   @override
   Widget build(BuildContext context) {
-    if (MediaQuery.of(context).disableAnimations) return const SizedBox.shrink();
+    if (bkReducedMotion(context)) return const SizedBox.shrink();
     return AnimatedBuilder(
       animation: _c,
       builder: (_, __) => CustomPaint(
@@ -1535,7 +1719,7 @@ class _Particle {
         vy = 0.5 + r.nextDouble() * 1.1,
         size = 4 + r.nextDouble() * 5,
         spin = r.nextDouble() * 6.3,
-        color = [Bk.accent, Bk.accent2, Bk.good, const Color(0xFFFFD166)][r.nextInt(4)];
+        color = [Bk.brand, Bk.brandAlt, Bk.statusGood, Bk.statusWarn][r.nextInt(4)];
   final double x, vx, vy, size, spin;
   final Color color;
 }

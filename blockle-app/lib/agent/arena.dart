@@ -503,8 +503,8 @@ ArenaResult _runPath(Map<String, dynamic> opts, List<dynamic> pricesRaw, bool is
     lastEquityUc = equityUc;
 
     if (agg['openCostUc']! > maxCostBasisUc) maxCostBasisUc = agg['openCostUc']!;
-    if (peakEquityUc == null || equityUc > peakEquityUc!) peakEquityUc = equityUc;
-    final dd = peakEquityUc! - equityUc;
+    if (peakEquityUc == null || equityUc > peakEquityUc) peakEquityUc = equityUc;
+    final dd = peakEquityUc - equityUc;
     if (dd > maxDrawdownUc) maxDrawdownUc = dd;
 
     equityCurveUc.add(equityUc);

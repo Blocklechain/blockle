@@ -1,8 +1,19 @@
-// charts.dart — the Bots dataviz: a sparkline, the deal-ladder preview, and the
-// Arena simulation chart. Follows the dataviz method of the shared reference:
-// ONE value axis, thin marks, the validated categorical triad (kBase/kSafety/
-// kTp) for the ladder and the diverging gain/loss pair for P&L, a neutral zero,
-// and a table fallback (the stat tiles beside each chart carry the same numbers).
+// charts.dart — the Bots dataviz: the deal-ladder preview and the Arena
+// simulation chart.
+//
+// THERE IS NO SPARKLINE HERE. The one sparkline in the app is the kit's
+// `BkSparkline` (lib/ui/charts/sparkline.dart), which makes `semanticsLabel`
+// required so a trend is never carried by colour alone; this file used to ship
+// a third copy of the same painter with no semantics at all.
+//
+// Colour now comes from the shared kit (`Bk`'s semantic roles) rather than a
+// local palette, so a chart reads as part of the same app as the card it sits
+// in: ONE value axis, hairline gridlines (`Bk.borderHair`), the diverging
+// good/bad pair for P&L, and a three-colour categorical set for the ladder
+// marks taken from the kit's status hues (info = base order, warn = safety
+// orders, good = take-profit). Every number on an axis is drawn in the kit's
+// tabular/mono style so digits never jitter, and the stat rows beside each
+// chart carry the same figures as a table fallback.
 //
 // The deal-ladder preview is computed with the REAL engine helpers (bots.dart:
 // qtyForUsd floors, valueOf/avgEntryOf round half-away, applyBps, scaledUsdUc) so
@@ -11,7 +22,15 @@
 import 'package:flutter/material.dart';
 
 import '../../agent/bots.dart' as b;
-import 'bots_tokens.dart';
+import '../../theme.dart';
+import '../../ui/components.dart' show BkFiat;
+import '../../ui/tokens.dart';
+
+/// The ladder's categorical marks. Three kit status hues, deliberately distinct
+/// from the violet brand so "this is a take-profit" never reads as "selected".
+const Color kMarkBase = Bk.statusInfo;
+const Color kMarkSafety = Bk.statusWarn;
+const Color kMarkTakeProfit = Bk.statusGood;
 
 // ===========================================================================
 // Deal-ladder preview — engine-exact projection of a DCA config at [priceUsd].
@@ -97,159 +116,115 @@ class DealPreview {
   }
 }
 
-// ===========================================================================
-// Sparkline — area + line, colored by direction (diverging gain/loss).
-// ===========================================================================
-class Sparkline extends StatelessWidget {
-  const Sparkline({
-    super.key,
-    required this.data,
-    required this.up,
-    this.mini = false,
-    this.height,
-  });
-  final List<double> data;
-  final bool up;
-  final bool mini;
-  final double? height;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return SizedBox(
-      height: height ?? (mini ? 26 : 72),
-      width: double.infinity,
-      child: CustomPaint(
-        painter: _SparkPainter(data, up ? t.gain : t.loss, mini, t.surface),
+/// Lay out a short label in the kit's mono/tabular style for a chart axis.
+TextPainter _axisLabel(String s, Color c, {double size = 11}) => TextPainter(
+      text: TextSpan(
+        text: s,
+        style: BkType.mono.copyWith(color: c, fontSize: size, height: 1),
       ),
-    );
-  }
-}
-
-class _SparkPainter extends CustomPainter {
-  _SparkPainter(this.data, this.color, this.mini, this.surface);
-  final List<double> data;
-  final Color color;
-  final bool mini;
-  final Color surface;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (data.length < 2) return;
-    final pad = mini ? 2.0 : 6.0;
-    final min = data.reduce((a, c) => a < c ? a : c);
-    final max = data.reduce((a, c) => a > c ? a : c);
-    final rng = (max - min).abs() < 1e-9 ? 1.0 : (max - min);
-    double x(int i) => pad + i / (data.length - 1) * (size.width - pad * 2);
-    double y(double v) => size.height - pad - (v - min) / rng * (size.height - pad * 2);
-
-    final line = Path()..moveTo(x(0), y(data[0]));
-    for (var i = 1; i < data.length; i++) {
-      line.lineTo(x(i), y(data[i]));
-    }
-    final area = Path.from(line)
-      ..lineTo(x(data.length - 1), size.height - pad)
-      ..lineTo(x(0), size.height - pad)
-      ..close();
-    canvas.drawPath(
-      area,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [color.withValues(alpha: 0.27), color.withValues(alpha: 0)],
-        ).createShader(Offset.zero & size),
-    );
-    canvas.drawPath(
-      line,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = mini ? 1.5 : 2
-        ..strokeJoin = StrokeJoin.round
-        ..color = color,
-    );
-    if (!mini) {
-      final lx = x(data.length - 1), ly = y(data.last);
-      canvas.drawCircle(Offset(lx, ly), 3.5, Paint()..color = color);
-      canvas.drawCircle(
-          Offset(lx, ly),
-          6.5,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2
-            ..color = color.withValues(alpha: 0.33));
-    }
-  }
-
-  @override
-  bool shouldRepaint(_SparkPainter old) =>
-      old.data != data || old.color != color;
-}
+      textDirection: TextDirection.ltr,
+    )..layout();
 
 // ===========================================================================
 // Deal-ladder chart — one price axis; base (diamond), safety (circle), TP (tri).
 // ===========================================================================
+
+/// The ladder as a picture. ONE value axis, and WHICH axis is not the caller's
+/// choice.
+///
+/// THE RULE IS STRUCTURAL HERE, like the kit's `BkAmount`: the widget derives the
+/// denomination from the asset it is drawing ([baseSymbol] / [chain]) through
+/// the one shared guard, so no caller — present or future — can hand it a
+/// BLOCK or BLOCK-20 pair and get a dollar axis. For a BLOCK-denominated base
+/// the axis becomes PERCENTAGES of the starting price, which is what the
+/// engine's ladder maths actually is (step %, volume scale, take-profit %) and
+/// is true at any scale. [priceRef] is then only the arbitrary unit the
+/// percentages are measured against and is never printed.
 class LadderChart extends StatelessWidget {
-  const LadderChart({super.key, required this.preview, required this.priceUsd});
+  const LadderChart({
+    super.key,
+    required this.preview,
+    required this.priceRef,
+    required this.baseSymbol,
+    this.chain,
+  });
+
   final DealPreview preview;
-  final double priceUsd;
+
+  /// The reference the ladder was computed at. Printed as a price ONLY when
+  /// [fiat] is true; otherwise it is just the 100% line.
+  final double priceRef;
+
+  /// The asset being laddered, and its chain when known. These decide the axis.
+  final String baseSymbol;
+  final String? chain;
+
+  /// True when this asset may carry a dollar axis at all.
+  bool get fiat => BkFiat.allowed(chain: chain, symbol: baseSymbol);
 
   @override
-  Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return SizedBox(
-      height: 300,
-      width: double.infinity,
-      child: CustomPaint(painter: _LadderPainter(preview, priceUsd, t)),
-    );
-  }
+  Widget build(BuildContext context) => Semantics(
+        label: fiat
+            ? 'Order ladder: base order, safety orders and the take-profit '
+                'target. The same figures are listed under the chart.'
+            : 'Order ladder as percentages of the starting price: base order, '
+                'safety orders and the take-profit target. The same figures '
+                'are listed under the chart.',
+        child: SizedBox(
+          height: 300,
+          width: double.infinity,
+          child: CustomPaint(
+              painter: _LadderPainter(preview, priceRef, fiat: fiat)),
+        ),
+      );
 }
 
 class _LadderPainter extends CustomPainter {
-  _LadderPainter(this.p, this.price, this.t);
+  _LadderPainter(this.p, this.price, {required this.fiat});
+
+  /// Whether the axis is a dollar axis. Set by [LadderChart] from the asset —
+  /// never passed in from a screen.
+  final bool fiat;
+
   final DealPreview p;
   final double price;
-  final BotTokens t;
-
-  TextPainter _tp(String s, Color c, {double size = 11}) {
-    final tp = TextPainter(
-      text: TextSpan(
-          text: s,
-          style: TextStyle(
-              color: c, fontSize: size, fontFamily: kMonoFamily, height: 1)),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    return tp;
-  }
 
   @override
   void paint(Canvas canvas, Size size) {
-    const padL = 54.0, padR = 16.0, padT = 14.0, padB = 20.0;
+    const padL = 54.0, padR = BkSpace.lg, padT = BkSpace.lg, padB = BkSpace.xl;
     final lo = (p.lowUsd < p.avgEntryUsd ? p.lowUsd : p.avgEntryUsd) * 0.995;
     final hi = p.highUsd * 1.004;
     final rng = (hi - lo).abs() < 1e-9 ? 1.0 : (hi - lo);
     double yv(double v) => padT + (hi - v) / rng * (size.height - padT - padB);
     final plotW = size.width - padL - padR;
 
-    // gridlines + price labels (one axis)
+    // THE AXIS. Dollars for a priceable asset; percentages of the starting
+    // price for a BLOCK-denominated one, where a dollar level would be a
+    // number nobody can source.
+    String axis(double v) => fiat
+        ? '\$${v.toStringAsFixed(1)}'
+        : '${(v / (price == 0 ? 1 : price) * 100).toStringAsFixed(1)}%';
+
+    // gridlines + value labels (one axis)
     for (var g = 0; g <= 5; g++) {
       final val = lo + rng * g / 5, y = yv(val);
       canvas.drawLine(Offset(padL, y), Offset(size.width - padR, y),
-          Paint()..color = t.lineSoft..strokeWidth = 1);
-      final lbl = _tp('\$${val.toStringAsFixed(1)}', t.inkFaint);
+          Paint()..color = Bk.borderHair..strokeWidth = 1);
+      final lbl = _axisLabel(axis(val), Bk.textTertiary);
       lbl.paint(canvas, Offset(padL - 9 - lbl.width, y - lbl.height / 2));
     }
 
     // current price (dashed) + avg-entry band
     final cy = yv(price);
     _dashed(canvas, Offset(padL, cy), Offset(size.width - padR, cy),
-        t.inkMuted, 1.2);
-    _tp('now \$${price.toStringAsFixed(1)}', t.inkMuted)
-        .paint(canvas, Offset(padL + 6, cy - 20));
+        Bk.textSecondary, 1.2);
+    _axisLabel(fiat ? 'now \$${price.toStringAsFixed(1)}' : 'start',
+            Bk.textSecondary)
+        .paint(canvas, Offset(padL + BkSpace.xs + 2, cy - BkSpace.xl + 4));
     final ay = yv(p.avgEntryUsd);
     canvas.drawRect(
       Rect.fromLTRB(padL, ay < cy ? ay : cy, padL + plotW, ay < cy ? cy : ay),
-      Paint()..color = t.accentGhost,
+      Paint()..color = Bk.brandWash,
     );
 
     void marker(double y, Color color, String shape, String label, double? usd) {
@@ -273,27 +248,31 @@ class _LadderPainter extends CustomPainter {
       } else {
         canvas.drawCircle(Offset(mx, y), 4.2, paint);
       }
-      _tp(label, t.inkMuted).paint(canvas, Offset(mx + 11, y - 6));
-      if (usd != null) {
-        final u = _tp('\$${usd.round()}', t.inkFaint);
+      _axisLabel(label, Bk.textSecondary)
+          .paint(canvas, Offset(mx + 11, y - BkSpace.sm + 2));
+      // The order SIZE is a dollar figure from the config, so it is withheld
+      // on a BLOCK pair rather than relabelled — the rows under the chart say
+      // it in the quote asset instead.
+      if (usd != null && fiat) {
+        final u = _axisLabel('\$${usd.round()}', Bk.textTertiary);
         u.paint(canvas, Offset(size.width - padR - u.width, y - u.height / 2));
       }
     }
 
-    // take-profit (triangle, green)
-    marker(yv(p.takeProfitUsd), t.kTp, 'tri',
-        'TP \$${p.takeProfitUsd.toStringAsFixed(1)}', null);
-    // avg-entry line (dashed, accent)
-    _dashed(canvas, Offset(padL, ay), Offset(size.width - padR, ay), t.accent, 1.4);
-    _tp('avg \$${p.avgEntryUsd.toStringAsFixed(1)}', t.accent)
-        .paint(canvas, Offset(padL + 6, ay + 2));
+    // take-profit (triangle, good)
+    marker(yv(p.takeProfitUsd), kMarkTakeProfit, 'tri',
+        'TP ${axis(p.takeProfitUsd)}', null);
+    // avg-entry line (dashed, brand)
+    _dashed(canvas, Offset(padL, ay), Offset(size.width - padR, ay), Bk.brand, 1.4);
+    _axisLabel('avg ${axis(p.avgEntryUsd)}', Bk.brand)
+        .paint(canvas, Offset(padL + BkSpace.xs + 2, ay + BkSpace.xxs));
     // orders
     for (var i = 0; i < p.legs.length; i++) {
       final lg = p.legs[i];
       if (lg.kind == 'base') {
-        marker(yv(lg.priceUsd), t.kBase, 'diamond', 'Base', lg.usd);
+        marker(yv(lg.priceUsd), kMarkBase, 'diamond', 'Base', lg.usd);
       } else {
-        marker(yv(lg.priceUsd), t.kSafety, 'circle', 'SO$i', lg.usd);
+        marker(yv(lg.priceUsd), kMarkSafety, 'circle', 'Safety $i', lg.usd);
       }
     }
   }
@@ -313,12 +292,13 @@ class _LadderPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_LadderPainter old) => old.p != p || old.price != price || old.t != t;
+  bool shouldRepaint(_LadderPainter old) =>
+      old.p != p || old.price != price || old.fiat != fiat;
 }
 
 // ===========================================================================
 // Arena sim chart — price path (area+line) with buy (diamond) / sell (triangle)
-// fills up to [upto]. The equity numbers live in the stat tiles (table fallback).
+// fills up to [upto]. The equity numbers live in the stat rows (table fallback).
 // ===========================================================================
 class SimChart extends StatelessWidget {
   const SimChart({
@@ -332,27 +312,23 @@ class SimChart extends StatelessWidget {
   final int? upto;
 
   @override
-  Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return SizedBox(
-      height: 280,
-      width: double.infinity,
-      child: CustomPaint(painter: _SimPainter(path, fills, upto, t)),
-    );
-  }
+  Widget build(BuildContext context) => SizedBox(
+        height: 280,
+        width: double.infinity,
+        child: CustomPaint(painter: _SimPainter(path, fills, upto)),
+      );
 }
 
 class _SimPainter extends CustomPainter {
-  _SimPainter(this.path, this.fills, this.upto, this.t);
+  _SimPainter(this.path, this.fills, this.upto);
   final List<double> path;
   final List<Map<String, dynamic>> fills;
   final int? upto;
-  final BotTokens t;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (path.length < 2) return;
-    const padL = 46.0, padR = 14.0, padT = 12.0, padB = 16.0;
+    const padL = 46.0, padR = BkSpace.lg - 2, padT = BkSpace.md, padB = BkSpace.lg;
     var lo = path.reduce((a, c) => a < c ? a : c);
     var hi = path.reduce((a, c) => a > c ? a : c);
     var rng = (hi - lo).abs() < 1e-9 ? 1.0 : (hi - lo);
@@ -365,13 +341,9 @@ class _SimPainter extends CustomPainter {
     for (var g = 0; g <= 4; g++) {
       final val = lo + rng * g / 4, y = yv(val);
       canvas.drawLine(Offset(padL, y), Offset(size.width - padR, y),
-          Paint()..color = t.lineSoft..strokeWidth = 1);
-      final lbl = TextPainter(
-        text: TextSpan(
-            text: '\$${val.toStringAsFixed(0)}',
-            style: TextStyle(color: t.inkFaint, fontSize: 10, fontFamily: kMonoFamily)),
-        textDirection: TextDirection.ltr,
-      )..layout();
+          Paint()..color = Bk.borderHair..strokeWidth = 1);
+      final lbl =
+          _axisLabel('\$${val.toStringAsFixed(0)}', Bk.textTertiary, size: 10);
       lbl.paint(canvas, Offset(padL - 7 - lbl.width, y - lbl.height / 2));
     }
 
@@ -390,7 +362,7 @@ class _SimPainter extends CustomPainter {
         ..shader = LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [t.accent.withValues(alpha: 0.2), t.accent.withValues(alpha: 0)],
+          colors: [Bk.brand.withValues(alpha: 0.2), Bk.brand.withValues(alpha: 0)],
         ).createShader(Offset.zero & size),
     );
     canvas.drawPath(
@@ -399,7 +371,7 @@ class _SimPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2
         ..strokeJoin = StrokeJoin.round
-        ..color = t.accent,
+        ..color = Bk.brand,
     );
 
     for (final f in fills) {
@@ -407,7 +379,7 @@ class _SimPainter extends CustomPainter {
       if (ti > up) continue;
       final px = x(ti), py = yv((f['priceUsd'] as num).toDouble());
       final buy = f['side'] == 'buy';
-      final paint = Paint()..color = buy ? t.kBase : t.kTp;
+      final paint = Paint()..color = buy ? kMarkBase : kMarkTakeProfit;
       if (buy) {
         canvas.save();
         canvas.translate(px, py);
@@ -424,10 +396,10 @@ class _SimPainter extends CustomPainter {
       }
     }
     final hx = x(up), hy = yv(path[up]);
-    canvas.drawCircle(Offset(hx, hy), 3.5, Paint()..color = t.accent);
+    canvas.drawCircle(Offset(hx, hy), 3.5, Paint()..color = Bk.brand);
   }
 
   @override
   bool shouldRepaint(_SimPainter old) =>
-      old.path != path || old.upto != upto || old.fills != fills || old.t != t;
+      old.path != path || old.upto != upto || old.fills != fills;
 }

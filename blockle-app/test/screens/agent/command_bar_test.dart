@@ -8,6 +8,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:blockle_app/screens/agent/command_bar.dart';
+import 'package:blockle_app/ui/components.dart';
 
 void main() {
   group('pure renderers (parity with command-ui.js)', () {
@@ -127,8 +128,17 @@ void main() {
           body: CommandBar(enabled: false, buildRouter: ({onEvent}) => null),
         ),
       ));
-      final btn = tester.widget<FilledButton>(find.byType(FilledButton));
+      // The kit renders the primary action as a BkButton (was FilledButton) and
+      // the input as a BkField wrapping a TextField — same guarantee, new types.
+      final btn = tester.widget<BkButton>(find.widgetWithText(BkButton, 'Run'));
       expect(btn.onPressed, isNull, reason: 'Run is disabled when no channel runs');
+
+      // ...and the bar genuinely refuses input: the field itself is disabled,
+      // right down to the Material TextField it renders.
+      expect(tester.widget<BkField>(find.byType(BkField)).enabled, isFalse,
+          reason: 'the command input is disabled when no channel runs');
+      expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse,
+          reason: 'the underlying input does not accept typing');
     });
   });
 }

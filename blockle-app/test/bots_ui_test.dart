@@ -11,6 +11,7 @@ import 'package:blockle_app/screens/bots/bots_tokens.dart';
 import 'package:blockle_app/screens/bots/bots_widgets.dart';
 import 'package:blockle_app/screens/bots/charts.dart';
 import 'package:blockle_app/screens/bots/cockpit_view.dart';
+import 'package:blockle_app/ui/charts/sparkline.dart';
 
 Widget _host(Brightness b, Widget child) => MaterialApp(
       home: BotTheme(
@@ -128,21 +129,34 @@ void main() {
     });
 
     testWidgets('a per-card minispark renders only with >=2 points', (tester) async {
-      // <2 points: the mini sparkline must paint nothing (and never throw).
+      // ONE SPARKLINE IN THE APP: the kit's BkSparkline, which requires a
+      // semanticsLabel so the trend is never colour-only. The bots screens
+      // used to carry their own copy with no semantics at all.
+      // <2 points: paints no shape (and never throws).
       await tester.pumpWidget(_host(
         Brightness.dark,
-        const SizedBox(width: 72, child: Sparkline(data: [0], up: true, mini: true, height: 30)),
+        const SizedBox(
+          width: 72,
+          child: BkSparkline(
+              values: [0], height: 30, semanticsLabel: 'No trend yet'),
+        ),
       ));
       expect(tester.takeException(), isNull);
       // >=2 points: paints the cumulative curve.
       await tester.pumpWidget(_host(
         Brightness.light,
-        const SizedBox(width: 72, child: Sparkline(data: [0, 2, 1, 4], up: true, mini: true, height: 30)),
+        const SizedBox(
+          width: 72,
+          child: BkSparkline(
+              values: [0, 2, 1, 4],
+              height: 30,
+              semanticsLabel: 'Profit trend, up overall'),
+        ),
       ));
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('Sparkline + LadderChart paint without error', (tester) async {
+    testWidgets('BkSparkline + LadderChart paint without error', (tester) async {
       final preview = DealPreview.fromDca(
         baseOrderUsd: 100,
         safetyOrders: 3,
@@ -155,11 +169,48 @@ void main() {
         Brightness.dark,
         Column(children: [
           const SizedBox(
-              width: 200, child: Sparkline(data: [0, 3, 2, 6, 5, 9], up: true)),
+            width: 200,
+            child: BkSparkline(
+                values: [0, 3, 2, 6, 5, 9],
+                semanticsLabel: 'Backtest curve, up overall'),
+          ),
           SizedBox(
-              width: 320,
-              child: LadderChart(preview: preview, priceUsd: 142.8)),
+            width: 320,
+            child: LadderChart(
+                preview: preview, priceRef: 142.8, baseSymbol: 'SOL'),
+          ),
         ]),
+      ));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('THE LADDER DRAWS NO DOLLAR AXIS FOR A BLOCK-DENOMINATED BASE',
+        (tester) async {
+      // The ladder derives the denomination from the asset itself, so a
+      // caller cannot hand it a BLOCK pair and a dollar axis. Percentages of
+      // the starting price are scale-free and true; "$1.00 per BLOCK-20
+      // token" is neither.
+      final preview = DealPreview.fromDca(
+        baseOrderUsd: 20,
+        safetyOrders: 2,
+        stepPct: 2,
+        volumeScale: 1,
+        takeProfitPct: 2,
+        priceUsd: 1,
+      );
+      final block = LadderChart(
+          preview: preview, priceRef: 1, baseSymbol: 'BLOCK', chain: 'block');
+      expect(block.fiat, isFalse);
+      final pooled = LadderChart(
+          preview: preview, priceRef: 1, baseSymbol: 'MEME', chain: 'block');
+      expect(pooled.fiat, isFalse,
+          reason: 'every BLOCK-20 token is BLOCK-denominated too');
+      final sol = LadderChart(preview: preview, priceRef: 1, baseSymbol: 'SOL');
+      expect(sol.fiat, isTrue);
+
+      await tester.pumpWidget(_host(
+        Brightness.dark,
+        SizedBox(width: 320, child: block),
       ));
       expect(tester.takeException(), isNull);
     });

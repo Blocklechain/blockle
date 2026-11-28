@@ -12,12 +12,21 @@
 //   * the LIVE badge fails closed: TESTNET unless /public/status says live.
 //
 // They are widgets rather than conventions so a later section cannot forget.
+//
+// WHAT THEY ARE MADE OF, SINCE THE DESIGN SYSTEM LANDED. Every one of these is
+// now a thin adapter over `lib/ui/components.dart`: ExCard is a BkCard, ExPill
+// is a BkBadge, ExError is a BkErrorBanner, the auth gate is a BkEmptyState.
+// The names stay because eleven sections call them and because they carry the
+// venue's rules in their signatures — but there is no second visual language
+// behind them any more, and no raw hex or raw padding anywhere in this file.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../state/exchange_controller.dart';
 import '../../theme.dart';
+import '../../ui/components.dart';
+import '../../ui/tokens.dart';
 import '../account_auth_screen.dart';
 import 'section_table.dart';
 
@@ -62,41 +71,67 @@ String exFixed(num? v, int decimals) {
   return s.toStringAsFixed(d);
 }
 
+/// How loud a piece of venue state is. Four levels, mapped straight onto the
+/// design system's semantic status roles — there is no exchange-only palette.
 enum ExTone { plain, good, warn, bad }
 
-Color _toneBg(ExTone t) => switch (t) {
-      ExTone.good => const Color(0x224ADE80),
-      ExTone.warn => const Color(0x22F5A524),
-      ExTone.bad => const Color(0x22FB7185),
-      ExTone.plain => Bk.surface,
+/// The kit tone an [ExTone] is.
+BkTone exBkTone(ExTone t) => switch (t) {
+      ExTone.good => BkTone.good,
+      ExTone.warn => BkTone.warn,
+      ExTone.bad => BkTone.bad,
+      ExTone.plain => BkTone.neutral,
     };
 
 Color toneColor(ExTone t) => switch (t) {
-      ExTone.good => Bk.good,
-      ExTone.warn => Bk.warn,
-      ExTone.bad => Bk.bad,
-      ExTone.plain => Bk.muted,
+      ExTone.good => Bk.statusGood,
+      ExTone.warn => Bk.statusWarn,
+      ExTone.bad => Bk.statusBad,
+      ExTone.plain => Bk.textSecondary,
     };
 
-/// The section-content card. One radius, one border, four tones.
+/// The section-content card: a [BkCard] under the name eleven sections call.
+///
+/// Full width on purpose — callers put these in plain `Column`s whose default
+/// cross-axis alignment would otherwise shrink-wrap them.
 class ExCard extends StatelessWidget {
-  const ExCard({super.key, required this.child, this.tone = ExTone.plain, this.padding});
+  const ExCard(
+      {super.key, required this.child, this.tone = ExTone.plain, this.padding});
   final Widget child;
   final ExTone tone;
   final EdgeInsetsGeometry? padding;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final pad = padding ?? BkSpace.cardInsets;
+    // KIT GAP, stated rather than worked around: BkCardTone has raised /
+    // nested / sunken / brand / warn / bad but no `good`. A venue that just
+    // said yes ("withdrawal submitted", "ladder placed") needs one, so this
+    // builds the same shape out of the same tokens until the kit grows it.
+    if (tone == ExTone.good) {
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          color: Bk.statusGoodWash,
+          borderRadius: BkRadius.brLg,
+          border: Border.all(color: Bk.statusGood),
+        ),
+        child: Padding(
+          padding: pad,
+          child: SizedBox(width: double.infinity, child: child),
+        ),
+      );
+    }
+    return SizedBox(
       width: double.infinity,
-      padding: padding ?? const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: _toneBg(tone),
-        borderRadius: BorderRadius.circular(Bk.rMd),
-        border: Border.all(
-            color: tone == ExTone.plain ? Bk.border : toneColor(tone).withValues(alpha: 0.35)),
+      child: BkCard(
+        tone: switch (tone) {
+          ExTone.warn => BkCardTone.warn,
+          ExTone.bad => BkCardTone.bad,
+          _ => BkCardTone.raised,
+        },
+        padding: pad,
+        child: child,
       ),
-      child: child,
     );
   }
 }
@@ -108,18 +143,8 @@ class ExPill extends StatelessWidget {
   final ExTone tone;
 
   @override
-  Widget build(BuildContext context) {
-    final c = toneColor(tone);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: c.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Text(text,
-          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: c)),
-    );
-  }
+  Widget build(BuildContext context) =>
+      BkBadge(label: text, tone: exBkTone(tone));
 }
 
 /// The content pane's own header. The rail's 8-glyph label is a locator; THIS
@@ -134,7 +159,7 @@ class ExHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.only(bottom: BkSpace.md),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -142,16 +167,15 @@ class ExHeader extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title, style: Theme.of(context).textTheme.titleLarge),
+                Text(title, style: BkType.title),
                 if (note != null) ...[
-                  const SizedBox(height: 4),
-                  Text(note!,
-                      style: const TextStyle(fontSize: 12.5, color: Bk.muted, height: 1.35)),
+                  const SizedBox(height: BkSpace.xs),
+                  Text(note!, style: BkType.bodySm),
                 ],
               ],
             ),
           ),
-          if (trailing != null) ...[const SizedBox(width: 10), trailing!],
+          if (trailing != null) ...[BkSpace.hSm, trailing!],
         ],
       ),
     );
@@ -160,17 +184,21 @@ class ExHeader extends StatelessWidget {
 
 /// A section's scrolling body.
 ///
-/// 14pt of left padding, not 16: the rail and its divider already supply the
-/// visual gutter, which leaves 299pt of usable content width on a 390pt phone.
-/// Every layout in this tab is designed against that number.
+/// A half-gutter on the left, not the full page gutter: the rail and its
+/// divider already supply the visual inset, which leaves 299pt of usable
+/// content width on a 390pt phone. Every layout in this tab is designed against
+/// that number.
 class ExBody extends StatelessWidget {
-  const ExBody({super.key, required this.children});
+  const ExBody({super.key, required this.children, this.controller});
   final List<Widget> children;
+  final ScrollController? controller;
 
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 12, 16, 40),
+      controller: controller,
+      padding: const EdgeInsets.fromLTRB(
+          BkSpace.md, BkSpace.md, BkSpace.lg, BkSpace.xxxl),
       children: children,
     );
   }
@@ -203,54 +231,29 @@ class ExPlaceholder extends StatelessWidget {
   Widget build(BuildContext context) {
     return ExBody(children: [
       ExHeader(title: title, note: summary),
-      ExCard(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Row(children: [
-            Icon(Icons.construction_outlined, size: 18, color: Bk.muted),
-            SizedBox(width: 8),
-            Expanded(
-              child: Text('Not in this build yet',
-                  style: TextStyle(fontWeight: FontWeight.w700)),
-            ),
-          ]),
-          const SizedBox(height: 8),
-          const Text(
-            'The rail is wired and this section has its place in it; the screen '
-            'itself lands in a later step. Nothing here is hidden behind a '
-            'paywall or a switch — it simply is not built.',
-            style: TextStyle(color: Bk.muted, fontSize: 13, height: 1.4),
-          ),
-          if (willInclude.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            const Text('What will be here',
-                style: TextStyle(fontSize: 12, letterSpacing: 0.6,
-                    fontWeight: FontWeight.w700, color: Bk.faint)),
-            const SizedBox(height: 6),
-            for (final w in willInclude)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  const Text('· ', style: TextStyle(color: Bk.faint)),
-                  Expanded(
-                      child: Text(w,
-                          style: const TextStyle(
-                              fontSize: 13, color: Bk.muted, height: 1.35))),
-                ]),
-              ),
-          ],
-        ]),
+      const BkEmptyState(
+        icon: Icons.construction_outlined,
+        compact: true,
+        headline: 'Not in this build yet',
+        body: 'The rail is wired and this section has its place in it; the '
+            'screen itself lands in a later step. Nothing here is hidden '
+            'behind a paywall or a switch — it simply is not built.',
       ),
+      if (willInclude.isNotEmpty) ...[
+        const BkSectionHeader(title: 'What will be here'),
+        BkTileGroup(
+          children: [
+            for (final w in willInclude)
+              BkTile(title: w, icon: Icons.circle_outlined, chevron: false),
+          ],
+        ),
+      ],
       if (caution != null) ...[
-        const SizedBox(height: 12),
-        ExCard(
-          tone: ExTone.warn,
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Icon(Icons.lock_outline, size: 18, color: Bk.warn),
-            const SizedBox(width: 8),
-            Expanded(
-                child: Text(caution!,
-                    style: const TextStyle(fontSize: 13, height: 1.4))),
-          ]),
+        BkSpace.gapLg,
+        BkNotice(
+          message: caution!,
+          tone: BkTone.warn,
+          icon: Icons.lock_outline,
         ),
       ],
     ]);
@@ -268,57 +271,55 @@ class ExAuthGate extends StatelessWidget {
   Widget build(BuildContext context) {
     return ExBody(children: [
       ExHeader(title: section.name),
-      ExCard(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('This part needs your Blockle account',
-              style: TextStyle(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 6),
-          const Text(
-            'Markets, prices and reserves are public; balances, orders and '
+      BkEmptyState(
+        icon: Icons.lock_outline,
+        headline: 'This part needs your Blockle account',
+        body: 'Markets, prices and reserves are public; balances, orders and '
             'withdrawals need your account. The exchange has no separate '
             'login — it uses the Blockle account this app already signs in to.',
-            style: TextStyle(color: Bk.muted, fontSize: 13, height: 1.4),
-          ),
-          const SizedBox(height: 14),
-          FilledButton(
-            onPressed: () async {
-              final c = context.read<ExchangeController>();
-              final ok = await requireAccount(context,
-                  reason: 'Sign in to use ${section.name.toLowerCase()} '
-                      'on the Blockle exchange.');
-              if (ok) await c.loadAccount();
-            },
-            child: const Text('Sign in'),
-          ),
-        ]),
+        actionLabel: 'Sign in',
+        onAction: () async {
+          final c = context.read<ExchangeController>();
+          final ok = await requireAccount(context,
+              reason: 'Sign in to use ${section.name.toLowerCase()} '
+                  'on the Blockle exchange.');
+          if (ok) await c.loadAccount();
+        },
       ),
     ]);
   }
 }
 
 /// An error that must never degrade to an empty list.
+///
+/// A [BkErrorBanner], which cannot be built without a next step — so every
+/// failed read on this tab either offers a retry or says in words what to do.
 class ExError extends StatelessWidget {
-  const ExError({super.key, required this.what, required this.message});
+  const ExError({
+    super.key,
+    required this.what,
+    required this.message,
+    this.onRetry,
+  });
 
   /// What failed, in the user's terms ("your balance", "the order book").
   final String what;
   final String message;
 
+  /// Re-run the read that failed. Supplied wherever the caller holds the
+  /// loader; a retry the user can press beats a screen they have to leave.
+  final Future<void> Function()? onRetry;
+
   @override
   Widget build(BuildContext context) {
-    return ExCard(
-      tone: ExTone.bad,
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('Could not read $what',
-            style: const TextStyle(fontWeight: FontWeight.w700)),
-        const SizedBox(height: 4),
-        Text(message, style: const TextStyle(fontSize: 13, height: 1.4)),
-        const SizedBox(height: 4),
-        const Text(
-          'This is a display problem — it says nothing about your funds.',
-          style: TextStyle(fontSize: 12, color: Bk.muted),
-        ),
-      ]),
+    return BkErrorBanner(
+      message: 'Could not read $what',
+      // The venue's own sentence first, then the reassurance — a display
+      // failure says nothing about the money, and a customer reading
+      // "could not read your balance" needs to be told that in the same breath.
+      fix: '$message\n\nThis is a display problem — it says nothing about '
+          'your funds.',
+      onRetry: onRetry,
     );
   }
 }

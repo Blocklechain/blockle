@@ -2,8 +2,21 @@ import 'package:flutter/material.dart';
 
 /// Blockle brand palette + Material theme. Dark, violet-accented, matching the
 /// browser extension's look — tuned for a sleek, modern, high-contrast feel.
+///
+/// This class is the app's ONE token source. Prefer the *semantic* roles below
+/// (`textPrimary`, `bgRaised`, `borderHair`, `statusGood`, …) over the raw
+/// palette names in new code: a role says what a colour is FOR, which is what
+/// keeps 58 surfaces looking like one app. The raw names are kept because
+/// existing screens reference them, and the roles alias the same values — there
+/// is deliberately no second palette.
+///
+/// Spacing / radius / duration / type-role tokens live in `lib/ui/tokens.dart`
+/// (`BkSpace`, `BkRadius`, `BkDur`, `BkCurve`, `BkType`) and the component kit
+/// lives in `lib/ui/components.dart`. See `lib/ui/README.md`.
 class Bk {
-  // Grounds & surfaces (violet-biased neutrals, not pure grey).
+  // ---------------------------------------------------------------------------
+  // RAW PALETTE (violet-biased neutrals, not pure grey). Kept for back-compat.
+  // ---------------------------------------------------------------------------
   static const bg = Color(0xFF0B0B14);
   static const bg2 = Color(0xFF11111F);
   static const surface = Color(0xFF17172B);
@@ -20,17 +33,75 @@ class Bk {
   static const accentGhost = Color(0x1F7C5CFF);
   static const text = Color(0xFFECECF5);
   static const muted = Color(0xFF9A9AB5);
-  // A dimmer tier for captions / tertiary text.
-  static const faint = Color(0xFF6C6C86);
+  // A dimmer tier for captions / tertiary text. Lifted from #6C6C86 so caption
+  // text clears ~4.8:1 on `bg` — the old value failed on the darkest surfaces.
+  static const faint = Color(0xFF7E7E99);
   static const good = Color(0xFF4ADE80);
   static const bad = Color(0xFFFB7185);
   static const warn = Color(0xFFF5A524);
+
+  // ---------------------------------------------------------------------------
+  // SEMANTIC COLOUR ROLES — use these in new code.
+  // ---------------------------------------------------------------------------
+
+  // Text. Four tiers, strictly ordered by importance. Never invent a fifth.
+  /// Headlines, amounts, the thing the user came for.
+  static const textPrimary = text;
+  /// Supporting copy, subtitles, units.
+  static const textSecondary = muted;
+  /// Captions, timestamps, hints — never for anything load-bearing.
+  static const textTertiary = faint;
+  /// Text that sits on top of `accent` / `statusBad` fills.
+  static const textOnAccent = Color(0xFFFFFFFF);
+  /// Text that sits on top of `accent2` (teal) fills.
+  static const textOnAccent2 = Color(0xFF05241F);
+
+  // Grounds. Deeper = further back. A card never sits on a card of equal tone.
+  /// The page behind everything (also the scaffold background).
+  static const bgBase = bg;
+  /// Wells, inputs, inset rows — recessed *below* the page.
+  static const bgSunken = Color(0xFF07070E);
+  /// Default card / sheet surface.
+  static const bgRaised = surface;
+  /// A card nested inside a card; input fills.
+  static const bgRaised2 = surface2;
+  /// Chips, skeletons, drag handles — the highest quiet tone.
+  static const bgRaised3 = surface3;
+  /// Scrim behind modals and sheets.
+  static const scrim = Color(0x9905050C);
+
+  // Borders. Two weights only: a hairline that separates, a line that contains.
+  static const borderHair = line;
+  static const borderStrong = border;
+  static const borderFocus = accent;
+
+  // Brand. Spend this on ONE thing per screen — usually the primary action.
+  static const brand = accent;
+  static const brandAlt = accent2;
+  /// Faint brand fill for selected rows / active chips.
+  static const brandWash = accentGhost;
+  /// Slightly stronger brand fill for pressed/active states.
+  static const brandWash2 = Color(0x3D7C5CFF);
+
+  // Status — deliberately distinct hues from the violet brand, so "it worked"
+  // never reads as "it's selected".
+  static const statusGood = good;
+  static const statusWarn = warn;
+  static const statusBad = bad;
+  /// Neutral/informational status (sync, pending, read-only notices).
+  static const statusInfo = Color(0xFF6FA8FF);
+  static const statusGoodWash = Color(0x1F4ADE80);
+  static const statusWarnWash = Color(0x1FF5A524);
+  static const statusBadWash = Color(0x24FB7185);
+  static const statusInfoWash = Color(0x1F6FA8FF);
 
   // Consistent corner-radius scale used across the app.
   static const rSm = 10.0;
   static const rMd = 14.0;
   static const rLg = 18.0;
   static const rXl = 22.0;
+  /// Pills / fully-rounded controls. Clamp with `BorderRadius.circular`.
+  static const rFull = 999.0;
 
   static const gradient = LinearGradient(
     begin: Alignment.topLeft,
@@ -43,6 +114,19 @@ class Bk {
   static const softShadow = [
     BoxShadow(color: Color(0x33000000), blurRadius: 18, offset: Offset(0, 8)),
   ];
+
+  /// Shadow for things that float ABOVE the page: sheets, sticky footers,
+  /// menus. Heavier than [softShadow]; never put it on an inline card.
+  static const liftShadow = [
+    BoxShadow(color: Color(0x5C000000), blurRadius: 32, offset: Offset(0, -2)),
+  ];
+
+  /// The brand gradient, but only ever as a HAIRLINE or a small mark — the one
+  /// thing this app does not do is a full-bleed violet→blue gradient hero.
+  static const gradientLine = LinearGradient(
+    colors: [Color(0x007C5CFF), accent, Color(0x0037E0C8)],
+    stops: [0.0, 0.5, 1.0],
+  );
 
   static ThemeData theme() {
     const scheme = ColorScheme.dark(

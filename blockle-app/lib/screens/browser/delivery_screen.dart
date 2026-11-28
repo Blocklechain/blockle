@@ -10,12 +10,18 @@
 //   - filled only when the user taps the menu item on a page they are on;
 //   - card, password and recovery-phrase fields are refused;
 //   - the order is never submitted for them.
+//
+// Presentation is the shared kit (lib/ui): one BkScaffold, kit-shaped fields,
+// the two promises as BkNotices, Save as the single footer action, and "Delete
+// these details" behind bkConfirmDestructive (safe option nearest the thumb).
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../browser/delivery.dart';
 import '../../theme.dart';
+import '../../ui/components.dart';
+import '../../ui/tokens.dart';
 
 class DeliveryScreen extends StatefulWidget {
   const DeliveryScreen({super.key});
@@ -27,6 +33,12 @@ class DeliveryScreen extends StatefulWidget {
 class _DeliveryScreenState extends State<DeliveryScreen> {
   final _c = <String, TextEditingController>{};
   bool _loaded = false;
+  bool _saving = false;
+  String? _loadError;
+
+  /// Name is the one field a checkout cannot be filled without, so it is the
+  /// only thing that gates Save.
+  bool _canSave = false;
 
   @override
   void initState() {
@@ -36,7 +48,17 @@ class _DeliveryScreenState extends State<DeliveryScreen> {
 
   Future<void> _boot() async {
     final book = context.read<DeliveryBook>();
-    await book.load();
+    try {
+      await book.load();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loaded = true;
+          _loadError = e.toString().replaceFirst('Exception: ', '');
+        });
+      }
+      return;
+    }
     final p = book.profile;
     for (final e in {
       'fullName': p.fullName,
@@ -51,7 +73,13 @@ class _DeliveryScreenState extends State<DeliveryScreen> {
     }.entries) {
       _c[e.key] = TextEditingController(text: e.value);
     }
-    if (mounted) setState(() => _loaded = true);
+    if (mounted) {
+      setState(() {
+        _loaded = true;
+        _loadError = null;
+        _canSave = _v('fullName').isNotEmpty;
+      });
+    }
   }
 
   @override
@@ -76,183 +104,270 @@ class _DeliveryScreenState extends State<DeliveryScreen> {
         country: _v('country'),
       );
 
+  Future<void> _save() async {
+    setState(() => _saving = true);
+    try {
+      await context.read<DeliveryBook>().save(_profile);
+      if (!mounted) return;
+      bkSnack(context, 'Delivery details saved', tone: BkTone.good);
+      Navigator.pop(context);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      bkSnack(
+        context,
+        "Couldn't save your details",
+        tone: BkTone.bad,
+        fix: 'Secure storage refused the write — try again. '
+            '(${e.toString().replaceFirst('Exception: ', '')})',
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (!_loaded) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    }
-    return Scaffold(
-      appBar: AppBar(title: const Text('Delivery details')),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-          children: [
-            const _Header('Where your orders go',
-                subtitle:
-                    'Saved once, filled at any checkout so you are not typing '
-                    'your address on a phone keyboard.'),
+    if (!_loaded) return _loadingPage();
+    if (_loadError != null) return _errorPage();
 
-            _field('Full name', 'fullName', autofill: AutofillHints.name),
+    return BkScaffold(
+      title: 'Delivery details',
+      subtitle: 'Saved once, filled at any checkout so you are not typing your '
+          'address on a phone keyboard.',
+      scrollable: true,
+      footer: BkButton.primary(
+        label: 'Save details',
+        loading: _saving,
+        onPressed: _canSave ? _save : null,
+        disabledReason: 'Enter the full name the order should be addressed to.',
+      ),
+      // One AutofillGroup around the whole form so iOS/Android can offer the
+      // address the user already has saved, in one tap, for every field.
+      child: AutofillGroup(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const BkSectionHeader(
+              title: 'Who the order is for',
+              padding: EdgeInsets.only(top: BkSpace.sm, bottom: BkSpace.md),
+            ),
+            _field('Full name', 'fullName',
+                autofill: AutofillHints.name,
+                helper: 'The name the courier should look for.'),
             _field('Email', 'email',
                 keyboard: TextInputType.emailAddress,
                 autofill: AutofillHints.email),
             _field('Phone', 'phone',
                 keyboard: TextInputType.phone,
-                autofill: AutofillHints.telephoneNumber),
-            const SizedBox(height: 8),
-            _field('Address', 'line1',
+                autofill: AutofillHints.telephoneNumber,
+                helper: 'Couriers use this for delivery messages.'),
+            const BkSectionHeader(title: 'Where it goes'),
+            _field('Street address', 'line1',
                 autofill: AutofillHints.streetAddressLine1),
             _field('Apartment, suite (optional)', 'line2',
                 autofill: AutofillHints.streetAddressLine2),
             _field('City', 'city', autofill: AutofillHints.addressCity),
             _field('State / region', 'region',
                 autofill: AutofillHints.addressState),
-            _field('Postcode', 'postcode', autofill: AutofillHints.postalCode),
-            _field('Country', 'country', autofill: AutofillHints.countryName),
+            _field('Postcode', 'postcode',
+                autofill: AutofillHints.postalCode),
+            _field('Country', 'country',
+                autofill: AutofillHints.countryName, last: true),
 
-            const SizedBox(height: 18),
-            // THE PROMISES, where the data is being typed rather than buried
-            // in a settings page nobody opens.
-            const _Note(
-                'Saved on this device only, in the same secure storage as '
-                'your keys. Blockle never sends it to our servers.',
-                icon: Icons.lock_outline),
-            const SizedBox(height: 8),
-            const _Note(
-                'At a checkout it fills delivery fields only, after you '
-                'confirm the site. It never fills card, password or recovery-'
-                'phrase fields, and never places the order for you.',
-                icon: Icons.verified_user_outlined),
-
-            const SizedBox(height: 22),
-            FilledButton(
-              onPressed: () async {
-                await context.read<DeliveryBook>().save(_profile);
-                if (!context.mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Delivery details saved.')));
-                Navigator.pop(context);
-              },
-              child: const Text('Save'),
+            // THE PROMISES, where the data is being typed rather than buried in
+            // a settings page nobody opens.
+            BkSpace.gapSm,
+            const BkNotice(
+              icon: Icons.lock_outline_rounded,
+              tone: BkTone.info,
+              message:
+                  'Saved on this device only, in the same secure storage as '
+                  'your keys. Blockle never sends it to our servers.',
             ),
-            const SizedBox(height: 8),
-            TextButton(
+            BkSpace.gapSm,
+            const BkNotice(
+              icon: Icons.verified_user_outlined,
+              tone: BkTone.good,
+              message:
+                  'At a checkout it fills delivery fields only, after you '
+                  'confirm the site. It never fills card, password or '
+                  'recovery-phrase fields, and never places the order for you.',
+            ),
+
+            BkSpace.gapXl,
+            BkButton(
+              label: 'Delete these details',
+              variant: BkButtonVariant.destructive,
+              size: BkButtonSize.compact,
+              expand: false,
+              icon: Icons.delete_outline_rounded,
               onPressed: _confirmClear,
-              child: const Text('Delete these details',
-                  style: TextStyle(color: Bk.bad)),
             ),
+            BkSpace.gapLg,
           ],
         ),
       ),
     );
   }
 
-  Widget _field(String label, String key,
-      {TextInputType? keyboard, String? autofill}) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(label, style: Theme.of(context).textTheme.labelMedium),
-        const SizedBox(height: 6),
-        TextField(
-          controller: _c[key],
-          keyboardType: keyboard,
-          // The OS keyboard's own autofill, so the user can pull this from
-          // the address they already have saved in iOS or Android rather
-          // than retyping it here.
-          autofillHints: autofill == null ? null : [autofill],
+  /// A designed loading state: the shape of the form, so the page does not
+  /// flash from a spinner into a wall of inputs.
+  Widget _loadingPage() => BkScaffold(
+        title: 'Delivery details',
+        child: Padding(
+          padding: const EdgeInsets.only(top: BkSpace.lg),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              BkSkeleton.text(lines: 2),
+              BkSpace.gapXl,
+              for (var i = 0; i < 5; i++)
+                const Padding(
+                  padding: EdgeInsets.only(bottom: BkSpace.lg),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      BkSkeleton(width: 92, height: 11),
+                      SizedBox(height: BkSpace.sm),
+                      BkSkeleton(height: 46, radius: BkRadius.md),
+                    ],
+                  ),
+                ),
+            ],
+          ),
         ),
-      ]),
-    );
-  }
+      );
 
-  void _confirmClear() {
-    showDialog<void>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: const Text('Delete delivery details?'),
-        content: const Text(
-            'Your name and address will be removed from this device. This '
-            'cannot be undone.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d), child: const Text('Keep')),
-          TextButton(
-            onPressed: () async {
-              await context.read<DeliveryBook>().clear();
-              if (!d.mounted) return;
-              Navigator.pop(d);
-              if (mounted) Navigator.pop(context);
+  Widget _errorPage() => BkScaffold(
+        title: 'Delivery details',
+        child: Padding(
+          padding: const EdgeInsets.only(top: BkSpace.lg),
+          child: BkErrorBanner(
+            message: "Couldn't open your saved details",
+            fix: 'Secure storage on this device was unavailable. '
+                'Try again — nothing was changed.',
+            detail: _loadError,
+            onRetry: () async {
+              setState(() {
+                _loaded = false;
+                _loadError = null;
+              });
+              await _boot();
             },
-            child: const Text('Delete', style: TextStyle(color: Bk.bad)),
           ),
-        ],
-      ),
-    );
-  }
-}
+        ),
+      );
 
-/// Local copies of the two presentational widgets this screen used from the
-/// (now removed) shop UI kit. Kept private here rather than left pointing at a
-/// deleted file: this screen belongs to the in-app BROWSER — it fills delivery
-/// fields on whatever checkout the user is looking at — and the shop it was
-/// filed under is gone.
-class _Header extends StatelessWidget {
-  const _Header(this.title, {this.subtitle});
-  final String title;
-  final String? subtitle;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _field(
+    String label,
+    String key, {
+    TextInputType? keyboard,
+    String? autofill,
+    String? helper,
+    bool last = false,
+  }) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title,
-              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-          if (subtitle != null) ...[
-            const SizedBox(height: 4),
-            Text(subtitle!, style: const TextStyle(fontSize: 13)),
-          ],
-        ],
+      padding: const EdgeInsets.only(bottom: BkSpace.lg),
+      child: _AutofillField(
+        label: label,
+        controller: _c[key],
+        keyboardType: keyboard,
+        helper: helper,
+        autofillHint: autofill,
+        textInputAction: last ? TextInputAction.done : TextInputAction.next,
+        onChanged: (_) {
+          final ok = _v('fullName').isNotEmpty;
+          if (ok != _canSave) setState(() => _canSave = ok);
+        },
       ),
     );
   }
+
+  Future<void> _confirmClear() async {
+    final ok = await bkConfirmDestructive(
+      context,
+      title: 'Delete delivery details?',
+      message: 'Your name and address are removed from this device. '
+          'Checkouts will stop being filled for you.',
+      consequence: 'This cannot be undone — you would have to type them again.',
+      confirmLabel: 'Delete details',
+      cancelLabel: 'Keep them',
+    );
+    if (!ok || !mounted) return;
+    await context.read<DeliveryBook>().clear();
+    if (!mounted) return;
+    bkSnack(context, 'Delivery details deleted', tone: BkTone.good);
+    Navigator.pop(context);
+  }
 }
 
-class _Note extends StatelessWidget {
-  const _Note(this.text, {this.icon});
-  final String text;
+/// [BkField]'s exact shape (label above, 44pt-plus control, helper under) with
+/// one thing the kit cannot express yet: an OS `autofillHints` entry.
+///
+/// Every input on this page is a postal-address field, so pulling the address
+/// the user already has in iOS/Android is the single biggest time-saver here —
+/// dropping it to use `BkField` would be a real regression. Built ONLY from
+/// `Bk` / `BkSpace` / `BkRadius` / `BkType`, so it is pixel-compatible with the
+/// kit. Delete this the moment `BkField` gains an `autofillHints` parameter.
+class _AutofillField extends StatelessWidget {
+  const _AutofillField({
+    required this.label,
+    this.controller,
+    this.keyboardType,
+    this.helper,
+    this.autofillHint,
+    this.textInputAction,
+    this.onChanged,
+  });
 
-  /// The leading glyph. These two notes are the page's PROMISES about what
-  /// autofill will and will not touch, and the lock/shield icons are what make
-  /// them read as promises rather than filler — so the parameter is kept.
-  final IconData? icon;
+  final String label;
+  final TextEditingController? controller;
+  final TextInputType? keyboardType;
+  final String? helper;
+  final String? autofillHint;
+  final TextInputAction? textInputAction;
+  final ValueChanged<String>? onChanged;
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.symmetric(vertical: 8),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (icon != null) ...[
-            Icon(icon, size: 18, color: cs.onSurfaceVariant),
-            const SizedBox(width: 10),
-          ],
-          Expanded(
-            child: Text(text, style: const TextStyle(fontSize: 13)),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: BkSpace.xs, bottom: BkSpace.sm),
+          child: Text(label, style: BkType.labelSm),
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: Bk.bgRaised2,
+            borderRadius: BorderRadius.circular(BkRadius.md),
+            border: Border.all(color: Bk.borderStrong),
           ),
-        ],
-      ),
+          child: TextField(
+            controller: controller,
+            keyboardType: keyboardType,
+            textInputAction: textInputAction,
+            onChanged: onChanged,
+            autofillHints: autofillHint == null ? null : [autofillHint!],
+            style: BkType.body,
+            cursorColor: Bk.brand,
+            decoration: const InputDecoration(
+              isDense: true,
+              filled: false,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              contentPadding: EdgeInsets.symmetric(
+                  horizontal: BkSpace.lg, vertical: BkSpace.md),
+            ),
+          ),
+        ),
+        if ((helper ?? '').isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(
+                left: BkSpace.xs, top: BkSpace.sm, right: BkSpace.xs),
+            child: Text(helper!, style: BkType.caption),
+          ),
+      ],
     );
   }
 }

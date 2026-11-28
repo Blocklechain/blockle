@@ -29,6 +29,11 @@ import 'package:blockle_app/services/exchange_client.dart';
 import 'package:blockle_app/services/transports.dart';
 import 'package:blockle_app/state/exchange_controller.dart';
 import 'package:blockle_app/theme.dart';
+// The shared component kit the money sections are now built from: a field is a
+// BkField (a TextField in a labelled frame), a submit control is a BkButton,
+// and a state word is a BkBadge. The finders below name those; every assertion
+// is the same assertion it always was.
+import 'package:blockle_app/ui/components.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -118,7 +123,7 @@ void main() {
         find.textContaining('the venue will refuse any withdrawal of it'),
         findsOneWidget,
       );
-      expect(find.text('REQUIRED'), findsOneWidget);
+      expect(find.text('Required'), findsOneWidget);
       expect(find.textContaining('Add a RTM destination'), findsOneWidget);
     });
 
@@ -159,15 +164,26 @@ void main() {
       await tester.pumpWidget(_host(WithdrawSection(c: c)));
       await tester.pumpAndSettle();
 
-      await tester.enterText(find.widgetWithText(TextField, 'Amount (RTM)'), '10');
       await tester.enterText(
-          find.widgetWithText(TextField, 'Destination address'), 'rDest');
+          find.widgetWithText(BkField, 'Amount to withdraw (RTM)'), '10');
+      await tester.enterText(
+          find.widgetWithText(BkField, 'Destination address'), 'rDest');
       await tester.pumpAndSettle();
 
-      await tester.tap(find.widgetWithText(FilledButton, 'Withdraw RTM'));
+      // The pane's one primary action. On a complete ticket it opens the
+      // irreversible-confirm review sheet, which is where the request is sent
+      // from — but the code is checked BEFORE that sheet, so a ticket with no
+      // code never even reaches the review.
+      await tester.tap(find.widgetWithText(BkButton, 'Review withdrawal'));
       await tester.pumpAndSettle();
 
       expect(find.textContaining('6-digit code'), findsWidgets);
+      // THE REFUSAL IS AT THE FIRST GATE, not merely one button further on.
+      // Without this, "no POST happened" would also be true of a build that
+      // sails through review and sends an uncoded withdrawal from the sheet —
+      // the test would be measuring which button it had not pressed yet.
+      expect(find.text('Send this withdrawal?'), findsNothing,
+          reason: 'an uncoded ticket reached the irreversible-confirm sheet');
       expect(
         seen.where((r) =>
             r.method == 'POST' && Uri.parse(r.url).path == '/v1/withdrawals'),
@@ -211,8 +227,8 @@ void main() {
       expect(find.textContaining('network fee'), findsWidgets);
       // The button is dead while the only chain cannot pay — a refusal the
       // user can see before typing beats one they discover after.
-      final btn = tester.widget<FilledButton>(
-          find.widgetWithText(FilledButton, 'Withdraw RTM'));
+      final btn = tester.widget<BkButton>(
+          find.widgetWithText(BkButton, 'Review withdrawal'));
       expect(btn.onPressed, isNull);
     });
 
@@ -272,7 +288,7 @@ void main() {
       // The EXACT count lives in the header; the rail only draws a dot.
       expect(find.textContaining('1 of 2 chains open'), findsOneWidget);
       expect(find.textContaining('network fee'), findsOneWidget);
-      expect(find.text('closed'), findsOneWidget);
+      expect(find.text('Closed'), findsOneWidget);
     });
 
     testWidgets('A FAILED ADDRESS LOAD SAYS SO INSTEAD OF SHOWING NO ADDRESSES',
@@ -306,7 +322,7 @@ void main() {
 
       expect(find.textContaining('1 waiting to confirm'), findsOneWidget);
       expect(find.text('2 of 6 confirmations'), findsOneWidget);
-      expect(find.text('confirming'), findsOneWidget);
+      expect(find.text('Confirming'), findsOneWidget);
     });
   });
 
@@ -337,9 +353,9 @@ void main() {
       await tester.pumpWidget(_host(FeesSection(c: c)));
       await tester.pumpAndSettle();
 
-      expect(find.text('closed'), findsOneWidget);
+      expect(find.text('Closed'), findsOneWidget);
       expect(find.text('ETH'), findsOneWidget);
-      expect(find.text('flat'), findsOneWidget);
+      expect(find.text('Flat'), findsOneWidget);
       expect(find.textContaining('No ETH float'), findsOneWidget);
       // The maker rebate that does not exist, said out loud, because the
       // ladder screen's break-even depends on it.
@@ -359,9 +375,9 @@ void main() {
       await tester.pumpWidget(_host(AccountSection(c: c)));
       await tester.pumpAndSettle();
 
-      expect(find.text('not set up'), findsOneWidget);
+      expect(find.text('Not set up'), findsOneWidget);
       expect(find.textContaining('will not pay anything out'), findsOneWidget);
-      expect(find.widgetWithText(FilledButton, 'Set one up'), findsOneWidget);
+      expect(find.widgetWithText(BkButton, 'Set one up'), findsOneWidget);
     });
 
     testWidgets('A FAILED 2FA CHECK IS NEVER RENDERED AS "off"', (tester) async {
@@ -378,13 +394,13 @@ void main() {
       await tester.pumpWidget(_host(AccountSection(c: c)));
       await tester.pumpAndSettle();
 
-      expect(find.text('not set up'), findsNothing);
-      expect(find.text('on'), findsNothing);
+      expect(find.text('Not set up'), findsNothing);
+      expect(find.text('On'), findsNothing);
       expect(find.textContaining('Could not read whether a second factor'),
           findsOneWidget);
       // /v1/me said null, which is "not reported" — a third state, not "off".
-      expect(find.text('not reported'), findsOneWidget);
-      expect(find.text('off'), findsNothing);
+      expect(find.text('Not reported'), findsOneWidget);
+      expect(find.text('Off'), findsNothing);
     });
 
     testWidgets('A KEY THAT HAS NEVER BEEN USED SAYS "never", and no key can '

@@ -17,16 +17,23 @@
 // `network=<SYMBOL>` 400s every single-chain asset — which is exactly what
 // broke deposit-address issuance for all of them. [ChainDepth.param] is empty
 // for a native chain and the client omits the parameter.
+//
+// A CLOSED CHAIN IS RECESSED, NOT FADED. The rows use the kit's sunken tone and
+// keep their text at full contrast, because the venue's REASON is the most
+// useful thing on a closed row and a half-transparent reason is one nobody
+// reads. "Closed" and "broken" must never look the same.
 
 import 'package:flutter/material.dart';
 
 import '../../../services/exchange_client.dart';
 import '../../../state/exchange_controller.dart';
-import '../../../theme.dart';
+import '../../../ui/components.dart';
+import '../../../ui/tokens.dart';
 import '../../../widgets/chain_icon.dart';
 import '../coin_names.dart';
 import '../exchange_ui.dart';
 import 'panel_kit.dart';
+import 'pending_sections.dart';
 
 /// EVERY asset × chain address this account has, provisioned on sight.
 ///
@@ -52,51 +59,56 @@ class DepositAddressBook extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            ExHeader(
+            BkSectionHeader(
               title: 'Your deposit addresses',
-              note: rows.isEmpty
+              subtitle: rows.isEmpty
                   ? 'The venue returned no chains for this account.'
                   : '${v.openCount} of ${rows.length} chains open. ${v.note}',
+              padding: const EdgeInsets.only(bottom: BkSpace.md),
             ),
-            ExDataRows(
-              empty: 'No chains are open for this account yet.',
+            ExRows(
+              emptyHeadline: 'No chains open for this account yet',
+              emptyBody: 'An address is issued per asset and chain the moment '
+                  'the venue can accept it. Nothing is hidden behind a setting.',
+              emptyIconName: 'network',
               rows: [
                 for (final r in rows)
-                  ExDataRow(
-                    leading: ChainIcon(r.asset, symbol: r.asset, radius: 12),
+                  ExRow(
+                    leading: ChainIcon(r.asset, symbol: r.asset, radius: 13),
                     title: r.asset,
                     subtitle: r.network == null
                         ? '${coinName(r.asset)} · native chain'
                         : '${coinName(r.asset)} · ${networkLabel(r.network!)}',
-                    dim: !r.ready,
+                    closed: !r.ready,
                     fields: [
                       (
                         'Address',
-                        r.ready
-                            ? Text(exShortAddress(r.address!), style: kMono)
-                            : ExPill(r.open ? 'none yet' : 'closed',
-                                tone: r.open ? ExTone.warn : ExTone.bad),
+                        r.ready ? exMono(exShortAddress(r.address!)) : exText(null),
                       ),
                       (
-                        'Memo',
+                        'Memo needed',
                         r.memoRequired
                             // A memo that EXISTS is never optional: the chains
                             // that use one cannot credit a deposit without it.
-                            ? const ExPill('REQUIRED', tone: ExTone.warn)
-                            : const ExText(kEmDash),
+                            ? const BkBadge(label: 'Required', tone: BkTone.warn)
+                            : exText(null),
                       ),
                     ],
+                    trailing: r.ready
+                        ? null
+                        : BkBadge(
+                            label: r.open ? 'No address yet' : 'Closed',
+                            tone: r.open ? BkTone.warn : BkTone.bad,
+                          ),
                     // The reason gets a full-width line. A reason truncated into
                     // a table cell is a reason nobody reads.
                     footer: r.ready
                         ? null
-                        : Text(
+                        : exNote(
                             r.reason ??
                                 'The venue did not say why there is no address '
                                     'here. It will not show one it is not '
                                     'certain of.',
-                            style: const TextStyle(
-                                fontSize: 12, color: Bk.muted, height: 1.35),
                           ),
                     onTap: r.ready ? () => _showAddress(context, r) : null,
                   ),
@@ -109,49 +121,51 @@ class DepositAddressBook extends StatelessWidget {
   }
 
   void _showAddress(BuildContext context, DepositAddressRow r) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.fromLTRB(
-            20, 8, 20, 24 + MediaQuery.of(ctx).viewInsets.bottom),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'Deposit ${r.asset}'
-              '${r.network == null ? '' : ' on ${networkLabel(r.network!)}'}',
-              style: Theme.of(ctx).textTheme.titleLarge,
+    final net = r.network == null ? null : networkLabel(r.network!);
+    bkShowSheet<void>(
+      context,
+      title: 'Deposit ${r.asset}',
+      subtitle: net == null
+          ? 'On the ${r.asset} native chain.'
+          : 'On $net, and on no other chain.',
+      builder: (ctx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          BkKeyValue(
+              label: 'Network', text: net ?? '${r.asset} native chain'),
+          BkKeyValue(label: 'Asset accepted', text: r.asset),
+          BkSpace.gapSm,
+          ExCopyBox(
+            r.address!,
+            label: 'Deposit address',
+            copyLabel: 'Copy address',
+            primary: true,
+            verify: 'Check every character against this screen after you '
+                'paste it.',
+          ),
+          if (r.memoRequired) ...[
+            BkSpace.gapLg,
+            const BkNotice(
+              tone: BkTone.warn,
+              icon: Icons.label_important_outline_rounded,
+              message: 'This chain REQUIRES the memo below. A transfer without '
+                  'it arrives with nothing to say whose it is, and crediting it '
+                  'then needs a human.',
             ),
-            const SizedBox(height: 12),
-            ExAddressBox(r.address!, copyLabel: 'Copy address'),
-            if (r.memoRequired) ...[
-              const SizedBox(height: 12),
-              const ExAdvice(
-                'This chain REQUIRES the memo below. A transfer without it '
-                'arrives with nothing to say whose it is, and crediting it '
-                'then needs a human.',
-                tone: ExTone.warn,
-                icon: Icons.label_important_outline,
-              ),
-              if (r.memo != null) ...[
-                const SizedBox(height: 10),
-                ExAddressBox(r.memo!,
-                    label: 'Memo / tag', copyLabel: 'Copy memo'),
-              ],
+            if (r.memo != null) ...[
+              BkSpace.gapMd,
+              ExCopyBox(r.memo!, label: 'Memo / tag', copyLabel: 'Copy memo'),
             ],
-            const SizedBox(height: 12),
-            ExAdvice(
-              'Only ${r.asset}'
-              '${r.network == null ? '' : ' on ${networkLabel(r.network!)}'}. '
-              'Anything else sent here is lost — not recoverable by us, not by '
-              'the chain.',
-              tone: ExTone.bad,
-              icon: Icons.warning_amber_rounded,
-            ),
           ],
-        ),
+          BkSpace.gapLg,
+          BkNotice(
+            tone: BkTone.bad,
+            iconName: 'warning',
+            message: 'Only ${r.asset}${net == null ? '' : ' on $net'}. Anything '
+                'else sent here is lost — not recoverable by us, not by the '
+                'chain.',
+          ),
+        ],
       ),
     );
   }
@@ -218,6 +232,9 @@ class _DepositChainPickerState extends State<DepositChainPicker> {
     }
   }
 
+  String _label(ChainDepth n) =>
+      n.native ? '${widget.asset} native chain' : networkLabel(n.network);
+
   @override
   Widget build(BuildContext context) {
     return ExAsyncPanel<AssetDepth>(
@@ -227,116 +244,148 @@ class _DepositChainPickerState extends State<DepositChainPicker> {
       builder: (context, d, reload) {
         final nets = d.networks;
         if (nets.isEmpty) {
-          return ExCard(
-            child: Text(
-              'The venue did not list a chain for ${widget.asset}. That is its '
-              'answer, not a blank screen — nothing is being hidden.',
-              style:
-                  const TextStyle(fontSize: 13, color: Bk.muted, height: 1.4),
-            ),
+          return BkEmptyState(
+            compact: true,
+            headline: 'No chain listed for ${widget.asset}',
+            body: 'That is the venue\'s answer, not a blank screen — nothing '
+                'is being hidden. Deposits for this asset open again by '
+                'themselves when a chain does.',
+            iconName: 'network',
+            icon: Icons.hub_outlined,
           );
         }
         final selected = _chain ?? nets.first.param;
         final chosen = nets.firstWhere((n) => n.param == selected,
             orElse: () => nets.first);
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const ExHeader(
-              title: 'Pick a chain',
-              note:
-                  'The same coin on a different chain is a different deposit. '
-                  'Send on the chain you pick here and no other.',
+            const BkSectionHeader(
+              title: 'Arriving on a different chain?',
+              subtitle: 'The same coin on a different chain is a different '
+                  'deposit. Send on the chain you pick here and no other.',
+              padding: EdgeInsets.only(bottom: BkSpace.md),
             ),
-            DropdownButtonFormField<String>(
-              isExpanded: true,
-              initialValue: selected,
-              decoration:
-                  const InputDecoration(labelText: 'Network', isDense: true),
-              items: [
-                for (final n in nets)
-                  DropdownMenuItem(
-                    value: n.param,
-                    // Availability in the OPTION TEXT, because the honest
-                    // moment to say a chain is shut is before it is picked.
-                    child: Text(n.native
-                        ? '${widget.asset} (native chain)'
-                        : '${networkLabel(n.network)}'
-                            '${n.open ? '' : ' — closed'}'),
-                  ),
-              ],
-              onChanged: (v) {
-                if (v == null) return;
-                setState(() => _chain = v);
+            ExChoiceRow(
+              label: 'Network',
+              value: _label(chosen),
+              sub: chosen.open
+                  ? 'Accepting deposits'
+                  : 'Closed — the venue will not take coins it cannot send back',
+              leading:
+                  ChainIcon(widget.asset, symbol: widget.asset, radius: 13),
+              badge: chosen.open
+                  ? null
+                  : const BkBadge(label: 'Closed', tone: BkTone.bad),
+              onTap: () async {
+                final picked = await exPick(
+                  context,
+                  title: 'Choose a chain',
+                  subtitle: 'Availability is the venue\'s, live. A closed chain '
+                      'is shown so you know it exists.',
+                  selected: chosen.param,
+                  options: [
+                    for (final n in nets)
+                      ExPickOption(
+                        value: n.param,
+                        title: _label(n),
+                        subtitle: n.open
+                            ? 'Open'
+                            : (n.note ?? 'Closed right now'),
+                        enabled: true,
+                        trailing: n.open
+                            ? null
+                            : const BkBadge(
+                                label: 'Closed', tone: BkTone.bad),
+                      ),
+                  ],
+                );
+                if (picked != null && mounted) {
+                  setState(() {
+                    _chain = picked;
+                    _target = null;
+                    _error = null;
+                  });
+                }
               },
             ),
-            const SizedBox(height: 10),
-            if (!chosen.open)
-              ExAdvice(
-                chosen.note ??
+            if (!chosen.open) ...[
+              BkSpace.gapMd,
+              BkNotice(
+                tone: BkTone.warn,
+                icon: Icons.block_rounded,
+                message: chosen.note ??
                     'This chain is closed. The venue will not take coins it '
-                        'cannot send back.',
-                tone: ExTone.warn,
-                icon: Icons.block,
+                        'cannot send back. Another chain for the same asset '
+                        'may be open.',
               ),
-            const SizedBox(height: 10),
-            FilledButton.icon(
+            ],
+            BkSpace.gapMd,
+            BkButton.secondary(
+              label: 'Show my ${widget.asset} address on ${_label(chosen)}',
+              loading: _busy,
+              icon: Icons.call_received_rounded,
               onPressed: _busy ? null : () => _fetch(chosen),
-              icon: const Icon(Icons.call_received, size: 18),
-              label: Text(_busy
-                  ? 'Asking the venue…'
-                  : 'Show my ${widget.asset} address'
-                      '${chosen.native ? '' : ' on ${networkLabel(chosen.network)}'}'),
             ),
             if (_error != null) ...[
-              const SizedBox(height: 10),
-              ExError(
-                  what: 'your ${widget.asset} address on that chain',
-                  message: _error!),
+              BkSpace.gapMd,
+              BkErrorBanner(
+                message: "Couldn't get your ${widget.asset} address on "
+                    '${_label(chosen)}',
+                fix: 'Nothing has been sent anywhere. Try again, or pick '
+                    'another chain.',
+                detail: _error,
+                onRetry: () => _fetch(chosen),
+              ),
             ],
             if (_target != null) ...[
-              const SizedBox(height: 12),
+              BkSpace.gapMd,
               if (!_target!.ready)
                 // THE VENUE'S REASON, never a fabricated address.
-                ExAdvice(
-                  _target!.reason ??
+                BkNotice(
+                  tone: BkTone.warn,
+                  icon: Icons.info_outline_rounded,
+                  message: _target!.reason ??
                       'No address is provisioned here, and the venue will not '
                           'show one it is not certain of.',
-                  tone: ExTone.warn,
-                  icon: Icons.info_outline,
                 )
               else
-                ExCard(
+                BkCard(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      ExAddressBox(_target!.address!,
-                          copyLabel: 'Copy address'),
+                      BkKeyValue(label: 'Network', text: _label(chosen)),
+                      BkKeyValue(
+                          label: 'Asset accepted', text: widget.asset),
+                      BkSpace.gapSm,
+                      ExCopyBox(
+                        _target!.address!,
+                        label: 'Deposit address',
+                        copyLabel: 'Copy address',
+                        verify: 'Check every character against this screen '
+                            'after you paste it.',
+                      ),
                       // THE MEMO, ON THE CHAINS THAT CANNOT CREDIT WITHOUT IT.
-                      // Same rule as the whole-account table above: a memo that
-                      // exists is never optional, and a transfer sent without
-                      // one is not recoverable by anyone.
                       if (_target!.memoRequired) ...[
-                        const SizedBox(height: 8),
-                        const Text(
-                          'This chain REQUIRES the memo below. A transfer '
-                          'without it cannot be credited.',
-                          style: TextStyle(
-                              fontSize: 12, color: Bk.warn, height: 1.35),
+                        BkSpace.gapLg,
+                        const BkNotice(
+                          tone: BkTone.warn,
+                          icon: Icons.label_important_outline_rounded,
+                          message: 'This chain REQUIRES the memo below. A '
+                              'transfer without it cannot be credited.',
                         ),
                         if (_target!.memo != null) ...[
-                          const SizedBox(height: 8),
-                          ExAddressBox(_target!.memo!,
+                          BkSpace.gapMd,
+                          ExCopyBox(_target!.memo!,
                               label: 'Memo / tag', copyLabel: 'Copy memo'),
                         ],
                       ],
-                      const SizedBox(height: 8),
+                      BkSpace.gapMd,
                       Text(
-                        'Only ${widget.asset}'
-                        '${chosen.native ? '' : ' on ${networkLabel(chosen.network)}'}. '
-                        'Anything else sent here is lost.',
-                        style: const TextStyle(
-                            fontSize: 12, color: Bk.muted, height: 1.35),
+                        'Only ${widget.asset} on ${_label(chosen)} arrives '
+                        'here. Anything else sent to this address is lost.',
+                        style: BkType.caption,
                       ),
                     ],
                   ),
@@ -369,37 +418,48 @@ class DepositsInFlight extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            ExHeader(
-              title: 'Deposits in flight',
+            BkSectionHeader(
+              title: 'Deposits on their way in',
               // The EXACT figure lives here. The rail only ever draws a dot.
-              note: rows.isEmpty
+              subtitle: rows.isEmpty
                   ? 'Nothing arriving.'
                   : waiting == 0
                       ? 'All ${rows.length} accounted for.'
                       : '$waiting waiting to confirm.',
+              padding: const EdgeInsets.only(bottom: BkSpace.md),
             ),
-            ExDataRows(
-              empty: 'Nothing arriving.',
+            ExRows(
+              emptyHeadline: 'Nothing arriving',
+              emptyBody: 'A transfer appears here the first time the chain '
+                  'shows it, with how many confirmations it still needs.',
+              emptyIconName: 'download',
               rows: [
                 for (final d in rows)
-                  ExDataRow(
-                    leading: ChainIcon(d.asset, symbol: d.asset, radius: 12),
+                  ExRow(
+                    leading: ChainIcon(d.asset, symbol: d.asset, radius: 13),
                     title: d.asset,
                     subtitle: d.network == null
                         ? 'native chain'
                         : networkLabel(d.network!),
                     fields: [
-                      ('Amount', ExNum(d.amount)),
+                      (
+                        'Amount',
+                        BkAmount(
+                          amount: figStr(d.amount),
+                          symbol: d.asset,
+                          alignEnd: true,
+                        ),
+                      ),
                       (
                         'Confirmations',
                         // The detail string carries "N of M", which is more use
                         // than the bare count.
-                        ExText(d.waiting && d.detail != null
+                        exText(d.waiting && d.detail != null
                             ? d.detail
                             : '${d.confirmations}'),
                       ),
                     ],
-                    trailing: _pill(d.outcome),
+                    trailing: _badge(d.outcome),
                   ),
               ],
             ),
@@ -412,11 +472,13 @@ class DepositsInFlight extends StatelessWidget {
   /// The venue's outcomes are `credited` / `pending` / `unattributed` /
   /// `unreadable`. An outcome added later renders AS ITSELF rather than being
   /// bucketed into something it is not.
-  static Widget _pill(String outcome) => switch (outcome) {
-        'credited' => const ExPill('credited', tone: ExTone.good),
-        'pending' => const ExPill('confirming'),
-        'unattributed' => const ExPill('needs review', tone: ExTone.warn),
-        'unreadable' => const ExPill('needs review', tone: ExTone.warn),
-        _ => ExPill(outcome, tone: ExTone.warn),
+  static Widget _badge(String outcome) => switch (outcome) {
+        'credited' => const BkBadge(label: 'Credited', tone: BkTone.good),
+        'pending' => const BkBadge(label: 'Confirming', tone: BkTone.warn),
+        'unattributed' =>
+          const BkBadge(label: 'Needs review', tone: BkTone.warn),
+        'unreadable' =>
+          const BkBadge(label: 'Needs review', tone: BkTone.warn),
+        _ => BkBadge(label: outcome, tone: BkTone.warn),
       };
 }
