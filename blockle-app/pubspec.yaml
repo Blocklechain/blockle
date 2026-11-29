@@ -65,3 +65,7 @@ flutter:
     - assets/icons/
     - assets/bots/
     - assets/model/
+    # Only the four pack models (60 KB each). The CARD ART is NOT here and
+    # must never be: 491 KB x 10,000 cards is ~4.9 GB, and bundling item art
+    # is what took the Android build from 41 MB to 1.6 GB once already.
+    - assets/cards/

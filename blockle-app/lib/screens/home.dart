@@ -5,6 +5,7 @@ import '../theme.dart';
 import '../ui/components.dart';
 import '../ui/motion.dart';
 import '../ui/tokens.dart';
+import 'cards/cards_tab.dart';
 import 'wallet_tab.dart';
 import 'accounts_screen.dart';
 import 'bots_screen.dart';
@@ -55,6 +56,10 @@ class HomeScreen extends StatelessWidget {
     BlockshotScreen(), // 7  (Blockshot — launch + trade BLOCK-20s)
     AlienChatScreen(), // 8  (Blockle Alien chat — on-device/hosted AI)
     ExchangeScreen(), // 9  (Exchange — the Blockle venue, in the app)
+    // APPENDED at 10, never inserted. AppState hardcodes browserTabIndex == 3
+    // against this list, so putting Cards anywhere but the end would silently
+    // route every browser deep-link to the wrong page.
+    CardsTab(), // 10 (NFT Cards — collection, packs, market)
   ];
 
   static const _dests = <_Dest>[
@@ -78,13 +83,15 @@ class HomeScreen extends StatelessWidget {
         'Ask the in-app AI about anything here'),
     _Dest(Icons.candlestick_chart_outlined, Icons.candlestick_chart,
         'Exchange', 'Trade listed coins on the Blockle venue'),
+    _Dest(Icons.style_outlined, Icons.style, 'Cards',
+        'Collect card NFTs, open packs, trade'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
   /// appears exactly once, and all ten are always reachable here.
   static const _groups = <_Group>[
     _Group('Your money', [0, 5, 9, 6]),
-    _Group('Trade & build', [2, 7, 8]),
+    _Group('Trade & build', [2, 7, 8, 10]),
     _Group('Explore', [3, 1]),
     _Group('This app', [4]),
   ];

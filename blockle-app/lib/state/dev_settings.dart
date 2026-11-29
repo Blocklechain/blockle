@@ -70,4 +70,13 @@ const List<({String key, String label, String desc})> kDevFlags = [
   (key: 'showRawJson', label: 'Raw JSON everywhere', desc: 'Expose raw payloads in detail views.'),
   (key: 'unlockAllStrategies', label: 'Unlock all strategies', desc: 'Show experimental/unlisted bot strategies.'),
   (key: 'fakeFees', label: 'Simulate bot fees', desc: 'Seed the liquidity treasury with sample fees for testing.'),
+  // NFT Cards ships dark. It is gated here rather than by a build flag because
+  // it is not merely unfinished — random packs bought with money are loot boxes
+  // (App Store 3.1.1 wants published odds), redeemable-for-token NFTs plus a
+  // fiat on-ramp raise securities/gambling questions that vary by jurisdiction,
+  // and the chain has no VRF so the draw is not yet provably fair. None of that
+  // is a reason not to build it; all of it is a reason it must not appear for a
+  // real user until counsel and a tokenomics review have signed off. Dev mode
+  // only, PAPER only — see cards/cards_service.dart.
+  (key: 'nftCards', label: 'NFT Cards (paper)', desc: 'Card collection, packs and market. Simulated BLOCK only — no treasury funds, no on-chain mint.'),
 ];
