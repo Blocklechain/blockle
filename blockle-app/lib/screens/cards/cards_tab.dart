@@ -37,6 +37,59 @@ Color rarityColor(Rarity r) => switch (r) {
 /// when the clip ends instead of cutting it short or sitting on a dead frame.
 const Duration kRipDuration = Duration(milliseconds: 2000);
 
+/// Longest we will wait for the viewer to report the model LOADED before giving
+/// up and showing the card anyway.
+///
+/// The clip length is not a safe schedule on its own. Between mounting the
+/// widget and the clip's first frame the viewer has to bind a loopback
+/// `HttpServer`, build a `WKWebView`, fetch and parse `model-viewer.min.js`,
+/// pull the 109 KB GLB back over that proxy, then decode it and compile
+/// shaders. On a cold mid-range device that is most of a second or more, so a
+/// bare 2s timer expires at roughly the moment the animation would begin — the
+/// pack appears never to load or animate. The reveal is therefore driven by the
+/// viewer's own `load` and `finished` events, and these timeouts exist only so
+/// a viewer that never reports anything cannot trap the user in "Opening…".
+const Duration kRipLoadTimeout = Duration(seconds: 9);
+
+/// Once LOADED has arrived the clip is actually running, so this only has to
+/// cover a missed `finished` event.
+const Duration kRipPlayTimeout = Duration(milliseconds: 2000 + 1200);
+
+/// Injected after `</model-viewer>`, so it runs at parse time — before the
+/// deferred module upgrades the element, which is why the listeners are
+/// attached rather than the state read.
+///
+/// It does two things Dart cannot. It reports `load`/`finished`/`error` back
+/// over the [JavascriptChannel], and it starts the clip with an explicit
+/// `repetitions: 1`: the `autoplay` attribute alone plays it an INFINITE number
+/// of times, and an animation that never ends never fires `finished`, so there
+/// would be no event to hand the reveal over on. The play call is deferred a
+/// frame so it lands after model-viewer's own autoplay handling rather than
+/// racing it.
+const String _kRipJs = r'''
+(function () {
+  var mv = document.querySelector('model-viewer');
+  function say(m) { try { BkRip.postMessage(String(m)); } catch (e) {} }
+  if (!mv) { say('error:no-model-viewer-element'); return; }
+  mv.addEventListener('error', function (e) {
+    say('error:' + ((e && e.detail && e.detail.type) || 'load-failed'));
+  });
+  mv.addEventListener('load', function () {
+    requestAnimationFrame(function () {
+      try {
+        var have = mv.availableAnimations || [];
+        if (have.indexOf('rip') < 0) { say('error:no-rip-clip:' + have.join('|')); return; }
+        mv.animationName = 'rip';
+        mv.currentTime = 0;
+        mv.play({ repetitions: 1 });
+        say('loaded');
+      } catch (err) { say('error:play:' + err); }
+    });
+  });
+  mv.addEventListener('finished', function () { say('finished'); });
+})();
+''';
+
 enum _Pane { collection, packs, market }
 
 class CardsTab extends StatefulWidget {
@@ -698,13 +751,44 @@ class _RevealDialogState extends State<_RevealDialog>
       _ripping = false;
       _c.value = 1;
     } else {
-      _ripTimer = Timer(kRipDuration, () {
-        if (!mounted) return;
-        BkHaptics.success();
-        setState(() => _ripping = false);
-        _c.forward();
-      });
+      // Only a watchdog — the handover itself comes from `finished`.
+      _ripTimer = Timer(kRipLoadTimeout, () => _endRip('load timed out'));
     }
+  }
+
+  /// Handles one message from the injected JS. Anything other than a clean
+  /// `finished` still ends the rip: a pack that will not animate must never
+  /// hold the card hostage, because the card has already been bought and the
+  /// draw was already decided server-side.
+  void _onRipMessage(String message) {
+    if (!mounted || !_ripping) return;
+    if (message == 'loaded') {
+      // The clip is genuinely running now, so swap the generous load watchdog
+      // for one just longer than the clip.
+      _ripTimer?.cancel();
+      _ripTimer = Timer(kRipPlayTimeout, () => _endRip('clip never finished'));
+      return;
+    }
+    if (message == 'finished') {
+      _endRip(null);
+      return;
+    }
+    if (message.startsWith('error')) {
+      debugPrint('[cards] pack model failed: $message');
+      _endRip(message);
+    }
+  }
+
+  /// Idempotent: the watchdog and `finished` race by design, and whichever
+  /// arrives first wins.
+  void _endRip(String? why) {
+    if (!mounted || !_ripping) return;
+    if (why != null) debugPrint('[cards] rip ended early: $why');
+    _ripTimer?.cancel();
+    _ripTimer = null;
+    BkHaptics.success();
+    setState(() => _ripping = false);
+    _c.forward();
   }
 
   @override
@@ -751,11 +835,23 @@ class _RevealDialogState extends State<_RevealDialog>
                               key: const ValueKey('rip'),
                               src: widget.packModel,
                               alt: 'Opening the pack',
+                              // autoPlay stays on as a fallback: if the channel
+                              // is somehow unavailable the pack still visibly
+                              // moves and the watchdog ends the rip, rather
+                              // than sitting on a dead frame 0.
                               autoPlay: true,
                               animationName: 'rip',
                               cameraControls: false,
                               disableZoom: true,
                               backgroundColor: Colors.transparent,
+                              relatedJs: _kRipJs,
+                              javascriptChannels: {
+                                JavascriptChannel(
+                                  'BkRip',
+                                  onMessageReceived: (m) =>
+                                      _onRipMessage(m.message),
+                                ),
+                              },
                             )
                           : DecoratedBox(
                               decoration: BoxDecoration(
