@@ -5,7 +5,6 @@ import '../theme.dart';
 import '../ui/components.dart';
 import '../ui/motion.dart';
 import '../ui/tokens.dart';
-import 'cards/cards_tab.dart';
 import 'wallet_tab.dart';
 import 'accounts_screen.dart';
 import 'bots_screen.dart';
@@ -15,7 +14,6 @@ import 'wallet/wallet_screen.dart';
 import 'liquidity_screen.dart';
 import 'blockshot_screen.dart';
 import 'alien_chat_screen.dart';
-import 'exchange_screen.dart';
 
 /// A single navigation destination, the one source of truth for both the
 /// collapsible side menu and the bottom bar.
@@ -55,11 +53,6 @@ class HomeScreen extends StatelessWidget {
     LiquidityScreen(), // 6  (Blockle Liquidity)
     BlockshotScreen(), // 7  (Blockshot — launch + trade BLOCK-20s)
     AlienChatScreen(), // 8  (Blockle Alien chat — on-device/hosted AI)
-    ExchangeScreen(), // 9  (Exchange — the Blockle venue, in the app)
-    // APPENDED at 10, never inserted. AppState hardcodes browserTabIndex == 3
-    // against this list, so putting Cards anywhere but the end would silently
-    // route every browser deep-link to the wrong page.
-    CardsTab(), // 10 (NFT Cards — collection, packs, market)
   ];
 
   static const _dests = <_Dest>[
@@ -81,17 +74,13 @@ class HomeScreen extends StatelessWidget {
         'Launch and trade BLOCK-20 tokens'),
     _Dest(Icons.auto_awesome_outlined, Icons.auto_awesome, 'Alien',
         'Ask the in-app AI about anything here'),
-    _Dest(Icons.candlestick_chart_outlined, Icons.candlestick_chart,
-        'Exchange', 'Trade listed coins on the Blockle venue'),
-    _Dest(Icons.style_outlined, Icons.style, 'Cards',
-        'Collect card NFTs, open packs, trade'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
-  /// appears exactly once, and all ten are always reachable here.
+  /// appears exactly once, and all nine are always reachable here.
   static const _groups = <_Group>[
-    _Group('Your money', [0, 5, 9, 6]),
-    _Group('Trade & build', [2, 7, 8, 10]),
+    _Group('Your money', [0, 5, 6]),
+    _Group('Trade & build', [2, 7, 8]),
     _Group('Explore', [3, 1]),
     _Group('This app', [4]),
   ];
@@ -99,16 +88,15 @@ class HomeScreen extends StatelessWidget {
   /// The destinations that get a button on the bottom bar; the full set always
   /// lives in the side menu.
   ///
-  /// EXCHANGE LEADS, in the slot the Shop used to hold. Trading the listed
-  /// coins is what this app is now for, with a very good wallet underneath.
+  /// THE WALLET LEADS. With the custodial exchange removed this is a
+  /// self-custody wallet again, so the bar opens on the thing the app is for
+  /// rather than on a venue.
   ///
-  /// It is index 9 rather than 0 ON PURPOSE, and the Shop was too: AppState
-  /// hardcodes browserTabIndex == 3 against this list, so inserting at the
-  /// front would silently send every browser deep-link to the wrong page.
-  /// Replacing the page in place and reordering only the BAR gets the exchange
-  /// first with no renumbering — and is why swapping Shop for Exchange here
-  /// needed no index changes anywhere else.
-  static const _bottomPrimary = <int>[9, 0, 2, 3]; // Exchange, Wallet, Bots, Browser
+  /// Indices still matter: AppState hardcodes browserTabIndex == 3 against
+  /// `_pages`, so nothing may be inserted ahead of it. Exchange and Cards were
+  /// both at the END of that list (9 and 10), which is why removing them left
+  /// every remaining index exactly where it was.
+  static const _bottomPrimary = <int>[0, 5, 2, 3]; // Wallet, Portfolio, Bots, Browser
 
   @override
   Widget build(BuildContext context) {

@@ -4,7 +4,7 @@
 // shell / eval / arbitrary-RPC tool.
 //
 // Each tool declares a typed JSON-schema `parameters`, a `valueMoving` flag, and
-// a handler that routes to a ChainAdapter, the embedded ExchangeClient, or the
+// a handler that routes to a ChainAdapter, an optional ExchangeLike venue, or the
 // SDK. Two handler shapes, both enforced by the runner:
 //   - read / non-value tools:  run(args) -> result
 //   - value-moving tools:      prepare(args) -> PreparedAction { summary, value,

@@ -3,9 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import 'state/app_state.dart';
-import 'state/exchange_controller.dart';
 import 'services/dapp_link.dart';
-import 'services/exchange_link.dart';
 import 'services/open_url.dart' as ou;
 import 'state/bots_controller.dart';
 import 'state/multichain_controller.dart';
@@ -71,7 +69,17 @@ void main() {
       providers: [
         ChangeNotifierProvider<AppState>.value(value: app),
         ChangeNotifierProvider<MultichainController>(
-          create: (_) => MultichainController(app, appNavigatorKey)..init(),
+          create: (_) {
+            final mc = MultichainController(app, appNavigatorKey)..init();
+            // The liquidity singleton needs the account session for the one
+            // call that writes to the shared treasury. Read lazily through a
+            // closure rather than captured, so signing in or out takes effect
+            // without rebuilding the provider. This used to live in the
+            // exchange provider; it moved here when the custodial exchange was
+            // removed, because the session has always come from here.
+            LiquidityService.instance.accountToken = () => mc.moonpayBearer;
+            return mc;
+          },
         ),
         // The Blockle Bots view-model: a thin adapter over the real engine
         // (bots / bot_runner / arena / pnl / notify). It binds live orders to a
@@ -92,24 +100,6 @@ void main() {
         ChangeNotifierProvider<LiquidityService>.value(value: LiquidityService.instance),
         // Developer mode gate (off by default) — Developer Tools + testnets.
         ChangeNotifierProvider<DevSettings>.value(value: DevSettings.instance),
-        // The in-app exchange: markets, order books, your exchange balance.
-        //
-        // It is handed the accounts session so the authenticated routes work on
-        // a phone — the venue has no login of its own, and a SameSite=Lax
-        // cookie does not ride a cross-site fetch. Read lazily through a
-        // closure rather than captured, so signing in or out takes effect
-        // without rebuilding the provider.
-        ChangeNotifierProvider<ExchangeController>(
-          create: (ctx) {
-            final mc = ctx.read<MultichainController>();
-            // The liquidity singleton needs the SAME session, for the one call
-            // that writes to the shared treasury. Wired here rather than in
-            // the service so there is a single place the account token is
-            // handed out. See LiquidityService.accountToken.
-            LiquidityService.instance.accountToken = () => mc.moonpayBearer;
-            return ExchangeController(bearer: () => mc.moonpayBearer);
-          },
-        ),
       ],
       child: const BlockleApp(),
     ),
@@ -123,14 +113,7 @@ void main() {
 void _initDappDeepLinks(AppState app) {
   final link = DappLink(app, appNavigatorKey);
   final appLinks = AppLinks();
-  // `blockle://exchange/<section>[/<MARKET>]` is handled FIRST and short-
-  // circuits: it is navigation, not a signing handshake, and DappLink would
-  // simply ignore it. Anything that is not an exchange link falls through
-  // unchanged.
-  void route(Uri uri) {
-    if (handleExchangeLink(uri, app)) return;
-    link.handleUri(uri);
-  }
+  void route(Uri uri) => link.handleUri(uri);
 
   // Links received while the app is already running.
   appLinks.uriLinkStream.listen(route, onError: (_) {});

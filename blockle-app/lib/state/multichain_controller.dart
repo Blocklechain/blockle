@@ -8,7 +8,6 @@
 //   • a ChainRegistry with real package:http transports + config endpoints;
 //   • the Accounts facade (derive + balances, lock/kill fan-out);
 //   • the VenueRegistry + AgentService (multi-channel AI agent);
-//   • the ExchangeClient (non-custodial exchange sign-in + trading).
 //
 // SAFETY: this controller provides the agent's REQUIRED confirm handler (a real
 // modal rendered through the app navigator) and the global KILL fan-out. It is
@@ -37,7 +36,6 @@ import '../multichain/venues.dart' show VenueRegistry;
 import '../services/agent_service.dart';
 import '../services/block_signer_bridge.dart';
 import '../services/moonpay.dart';
-import '../services/exchange_client.dart';
 import '../services/transports.dart';
 import '../state/app_state.dart';
 
@@ -172,7 +170,6 @@ class MultichainController extends ChangeNotifier {
 
   /// Whether [agent] is safe to read yet.
   bool get agentReady => _agent != null;
-  late final ExchangeClient exchange;
   late final AppBlockSignerBridge _bridge;
 
   bool ready = false;
@@ -258,7 +255,6 @@ class MultichainController extends ChangeNotifier {
   Future<void> init() async {
     _bridge = AppBlockSignerBridge(_app.store, _app.chain);
     vault = MultichainVaultStore();
-    exchange = ExchangeClient();
     await _loadEndpoints();
     await _loadTokens();
     await _loadCustomNets();
@@ -1000,15 +996,6 @@ class MultichainController extends ChangeNotifier {
     }
   }
 
-  /// A MessageSigner for the exchange sign-in, backed by the BLOCK ML-DSA signer.
-  Future<({String signature, String publicKey})> signForExchange(
-      String message) async {
-    final res = await _app.store.signMessage(message);
-    return (
-      signature: (res['signature'] ?? res['sig'] ?? '').toString(),
-      publicKey: (res['publicKey'] ?? _app.store.publicKeyHex ?? '').toString(),
-    );
-  }
 }
 
 /// The REQUIRED confirmation modal the agent must clear before any value-moving

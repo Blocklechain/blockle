@@ -17,9 +17,7 @@ import 'package:provider/provider.dart';
 import '../multichain/prices.dart';
 import '../multichain/chains/chain_adapter.dart' show AssetRef;
 import '../multichain/chains/registry.dart' show kTestnetEndpoints, defaultEndpoints;
-import '../cards/cards_service.dart';
 import '../state/dev_settings.dart';
-import 'cards/cards_tab.dart';
 import '../state/liquidity_controller.dart';
 import '../state/multichain_controller.dart';
 import '../theme.dart';
@@ -476,24 +474,6 @@ class _FlagsCard extends StatelessWidget {
             subtitle: kDevFlags[i].desc,
             value: dev.flags[kDevFlags[i].key] ?? false,
             onChanged: (v) => dev.setFlag(kDevFlags[i].key, v),
-          ),
-        ],
-        // NFT Cards is reached from HERE rather than from the main navigation,
-        // and deliberately so. HomeScreen's destinations are a `static const`
-        // list addressed BY INDEX (`setTab(idx)`, `_bottomPrimary`), so slipping
-        // a conditional destination into the middle would renumber every tab —
-        // breaking deep links and restored tab state for a feature that is
-        // paper-mode, dev-only, and still waiting on legal review. A pushed
-        // route costs nothing and moves no existing index.
-        if (dev.flag('nftCards')) ...[
-          const BkDivider(),
-          BkTile(
-            title: 'Open NFT Cards',
-            subtitle: 'Simulated collection, packs and market.',
-            leading: const BkIconBadge(icon: Icons.style_outlined),
-            onTap: () => Navigator.of(context).push(MaterialPageRoute(
-              builder: (_) => CardsTab(service: cardsService),
-            )),
           ),
         ],
       ],
