@@ -92,6 +92,16 @@ pub struct ChainParams {
     /// Every mainnet node/miner/wallet MUST run a binary carrying this rule
     /// before this height or it will fork off.
     pub clawback_activation_height: u64,
+
+    /// Height at which the Kaspa-native merged-mining lane (`parent_algo
+    /// "kaspa"`) becomes valid.
+    ///
+    /// This is a HARD fork, not a relaxation: it makes blocks valid that older
+    /// nodes reject outright (they treat an unrecognised `parent_algo` as a bad
+    /// proof), so a kaspa-parented block before every node has upgraded splits
+    /// the chain. Hence a height well ahead of the tip, same as the cross-algo
+    /// and clawback rules.
+    pub kaspa_aux_activation_height: u64,
 }
 
 impl ChainParams {
@@ -175,6 +185,13 @@ impl ChainParams {
             // (87,6xx, ~16.4 s/block), matching the upgrade window the intel
             // and cross-algo forks were given.
             clawback_activation_height: 88_888,
+            // Kaspa-native aux lane activates at 111,111 — ~4,500 blocks past
+            // the tip at authoring (106,6xx), the same upgrade window the
+            // cross-algo and clawback forks were given. Kaspa ASICs cannot mine
+            // the existing `kheavyhash` lane at all (it reseeds its matrix every
+            // nonce; Kaspa's is per job and wired into silicon), so this lane is
+            // the only way that hashrate can secure BLOCK.
+            kaspa_aux_activation_height: 111_111,
         }
     }
 
@@ -197,6 +214,9 @@ impl ChainParams {
             // so the subsidy schedule is UNCHANGED (existing regtest tests assert exact
             // subsidies). Emission tests opt in by setting intel_alpha_bps on a clone.
             intel_activation_height: 0,
+            // Active from genesis on regtest: the gate is a mainnet rollout
+            // concern, and a test that cannot reach the lane cannot cover it.
+            kaspa_aux_activation_height: 0,
             intel_alpha_bps: 0,
             intel_epoch_len: 4,
             // Unbonding active from genesis in regtest (gated only by the per-neuron

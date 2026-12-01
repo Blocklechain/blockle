@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use blockle_core::hash::Hash32;
 use blockle_core::keys::{pubkey_to_address, verify_signature};
 use blockle_core::{auxpow, sha256d, AuxPow, Block, BlockHeader, ContractAction, OutPoint, Transaction, TxOutput};
+use blockle_pow::kaspa;
 use blockle_pow::parent;
 use blockle_pow::difficulty::{
     block_work, energy_work, hash_meets_target, lwma_coupled_next_bits, lwma_next_bits,
@@ -397,6 +398,28 @@ impl Chain {
                 if ap.parent_algo == "equihash" {
                     return "equihash";
                 }
+                // The Kaspa-native lane SHARES the `kheavyhash` lane rather than
+                // adding an eleventh one, for two reasons.
+                //
+                // It is the same hardware. `kheavyhash`'s energy coefficient
+                // (52,630 ≈ 1.7e-10 J/H) was measured on a Kaspa ASIC, so a
+                // Kaspa parent is already weighted correctly; a separate lane
+                // would need the identical number under a second name.
+                //
+                // And more importantly, adding a lane is a difficulty change for
+                // EVERY lane: `lanes().len()` multiplies `target_spacing` in all
+                // three LWMA paths, so an eleventh lane would retarget the whole
+                // chain the moment nodes upgraded — BEFORE the activation height,
+                // splitting upgraded nodes from the rest. Sharing keeps the count
+                // at ten and confines this fork to what it is meant to be: a new
+                // kind of accepted proof, at one height.
+                //
+                // Nothing is displaced. `kheavyhash` has no miners and cannot
+                // have any — it reseeds its matrix every nonce and no silicon
+                // does that, which is the whole reason this adapter exists.
+                if ap.parent_algo == "kaspa" {
+                    return "kheavyhash";
+                }
                 parent::FIXED_HEADER_ALGOS
                     .iter()
                     .find(|a| **a == ap.parent_algo)
@@ -695,6 +718,24 @@ impl Chain {
                     .map_err(|_| bad("parent equihash solution invalid"))?;
                 sha256d(&ap.parent_header)
             }
+            // Kaspa-native lane. A separate arm because nothing about a Kaspa
+            // parent matches the bitcoin-family shape: the header is variable
+            // length with multi-level parents, the matrix is seeded once per job
+            // from pre_pow_hash rather than per nonce, and the commitment lives
+            // in the coinbase payload proven into hash_merkle_root instead of a
+            // coinbase script proven into a sha256d merkle root.
+            "kaspa" => {
+                let height = self.blocks.len() as u64;
+                if height < self.params.kaspa_aux_activation_height {
+                    // HARD FORK GATE. Accepting this before the activation
+                    // height would make a block that every un-upgraded node
+                    // rejects, which is a chain split, not a new feature.
+                    return Err(bad("kaspa parent lane is not active at this height"));
+                }
+                let kh = kaspa::parse_header(&ap.parent_header)
+                    .ok_or_else(|| bad("malformed kaspa parent header"))?;
+                kh.pow_hash()
+            }
             algo => parent::pow_hash(algo, &ap.parent_header)
                 .ok_or_else(|| bad("unknown parent algorithm or bad header length"))?,
         };
@@ -702,7 +743,26 @@ impl Chain {
             return Err(ChainError::InsufficientWork);
         }
 
-        let (root, size, cnonce) = auxpow::find_commitment(&ap.parent_coinbase)
+        // Where the commitment blob lives differs by family. Kaspa has no
+        // coinbase script, so the same Namecoin-shaped blob (magic + root +
+        // size + nonce, chain id 16972) is placed in the coinbase PAYLOAD —
+        // which means an existing multi-coin pool keeps building the identical
+        // commitment it already builds for BLOCK and only changes where it is
+        // written.
+        let is_kaspa = ap.parent_algo == "kaspa";
+        let kaspa_cb = if is_kaspa {
+            Some(
+                kaspa::parse_coinbase(&ap.parent_coinbase)
+                    .ok_or_else(|| bad("malformed kaspa coinbase"))?,
+            )
+        } else {
+            None
+        };
+        let commitment_bytes: &[u8] = match &kaspa_cb {
+            Some(cb) => &cb.payload,
+            None => &ap.parent_coinbase,
+        };
+        let (root, size, cnonce) = auxpow::find_commitment(commitment_bytes)
             .ok_or_else(|| bad("no merged-mining commitment in parent coinbase"))?;
         if !size.is_power_of_two() || ap.chain_branch.len() as u32 != size.trailing_zeros() {
             return Err(bad("commitment tree size/branch mismatch"));
@@ -721,6 +781,28 @@ impl Chain {
         root_rev.reverse();
         if folded != root && folded != root_rev {
             return Err(bad("header hash does not fold to committed root"));
+        }
+
+        if let Some(cb) = &kaspa_cb {
+            // Kaspa's tree is blake2b-256 keyed "MerkleBranchHash" over
+            // TransactionHash leaves (which commit signature scripts and mass —
+            // NOT TransactionID, the value explorers show). The coinbase is
+            // transaction 0, so folding is always-left; `coinbase_is_in_block`
+            // enforces that rather than taking an index, so a proof cannot
+            // substitute some other transaction of the block.
+            //
+            // Kaspa has two transaction-hash rules either side of its Crescendo
+            // fork. We deliberately do not try to detect which era a parent is
+            // from: the leaf is computed under one rule and must fold to the
+            // root the header already published, so a rule we do not implement
+            // simply fails to verify. The lane fails CLOSED on a future Kaspa
+            // change instead of guessing and risking a split.
+            let kh = kaspa::parse_header(&ap.parent_header)
+                .ok_or_else(|| bad("malformed kaspa parent header"))?;
+            if !kaspa::coinbase_is_in_block(&kh, cb, &ap.coinbase_branch) {
+                return Err(bad("kaspa coinbase not proven in parent block"));
+            }
+            return Ok(());
         }
 
         let txid = sha256d(&ap.parent_coinbase);

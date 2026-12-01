@@ -406,7 +406,12 @@ fn createauxblock(
             .mine_to
             .ok_or("no default payout address — pass one or start the node with a wallet")?,
     };
+    // "kaspa" is accepted here but is deliberately NOT in FIXED_HEADER_ALGOS:
+    // that list means "80-byte parent header", and a Kaspa header is variable
+    // length (56 parent levels on mainnet). Consensus still gates the lane by
+    // height — a pool handing out work is not the chain accepting a block.
     let lane_ok = algo == "equihash"
+        || algo == "kaspa"
         || blockle_pow::parent::FIXED_HEADER_ALGOS.contains(&algo.as_str());
     if !lane_ok {
         return Err(format!("unknown parent algorithm {algo}"));
@@ -567,6 +572,13 @@ fn read_varint(b: &[u8], pos: usize) -> Option<(u64, usize)> {
 /// Parse the Namecoin merged-mining proof wire format into our [`AuxPow`].
 fn parse_namecoin_auxpow(raw: &[u8], algo: &str) -> Result<AuxPow, String> {
     let bad = |m: &str| m.to_string();
+    if algo == "kaspa" {
+        // Fail here rather than let legacy_tx_len() misread a Kaspa coinbase as a
+        // bitcoin transaction and produce a confusing downstream error.
+        return Err(bad(
+            "a kaspa parent cannot be submitted in the Namecoin hex blob —              submit the JSON object form: {parent_algo:\"kaspa\", parent_header,              parent_coinbase, coinbase_branch, chain_branch, chain_index}",
+        ));
+    }
     let cb_len = legacy_tx_len(raw).ok_or_else(|| bad("malformed parent coinbase"))?;
     let coinbase = raw[..cb_len].to_vec();
     let mut pos = cb_len;
@@ -603,6 +615,16 @@ fn parse_namecoin_auxpow(raw: &[u8], algo: &str) -> Result<AuxPow, String> {
     pos += 4;
     let parent_header = raw.get(pos..).ok_or_else(|| bad("missing header"))?.to_vec();
     if parent_header.len() != 80 {
+        // The Namecoin blob can only ever carry an 80-byte header — that is the
+        // shape of the format, not a limit we chose. A Kaspa parent (variable
+        // length, 56 parent levels on mainnet, and a coinbase that is not a
+        // legacy bitcoin transaction) cannot be expressed in it at all, so say
+        // so instead of leaving a miner to guess from a byte count.
+        if algo == "kaspa" {
+            return Err(bad(
+                "a kaspa parent cannot be submitted in the Namecoin hex blob                  (it carries only an 80-byte header and a legacy coinbase) —                  submit the JSON object form instead:                  {parent_algo:\"kaspa\", parent_header, parent_coinbase,                  coinbase_branch, chain_branch, chain_index}",
+            ));
+        }
         return Err(bad("parent header must be 80 bytes in the blob form"));
     }
     Ok(AuxPow {
