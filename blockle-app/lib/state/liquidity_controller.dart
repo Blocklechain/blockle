@@ -120,6 +120,16 @@ class LiquidityService extends ChangeNotifier {
             .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
         feesUsd: ((j['fees'] as Map?) ?? const {})
             .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
+        // BOOKED vs SETTLED. The server now reports which part of the fee total
+        // is actually backed by coin in a hot wallet; only that part lifts the
+        // price floor. Absent on older servers, which leaves settled empty —
+        // the safe direction, since it then prices nothing.
+        feesSettledUsd: ((j['feesSettled'] as Map?) ?? const {})
+            .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
+        feesOwed: ((j['feesOwed'] as Map?) ?? const {})
+            .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
+        feesWrittenOffUsd: ((j['feesWrittenOff'] as Map?) ?? const {})
+            .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
       );
       custodial = (j['custodial'] as Map?)?.cast<String, dynamic>() ?? const {};
       settlement = '${j['settlement'] ?? 'accounting'}';

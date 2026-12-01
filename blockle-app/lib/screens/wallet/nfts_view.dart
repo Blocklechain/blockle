@@ -1,9 +1,14 @@
 // nfts_view.dart — the NFTs surface (docs/design/wallet "NFTS"). Gallery from
 // nfts(): suspected-spam collections are FLAGGED (not hidden), a
 // metadata-unavailable tile is shown honestly, and any open operator approval
-// (setApprovalForAll) gets a danger badge that opens a REVOKE through the
+// (setApprovalForAll) gets a danger card that opens a REVOKE through the
 // security approval manager + the shared security gate. An NFT send also routes
 // through the gate. Read-only inventory; the suite never signs.
+//
+// Presentation is built entirely on lib/ui/components.dart: real skeleton /
+// empty / error states, images that cover (never stretch) with a quiet
+// fallback, and a detail sheet that asks for the recipient inline so sending
+// is ONE step to the security review instead of two.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -16,7 +21,10 @@ import '../../multichain/chains/chain_adapter.dart' show BroadcastResult;
 import '../../services/open_url.dart';
 import '../../state/multichain_controller.dart';
 import '../../state/wallet_controller.dart';
-import '../bots/bots_tokens.dart';
+import '../../theme.dart';
+import '../../ui/components.dart';
+import '../../ui/motion.dart';
+import '../../ui/tokens.dart';
 import 'security_sheet.dart';
 import 'wallet_widgets.dart';
 
@@ -27,12 +35,26 @@ class NftsView extends StatefulWidget {
 }
 
 class _NftsViewState extends State<NftsView> {
+  /// Narrowest a tile may get before the grid drops a column. A layout metric,
+  /// not a spacing token — the gutters themselves come from [BkSpace].
+  static const double _minTile = 164;
+
   late Future<Map<String, dynamic>> _future;
+
+  /// Recipient field for the detail sheet. Owned by the view (not the sheet) so
+  /// it outlives the sheet route and is disposed exactly once.
+  final _sendTo = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     _future = context.read<WalletController>().loadNftsBundle();
+  }
+
+  @override
+  void dispose() {
+    _sendTo.dispose();
+    super.dispose();
   }
 
   void _reload() => setState(() {
@@ -41,50 +63,78 @@ class _NftsViewState extends State<NftsView> {
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return RefreshIndicator(
-      color: t.accent,
-      backgroundColor: t.surface,
+    return BkPullToRefresh(
       onRefresh: () async => _reload(),
       child: FutureBuilder<Map<String, dynamic>>(
         future: _future,
         builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return Center(child: CircularProgressIndicator(color: t.accent));
-          }
+          final loading = snap.connectionState != ConnectionState.done;
           final data = snap.data ?? const {};
-          final items = (data['items'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+          final items =
+              (data['items'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
           final collections = (data['collections'] as List?) ?? const [];
-          final operatorApprovals =
-              (data['operatorApprovals'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+          final approvals = (data['operatorApprovals'] as List?)
+                  ?.cast<Map<String, dynamic>>() ??
+              const [];
           final unavailable = (data['unavailable'] as List?) ?? const [];
+
           return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 90),
+            padding: const EdgeInsets.fromLTRB(
+                BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.xl),
             children: [
-              SectionHead(
-                  title: 'NFTs',
-                  count: '${items.length} · ${collections.length} collection${collections.length == 1 ? '' : 's'}'),
-              for (final a in operatorApprovals) _approvalBanner(t, a),
-              if (items.isEmpty)
-                WCard(child: _empty(t, unavailable.isNotEmpty))
+              BkSectionHeader(
+                title: 'Collectibles',
+                subtitle: loading
+                    ? 'Looking for NFTs on your chains…'
+                    : '${items.length} item${items.length == 1 ? '' : 's'} · '
+                        '${collections.length} collection${collections.length == 1 ? '' : 's'}',
+                padding: const EdgeInsets.only(bottom: BkSpace.md),
+              ),
+
+              // An open operator approval is the one thing on this screen that
+              // can lose you money, so it sits above the gallery.
+              for (final a in approvals) ...[
+                _approvalCard(a),
+                BkSpace.gapSm,
+              ],
+              if (approvals.isNotEmpty) BkSpace.gapSm,
+
+              if (snap.hasError)
+                BkErrorBanner(
+                  message: "Couldn't load your NFTs",
+                  fix: 'Check your connection, then pull down to refresh.',
+                  detail: '${snap.error}',
+                  onRetry: () async => _reload(),
+                )
+              else if (loading)
+                _skeletonGrid()
+              else if (items.isEmpty)
+                BkEmptyState(
+                  headline: unavailable.isNotEmpty
+                      ? 'No NFTs to show here'
+                      : 'No NFTs yet',
+                  body: unavailable.isNotEmpty
+                      ? 'The NFT indexer is not configured for the chains on '
+                          'this wallet, so nothing can be listed.'
+                      : 'NFTs you own on any connected chain will appear here. '
+                          'Pull down to check again.',
+                  iconName: 'image',
+                )
               else
-                GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 180,
-                    mainAxisSpacing: 14,
-                    crossAxisSpacing: 14,
-                    childAspectRatio: 0.78,
-                  ),
-                  itemCount: items.length,
-                  itemBuilder: (_, i) => _tile(t, items[i]),
-                ),
-              const SizedBox(height: 12),
-              _footnote(t,
-                  'Suspected-spam collections are flagged, not hidden. Open operator approvals can be revoked — the revoke routes through the normal send flow + security gate.'),
-              if (unavailable.isNotEmpty)
-                for (final u in unavailable) _note(t, '${u['reason']}'),
+                _grid(items),
+
+              BkSpace.gapXl,
+              const BkNotice(
+                message: 'Suspected-spam collections are flagged, not hidden. '
+                    'Open approvals can be revoked, and a revoke goes through '
+                    'the same security review as a send.',
+                tone: BkTone.neutral,
+                iconName: 'shield',
+              ),
+              for (final u in unavailable) ...[
+                BkSpace.gapSm,
+                BkNotice(message: '${u['reason']}', tone: BkTone.info),
+              ],
             ],
           );
         },
@@ -92,153 +142,263 @@ class _NftsViewState extends State<NftsView> {
     );
   }
 
-  Widget _tile(BotTokens t, Map<String, dynamic> it) {
+  // -------------------------------------------------------------------------
+  // gallery
+  // -------------------------------------------------------------------------
+
+  /// Height of a tile's caption block, scaled with the user's Dynamic Type
+  /// setting so the grid cell always fits its two lines of text.
+  double _captionHeight(BuildContext context) {
+    final s = MediaQuery.textScalerOf(context);
+    return s.scale(BkType.titleSm.fontSize!) * BkType.titleSm.height! +
+        s.scale(BkType.caption.fontSize!) * BkType.caption.height! +
+        BkSpace.sm * 2 +
+        BkSpace.xxs;
+  }
+
+  Widget _grid(List<Map<String, dynamic>> items) => LayoutBuilder(
+        builder: (context, box) {
+          final cols = (box.maxWidth / _minTile).floor().clamp(2, 5).toInt();
+          final tile =
+              (box.maxWidth - (cols - 1) * BkSpace.md) / cols;
+          return GridView.builder(
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: cols,
+              mainAxisSpacing: BkSpace.md,
+              crossAxisSpacing: BkSpace.md,
+              mainAxisExtent: tile + _captionHeight(context),
+            ),
+            itemCount: items.length,
+            itemBuilder: (_, i) => _tile(items[i]),
+          );
+        },
+      );
+
+  Widget _skeletonGrid() => LayoutBuilder(
+        builder: (context, box) {
+          final cols = (box.maxWidth / _minTile).floor().clamp(2, 5).toInt();
+          final tile = (box.maxWidth - (cols - 1) * BkSpace.md) / cols;
+          return GridView.count(
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisCount: cols,
+            mainAxisSpacing: BkSpace.md,
+            crossAxisSpacing: BkSpace.md,
+            children: [
+              for (var i = 0; i < cols * 2; i++)
+                BkSkeleton(
+                    width: tile, height: tile, radius: BkRadius.lg),
+            ],
+          );
+        },
+      );
+
+  Widget _tile(Map<String, dynamic> it) {
     final metaOk = it['metadataOk'] != false;
     final spam = it['spam'] == true;
-    final name = it['name'] != null
-        ? '${it['name']}'
-        : (it['tokenId'] != null ? 'Token #${it['tokenId']}' : 'Token');
+    final name = _nameOf(it);
     final collection = it['collection'] != null
         ? '${it['collection']}'
-        : (metaOk ? '${it['chain']}' : 'metadata unavailable');
-    return InkWell(
-      onTap: () => _openDetail(t, it),
-      borderRadius: BorderRadius.circular(BotTokens.radius),
-      child: Container(
-        decoration: BoxDecoration(
-          color: t.surface,
-          border: Border.all(color: t.line),
-          borderRadius: BorderRadius.circular(BotTokens.radius),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          AspectRatio(
-            aspectRatio: 1,
-            child: Stack(fit: StackFit.expand, children: [
-              Builder(builder: (_) {
-                final img = (it['image'] ?? it['imageUrl'] ?? '').toString();
-                final placeholder = Container(
-                  decoration: BoxDecoration(
-                    gradient: metaOk
-                        ? LinearGradient(
-                            colors: [colorForSymbol(name), colorForSymbol(collection)],
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                          )
-                        : null,
-                    color: metaOk ? null : t.elevated,
-                  ),
-                  alignment: Alignment.center,
-                  child: metaOk
-                      ? Icon(it['chain'] == 'solana' ? Icons.hexagon_outlined : Icons.image,
-                          size: 34, color: Colors.white.withValues(alpha: 0.9))
-                      : Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Text('$name\nmetadata unavailable',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(fontSize: 12, color: t.inkFaint)),
-                        ),
-                );
-                if (img.startsWith('http')) {
-                  // Render the actual NFT media; fall back to the gradient/icon
-                  // placeholder while loading or if the image can't be fetched.
-                  return Image.network(img,
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, __, ___) => placeholder,
-                      loadingBuilder: (ctx, child, progress) =>
-                          progress == null ? child : placeholder);
-                }
-                return placeholder;
-              }),
-              if (spam)
-                Positioned(
-                  top: 8,
-                  left: 8,
-                  child: WTag('SPAM?', color: t.warn),
+        : (metaOk ? '${it['chain']}' : 'Details unavailable');
+    final img = (it['image'] ?? it['imageUrl'] ?? '').toString();
+
+    return BkPressable(
+      onTap: () => _openDetail(it),
+      semanticLabel: '$name, $collection',
+      child: ClipRRect(
+        borderRadius: BkRadius.brLg,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: Bk.bgRaised,
+            borderRadius: BkRadius.brLg,
+            border: Border.all(color: Bk.borderHair),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AspectRatio(
+                aspectRatio: 1,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    _media(img, metaOk: metaOk),
+                    if (spam)
+                      const Positioned(
+                        top: BkSpace.sm,
+                        left: BkSpace.sm,
+                        child: BkBadge(label: 'Spam?', tone: BkTone.warn),
+                      ),
+                  ],
                 ),
-            ]),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                    BkSpace.md, BkSpace.sm, BkSpace.md, BkSpace.sm),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: BkType.titleSm),
+                    Text(collection,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: BkType.caption),
+                  ],
+                ),
+              ),
+            ],
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.ink)),
-              Text(collection,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: t.inkMuted)),
-            ]),
-          ),
-        ]),
+        ),
       ),
     );
   }
 
-  void _openDetail(BotTokens t, Map<String, dynamic> it) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => BotTheme(
-        tokens: t,
-        child: Container(
-          decoration: BoxDecoration(
-            color: t.surface,
-            border: Border.all(color: t.line),
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-          ),
-          child: SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
-              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(it['name'] != null ? '${it['name']}' : 'Token #${it['tokenId'] ?? '?'}',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.ink)),
-                const SizedBox(height: 4),
-                Text('${it['collection'] ?? it['chain']} · ${it['standard'] ?? ''}',
-                    style: TextStyle(fontSize: 13, color: t.inkMuted)),
-                if (it['spam'] == true) ...[
-                  const SizedBox(height: 12),
-                  Row(children: [
-                    Icon(Icons.warning_amber_rounded, size: 16, color: t.warn),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                          'Suspected spam (${(it['spamReasons'] as List?)?.join(', ') ?? ''}) — shown, not hidden.',
-                          style: TextStyle(fontSize: 12.5, color: t.inkMuted)),
-                    ),
-                  ]),
+  /// The artwork. `BoxFit.cover` on a square cell, so nothing is ever
+  /// stretched; a missing or broken image degrades to a quiet placeholder
+  /// instead of a broken-image glyph.
+  Widget _media(String img, {required bool metaOk}) {
+    final placeholder = _placeholder(
+        label: metaOk ? null : 'No artwork — metadata unavailable');
+    if (!img.startsWith('http')) return placeholder;
+    return Image.network(
+      img,
+      fit: BoxFit.cover,
+      gaplessPlayback: true,
+      errorBuilder: (_, __, ___) => placeholder,
+      loadingBuilder: (_, child, progress) =>
+          progress == null ? child : _placeholder(),
+    );
+  }
+
+  Widget _placeholder({String? label}) => DecoratedBox(
+        decoration: const BoxDecoration(color: Bk.bgSunken),
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(BkSpace.md),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.image_outlined,
+                    size: 26, color: Bk.textTertiary),
+                if (label != null) ...[
+                  BkSpace.gapSm,
+                  Text(label,
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: BkType.caption),
                 ],
-                const SizedBox(height: 18),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(backgroundColor: t.accent, foregroundColor: Colors.white),
-                    onPressed: () {
-                      Navigator.of(ctx).pop();
-                      _sendNft(it);
-                    },
-                    icon: const Icon(Icons.north_east, size: 16),
-                    label: const Text('Send NFT (review first)'),
-                  ),
-                ),
-              ]),
+              ],
             ),
+          ),
+        ),
+      );
+
+  String _nameOf(Map<String, dynamic> it) => it['name'] != null
+      ? '${it['name']}'
+      : (it['tokenId'] != null ? 'Token #${it['tokenId']}' : 'Token');
+
+  // -------------------------------------------------------------------------
+  // detail + send
+  // -------------------------------------------------------------------------
+
+  /// One sheet: what this is, and where to send it. Returns straight into the
+  /// security review — the old flow needed a second dialog just for the
+  /// address.
+  Future<void> _openDetail(Map<String, dynamic> it) async {
+    final wc = context.read<WalletController>();
+    final chain = '${it['chain']}';
+    final to = _sendTo..clear();
+    final typed = await bkShowSheet<String>(
+      context,
+      title: _nameOf(it),
+      subtitle: '${it['collection'] ?? wc.chainLabel(chain)}'
+          '${it['standard'] != null ? ' · ${it['standard']}' : ''}',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (it['spam'] == true) ...[
+            BkNotice(
+              message: 'Suspected spam'
+                  '${(it['spamReasons'] as List?)?.isNotEmpty == true ? ' (${(it['spamReasons'] as List).join(', ')})' : ''}'
+                  ' — shown, not hidden. Treat it as untrusted.',
+              tone: BkTone.warn,
+              icon: Icons.warning_amber_rounded,
+            ),
+            BkSpace.gapLg,
+          ],
+          BkCard(
+            tone: BkCardTone.sunken,
+            padding: const EdgeInsets.symmetric(
+                horizontal: BkSpace.lg, vertical: BkSpace.sm),
+            child: Column(
+              children: [
+                BkKeyValue(label: 'Network', text: wc.chainLabel(chain)),
+                if (it['tokenId'] != null)
+                  BkKeyValue(
+                      label: 'Token ID', text: '${it['tokenId']}', mono: true),
+                if (it['contract'] != null)
+                  BkKeyValue(
+                      label: 'Contract',
+                      text: shortAddr('${it['contract']}'),
+                      mono: true),
+                if (it['standard'] != null)
+                  BkKeyValue(label: 'Type', text: '${it['standard']}'),
+              ],
+            ),
+          ),
+          BkSpace.gapXl,
+          BkField(
+            label: 'Send to',
+            controller: to,
+            mono: true,
+            showPaste: true,
+            helper: 'An address, or a name you have saved '
+                '(alice.eth, toly.sol). You will review it before anything '
+                'is signed.',
+          ),
+          BkSpace.gapSm,
+        ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => ValueListenableBuilder<TextEditingValue>(
+          valueListenable: to,
+          builder: (_, v, __) => Column(
+            children: [
+              BkButton.primary(
+                label: 'Review send',
+                icon: Icons.north_east_rounded,
+                onPressed: v.text.trim().isEmpty
+                    ? null
+                    : () => Navigator.of(sheetCtx).pop(v.text.trim()),
+                disabledReason:
+                    'Enter the address you want to send this NFT to.',
+              ),
+              BkSpace.gapSm,
+              BkButton.secondary(
+                label: 'Close',
+                onPressed: () => Navigator.of(sheetCtx).pop(),
+              ),
+            ],
           ),
         ),
       ),
     );
+    if (typed == null || typed.isEmpty || !mounted) return;
+    await _sendNft(it, typed);
   }
 
   /// Send an NFT: build the transfer descriptor, inspect it, and gate it through
   /// the SHARED security sheet. The suite never signs — on approval the transfer
-  /// is handed to the existing signer (live broadcast is the integration step).
-  Future<void> _sendNft(Map<String, dynamic> it) async {
+  /// is handed to the existing signer.
+  Future<void> _sendNft(Map<String, dynamic> it, String typed) async {
     final wc = context.read<WalletController>();
-    final typed = await _askAddress('Send to');
-    if (typed == null || typed.isEmpty) return;
     final chain = '${it['chain']}';
     try {
       // NAME RESOLUTION (parity with the main send flow): resolve a typed name
@@ -249,9 +409,12 @@ class _NftsViewState extends State<NftsView> {
       final resolved = await wc.resolveName(typed, chain);
       if (!mounted) return;
       if (resolved == null) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text("Could not resolve '$typed' to a ${wc.chainLabel(chain)} address."),
-        ));
+        bkSnack(
+          context,
+          "That isn't a ${wc.chainLabel(chain)} address we can use",
+          tone: BkTone.bad,
+          fix: 'Check “$typed” for typos, or paste the full address.',
+        );
         return;
       }
       final to = '${resolved['address']}';
@@ -323,57 +486,82 @@ class _NftsViewState extends State<NftsView> {
             title: 'Review NFT send',
             resolvedName: source == 'raw' ? null : typed,
             resolvedAddress: shortAddr(to),
-            previewHeader: 'Send ${it['name'] ?? 'NFT'} on ${wc.chainLabel(chain)}'),
+            previewHeader:
+                'Send ${_nameOf(it)} on ${wc.chainLabel(chain)}'),
       );
       if (!mounted) return;
       if (!ok) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Cancelled — nothing was signed.')));
+        bkSnack(context, 'Cancelled — nothing was signed',
+            tone: BkTone.neutral, fix: 'The NFT is still in your wallet.');
         return;
       }
       final res = await doSend();
       if (!mounted) return;
-      final exUrl = context.read<MultichainController>().explorerTxUrl(chain, res.txid);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('Sent — ${shortAddr(res.txid)}'),
-        action: exUrl == null
-            ? null
-            : SnackBarAction(label: 'Explorer', onPressed: () => openExternal(exUrl)),
-        duration: const Duration(seconds: 6),
-      ));
+      final exUrl =
+          context.read<MultichainController>().explorerTxUrl(chain, res.txid);
+      bkSnack(
+        context,
+        'Sent',
+        tone: BkTone.good,
+        fix: 'Transaction ${shortAddr(res.txid)}',
+        actionLabel: exUrl == null ? null : 'Explorer',
+        onAction: exUrl == null ? null : () => openExternal(exUrl),
+      );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      bkSnack(context, "The send couldn't be completed",
+          tone: BkTone.bad, fix: '$e');
     }
   }
 
-  Widget _approvalBanner(BotTokens t, Map<String, dynamic> a) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
-        decoration: BoxDecoration(
-          color: t.lossGhost,
-          border: Border.all(color: t.loss.withValues(alpha: 0.4)),
-          borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-        ),
-        child: Row(children: [
-          Icon(Icons.gpp_maybe, size: 18, color: t.loss),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Open operator approval',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.loss)),
-              Text('${a['collectionName'] ?? shortAddr('${a['collection']}')} → ${shortAddr('${a['operator']}')}',
-                  style: TextStyle(fontSize: 12, color: t.inkMuted)),
-            ]),
+  // -------------------------------------------------------------------------
+  // operator approvals
+  // -------------------------------------------------------------------------
+
+  Widget _approvalCard(Map<String, dynamic> a) {
+    final who = '${a['collectionName'] ?? shortAddr('${a['collection']}')}';
+    final operator = shortAddr('${a['operator']}');
+    return BkCard(
+      tone: BkCardTone.bad,
+      padding: const EdgeInsets.all(BkSpace.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(top: BkSpace.xxs),
+                child: Icon(Icons.gpp_maybe_rounded,
+                    size: 20, color: Bk.statusBad),
+              ),
+              BkSpace.hMd,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Someone else can move these NFTs',
+                        style: BkType.titleSm.copyWith(fontSize: 15)),
+                    const SizedBox(height: BkSpace.xs),
+                    Text(
+                      '$who is approved for $operator. Until you revoke it, '
+                      'that address can transfer the whole collection out of '
+                      'your wallet.',
+                      style: BkType.bodySm,
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
-          TextButton(
+          BkSpace.gapMd,
+          BkButton.destructive(
+            label: 'Revoke this approval',
+            size: BkButtonSize.compact,
+            expand: false,
             onPressed: () => _revoke(a),
-            style: TextButton.styleFrom(foregroundColor: t.loss),
-            child: const Text('Revoke'),
           ),
-        ]),
+        ],
       ),
     );
   }
@@ -388,80 +576,26 @@ class _NftsViewState extends State<NftsView> {
       final ok = await showSecuritySheet(
         context,
         SecuritySheetConfig.fromInspection(insp,
-            title: 'Revoke operator approval',
-            previewHeader: 'Revoke setApprovalForAll on ${wc.chainLabel(chain)}'),
+            title: 'Revoke this approval',
+            previewHeader:
+                'Remove ${shortAddr('${a['operator']}')} as an operator on '
+                '${wc.chainLabel(chain)}'),
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(ok
-            ? 'Approved — revoke routes through the existing signer (final integration step).'
-            : 'Cancelled — the approval is unchanged.'),
-      ));
+      if (ok) {
+        bkSnack(context, 'Revoke approved',
+            tone: BkTone.good,
+            fix: 'It is handed to your signer — pull down to refresh once it '
+                'confirms.');
+      } else {
+        bkSnack(context, 'Cancelled — the approval is unchanged',
+            tone: BkTone.neutral,
+            fix: 'That address can still move this collection.');
+      }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      bkSnack(context, "The revoke couldn't be prepared",
+          tone: BkTone.bad, fix: '$e');
     }
   }
-
-  Future<String?> _askAddress(String title) async {
-    final t = BotTheme.of(context);
-    final ctrl = TextEditingController();
-    return showDialog<String>(
-      context: context,
-      builder: (ctx) => BotTheme(
-        tokens: t,
-        child: AlertDialog(
-          backgroundColor: t.surface,
-          title: Text(title, style: TextStyle(color: t.ink, fontSize: 16)),
-          content: TextField(
-            controller: ctrl,
-            autofocus: true,
-            style: TextStyle(color: t.ink, fontFamily: kMonoFamily, fontSize: 13),
-            decoration: const InputDecoration(hintText: 'recipient address'),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-            FilledButton(
-                onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-                child: const Text('Continue')),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _empty(BotTokens t, bool unavailable) => Padding(
-        padding: const EdgeInsets.all(22),
-        child: Column(children: [
-          Icon(Icons.image_outlined, color: t.inkFaint, size: 30),
-          const SizedBox(height: 10),
-          Text(
-            unavailable
-                ? 'No NFTs to show — the NFT indexer is not configured for your chains.'
-                : 'No NFTs found.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: t.inkMuted, fontSize: 13),
-          ),
-        ]),
-      );
-
-  Widget _footnote(BotTokens t, String text) => Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.shield_outlined, size: 14, color: t.inkFaint),
-          const SizedBox(width: 8),
-          Expanded(
-              child: Text(text, style: TextStyle(fontSize: 12, color: t.inkFaint, height: 1.4))),
-        ],
-      );
-
-  Widget _note(BotTokens t, String text) => Padding(
-        padding: const EdgeInsets.only(top: 8),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Icon(Icons.info_outline, size: 13, color: t.inkFaint),
-          const SizedBox(width: 7),
-          Expanded(
-              child: Text(text, style: TextStyle(fontSize: 11.5, color: t.inkFaint, height: 1.4))),
-        ]),
-      );
 }

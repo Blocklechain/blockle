@@ -6,6 +6,12 @@
 // MoonPay's deposit instructions (MoonPay custodies the swap leg, like its
 // buy/sell flows). No new on-chain money path — funding the deposit uses the
 // wallet's existing, gated Send.
+//
+// PRESENTATION ONLY below the quote/execute calls: the tolerant numeric reads,
+// the debounce, the payout-address lookup and the hand-off to the gated Send are
+// unchanged. BLOCK is not a MoonPay asset (see _kAssets), so nothing here can
+// put a fiat figure next to a BLOCK amount; the fee/rate lines carry only the
+// units MoonPay itself returns, never an invented one.
 
 import 'dart:async';
 
@@ -16,6 +22,9 @@ import 'package:provider/provider.dart';
 import '../services/moonpay.dart';
 import '../state/multichain_controller.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/motion.dart';
+import '../ui/tokens.dart';
 import 'account_auth_screen.dart';
 import 'accounts_screen.dart' show MultiSendScreen;
 
@@ -139,101 +148,97 @@ class _MoonPaySwapScreenState extends State<MoonPaySwapScreen> {
     return 'MoonPay returned an error (HTTP $status).';
   }
 
+  /// What the user should do about [_error], in plain words.
+  String get _errorFix {
+    final e = _error ?? '';
+    if (e.startsWith('Sign in')) return 'Sign in, then ask for the quote again.';
+    if (e.startsWith('MoonPay can’t swap')) {
+      return 'Change the "From" or "To" asset and the quote will refresh.';
+    }
+    return 'Nothing has been swapped. Check your connection, then try again.';
+  }
+
+  // ---- build ---------------------------------------------------------------
+
   @override
   Widget build(BuildContext context) {
     final mc = context.watch<MultichainController>();
     final signedIn = (mc.moonpayBearer ?? '').isNotEmpty;
-    return Scaffold(
-      backgroundColor: Bk.bg,
-      appBar: AppBar(
-        title: const Text('Swap'),
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(18),
-          child: Padding(
-            padding: EdgeInsets.only(bottom: 8, left: 16, right: 16),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text('Powered by MoonPay',
-                  style: TextStyle(fontSize: 11.5, color: Bk.faint)),
-            ),
-          ),
-        ),
-      ),
-      body: signedIn ? _swapForm() : _signInGate(),
+    final receive = _quote == null
+        ? null
+        : _num(_quote!,
+            ['quoteCurrencyAmount', 'buyAmount', 'amountOut', 'baseCurrencyAmount']);
+    final canReview =
+        _amount > 0 && _sell.code != _buy.code && _quote != null && !_busy;
+
+    return BkScaffold(
+      title: 'Swap',
+      subtitle: 'Trade one coin for another. Powered by MoonPay.',
+      footer: signedIn
+          ? BkButton.primary(
+              label: 'Review swap',
+              icon: Icons.swap_vert_rounded,
+              loading: _busy,
+              onPressed: canReview ? _review : null,
+              disabledReason: _amount > 0
+                  ? 'Waiting for MoonPay to quote this pair.'
+                  : 'Enter how much ${_sell.symbol} you want to swap.',
+            )
+          : null,
+      scrollable: true,
+      child: signedIn ? _swapForm(receive) : _signInGate(),
     );
   }
 
-  Widget _signInGate() => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(28),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            const Icon(Icons.lock_outline, size: 40, color: Bk.muted),
-            const SizedBox(height: 14),
-            const Text('Sign in to swap',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Bk.text)),
-            const SizedBox(height: 8),
-            const Text(
-              'Swaps run through MoonPay’s Trade service, which needs a linked '
-              'Blockle account. Your wallet keys never leave this device.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13.5, height: 1.5, color: Bk.muted),
-            ),
-            const SizedBox(height: 18),
-            FilledButton(
-                onPressed: () async {
-                  final ok = await requireAccount(context,
-                      reason: 'Sign in to swap tokens with MoonPay.');
-                  if (ok && mounted) setState(() {}); // re-render the swap form
-                },
-                style: FilledButton.styleFrom(
-                    minimumSize: const Size.fromHeight(48), backgroundColor: Bk.accent),
-                child: const Text('Sign in / Create account')),
-          ]),
-        ),
+  Widget _signInGate() => BkEmptyState(
+        icon: Icons.lock_outline_rounded,
+        headline: 'Sign in to swap',
+        body: 'Swaps run through MoonPay’s Trade service, which needs a linked '
+            'Blockle account. Your wallet keys never leave this device.',
+        actionLabel: 'Sign in / Create account',
+        onAction: () async {
+          final ok = await requireAccount(context,
+              reason: 'Sign in to swap tokens with MoonPay.');
+          if (ok && mounted) setState(() {}); // re-render the swap form
+        },
       );
 
-  Widget _swapForm() {
+  Widget _swapForm(double? receive) {
     final q = _quote;
-    final receive = q == null
-        ? null
-        : _num(q, ['quoteCurrencyAmount', 'buyAmount', 'amountOut', 'baseCurrencyAmount']);
     final rate = q == null ? null : _num(q, ['exchangeRate', 'rate', 'price']);
-    final fee = q == null
-        ? null
-        : _num(q, ['feeAmount', 'totalFee', 'feeUsd']);
+    final fee = q == null ? null : _num(q, ['feeAmount', 'totalFee', 'feeUsd']);
     final network = q == null ? null : _num(q, ['networkFeeAmount', 'networkFee']);
-    final canReview = _amount > 0 && _sell.code != _buy.code && q != null && !_busy;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _assetRow('From', _sell, (a) {
           setState(() {
             _sell = a;
-            if (_buy.code == a.code) _buy = _kAssets.firstWhere((x) => x.code != a.code);
+            if (_buy.code == a.code) {
+              _buy = _kAssets.firstWhere((x) => x.code != a.code);
+            }
           });
           _onAmtChanged();
         }),
-        const SizedBox(height: 8),
-        TextField(
+        BkSpace.gapMd,
+        BkField(
+          label: 'You pay',
           controller: _amt,
+          hintText: '0.0',
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
-          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: Bk.text),
-          decoration: InputDecoration(
-            hintText: '0.0',
-            filled: true,
-            fillColor: Bk.surface,
-            suffixText: _sell.symbol,
-            border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+          trailing: Padding(
+            padding: const EdgeInsets.only(right: BkSpace.md),
+            child: Text(_sell.symbol.toUpperCase(), style: BkType.ticker),
           ),
         ),
-        // Swap-direction flip
+        BkSpace.gapMd,
         Center(
-          child: IconButton(
-            tooltip: 'Flip',
-            icon: const Icon(Icons.swap_vert, color: Bk.accent),
+          child: BkIconButton(
+            icon: Icons.swap_vert_rounded,
+            tooltip: 'Swap the two assets around',
+            color: Bk.brand,
             onPressed: () {
               setState(() {
                 final s = _sell;
@@ -244,143 +249,158 @@ class _MoonPaySwapScreenState extends State<MoonPaySwapScreen> {
             },
           ),
         ),
+        BkSpace.gapMd,
         _assetRow('To', _buy, (a) {
           setState(() {
             _buy = a;
-            if (_sell.code == a.code) _sell = _kAssets.firstWhere((x) => x.code != a.code);
+            if (_sell.code == a.code) {
+              _sell = _kAssets.firstWhere((x) => x.code != a.code);
+            }
           });
           _onAmtChanged();
         }),
-        const SizedBox(height: 18),
+        const BkSectionHeader(
+          title: 'Quote',
+          subtitle: 'MoonPay prices the swap. The final amount is confirmed '
+              'when the trade settles.',
+        ),
         _quoteCard(receive, rate, fee, network),
         if (_error != null) ...[
-          const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Bk.bad.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Bk.bad.withValues(alpha: 0.4)),
-            ),
-            child: Text(_error!, style: const TextStyle(color: Bk.bad, fontSize: 13)),
+          BkSpace.gapLg,
+          BkErrorBanner(
+            message: _error!,
+            fix: _errorFix,
+            onRetry: _amount > 0 ? _fetchQuote : null,
+            onDismiss: () => setState(() => _error = null),
           ),
         ],
-        const SizedBox(height: 18),
-        FilledButton(
-          onPressed: canReview ? _review : null,
-          style: FilledButton.styleFrom(
-              minimumSize: const Size.fromHeight(50),
-              backgroundColor: Bk.accent,
-              disabledBackgroundColor: Bk.surface2),
-          child: _busy
-              ? const SizedBox(
-                  width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-              : Text('Review swap',
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: canReview ? Colors.white : Bk.faint)),
-        ),
-        const SizedBox(height: 14),
-        const Text(
-          'MoonPay handles the swap, KYC and settlement. You’ll be shown a deposit '
-          'address to fund from this wallet (you sign the send) and MoonPay sends '
-          'the bought asset to your address. BLOCK is not on MoonPay — use the '
-          'in-wallet DEX for BLOCK.',
-          style: TextStyle(fontSize: 12, height: 1.5, color: Bk.faint),
+        BkSpace.gapXl,
+        const BkNotice(
+          tone: BkTone.info,
+          icon: Icons.info_outline_rounded,
+          message:
+              'MoonPay handles the swap, the identity checks and settlement. '
+              'You will be shown a deposit address to fund from this wallet — '
+              'you sign that send — and MoonPay delivers the bought asset to '
+              'your address. BLOCK is not on MoonPay; use the in-wallet DEX for '
+              'BLOCK.',
         ),
       ],
     );
   }
 
-  Widget _assetRow(String label, _SwapAsset sel, ValueChanged<_SwapAsset> onPick) {
-    return InkWell(
-      onTap: () => _pickAsset(sel, onPick),
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-        decoration: BoxDecoration(
-          color: Bk.surface,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Bk.line),
+  Widget _assetRow(
+      String label, _SwapAsset sel, ValueChanged<_SwapAsset> onPick) {
+    return BkTileGroup(
+      children: [
+        BkTile(
+          title: sel.symbol,
+          subtitle: sel.name,
+          leading: BkIconBadge(
+            custom: Text(
+              sel.symbol.substring(0, 1),
+              style: BkType.label.copyWith(color: Bk.textSecondary),
+            ),
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(label, style: BkType.labelSm),
+              BkSpace.hXs,
+              const Icon(Icons.expand_more_rounded,
+                  size: 20, color: Bk.textTertiary),
+            ],
+          ),
+          onTap: () => _pickAsset(sel, onPick),
         ),
-        child: Row(children: [
-          Text(label, style: const TextStyle(fontSize: 13, color: Bk.muted)),
-          const Spacer(),
-          Text('${sel.symbol} · ${sel.name}',
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Bk.text)),
-          const SizedBox(width: 6),
-          const Icon(Icons.expand_more, size: 20, color: Bk.muted),
-        ]),
-      ),
+      ],
     );
   }
 
-  Future<void> _pickAsset(_SwapAsset current, ValueChanged<_SwapAsset> onPick) async {
-    final picked = await showModalBottomSheet<_SwapAsset>(
-      context: context,
-      backgroundColor: Bk.surface,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
-      builder: (_) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            for (final a in _kAssets)
-              ListTile(
-                title: Text('${a.symbol} · ${a.name}',
-                    style: const TextStyle(color: Bk.text, fontSize: 14)),
-                trailing: a.code == current.code
-                    ? const Icon(Icons.check, color: Bk.accent, size: 18)
-                    : null,
-                onTap: () => Navigator.pop(context, a),
-              ),
-          ],
-        ),
+  Future<void> _pickAsset(
+      _SwapAsset current, ValueChanged<_SwapAsset> onPick) async {
+    final picked = await bkShowSheet<_SwapAsset>(
+      context,
+      title: 'Choose an asset',
+      subtitle: 'Assets MoonPay can trade for you.',
+      builder: (sheetCtx) => BkTileGroup(
+        children: [
+          for (final a in _kAssets)
+            BkTile(
+              title: a.symbol,
+              subtitle: a.name,
+              trailing: a.code == current.code
+                  ? const Icon(Icons.check_rounded, size: 20, color: Bk.brand)
+                  : null,
+              onTap: () => Navigator.of(sheetCtx).pop(a),
+            ),
+        ],
       ),
     );
     if (picked != null) onPick(picked);
   }
 
-  Widget _quoteCard(double? receive, double? rate, double? fee, double? network) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Bk.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Bk.line),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('You receive (estimated)',
-            style: TextStyle(fontSize: 12, color: Bk.muted)),
-        const SizedBox(height: 6),
-        if (_quoting)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 4),
-            child: SizedBox(
-                width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
-          )
-        else
-          Text(
-            receive == null ? '—' : '${_fmt(receive)} ${_buy.symbol}',
-            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700, color: Bk.text),
+  Widget _quoteCard(
+      double? receive, double? rate, double? fee, double? network) {
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkSwap(
+            showFirst: _quoting,
+            first: const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('You receive (estimated)', style: BkType.labelSm),
+                SizedBox(height: BkSpace.sm),
+                BkSkeleton(width: 180, height: 34),
+              ],
+            ),
+            second: BkAmount(
+              amount: receive == null ? '—' : _fmt(receive),
+              symbol: _buy.symbol,
+              size: BkAmountSize.hero,
+              label: 'You receive (estimated)',
+              approximate: receive != null,
+            ),
           ),
-        if (rate != null) ...[
-          const SizedBox(height: 8),
-          _line('Rate', '1 ${_sell.symbol} ≈ ${_fmt(rate)} ${_buy.symbol}'),
+          if (rate != null) ...[
+            BkSpace.gapLg,
+            const BkDivider(),
+            BkKeyValue(
+              label: 'Rate',
+              text: '1 ${_sell.symbol} ≈ ${_fmt(rate)} ${_buy.symbol}',
+            ),
+          ],
+          if (fee != null) ...[
+            const BkDivider(),
+            BkKeyValue(
+              label: 'MoonPay fee',
+              hint: 'As quoted by MoonPay',
+              text: _fmt(fee),
+            ),
+          ],
+          if (network != null) ...[
+            const BkDivider(),
+            BkKeyValue(
+              label: 'Network fee',
+              hint: 'Paid to the blockchain, as quoted by MoonPay',
+              text: _fmt(network),
+            ),
+          ],
+          if (receive == null && !_quoting) ...[
+            BkSpace.gapMd,
+            Text(
+              _amount > 0
+                  ? 'Waiting for MoonPay to quote ${_sell.symbol} → ${_buy.symbol}.'
+                  : 'Enter an amount above and the quote will appear here.',
+              style: BkType.caption,
+            ),
+          ],
         ],
-        if (fee != null) _line('MoonPay fee', _fmt(fee)),
-        if (network != null) _line('Network fee', _fmt(network)),
-      ]),
+      ),
     );
   }
-
-  Widget _line(String k, String v) => Padding(
-        padding: const EdgeInsets.only(top: 4),
-        child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text(k, style: const TextStyle(fontSize: 12.5, color: Bk.muted)),
-          Text(v, style: const TextStyle(fontSize: 12.5, color: Bk.text)),
-        ]),
-      );
 
   static String _fmt(double v) {
     if (v == 0) return '0';
@@ -435,71 +455,107 @@ class _MoonPaySwapScreenState extends State<MoonPaySwapScreen> {
         ?.toString();
     final amount = _num(trade, ['baseCurrencyAmount', 'depositAmount', 'sellAmount']) ?? _amount;
     final status = (trade['status'] ?? 'created').toString();
+    final dep = deposit ?? '';
+    final hasDeposit = dep.isNotEmpty;
+    final sellChain = _sell.chain;
 
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Bk.surface,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
-      builder: (sheetCtx) => Padding(
-        padding: EdgeInsets.fromLTRB(
-            18, 18, 18, 18 + MediaQuery.of(sheetCtx).viewInsets.bottom),
-        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Swap started · $status',
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: Bk.text)),
-          const SizedBox(height: 10),
-          if (deposit != null && deposit.isNotEmpty) ...[
-            Text('Send ${_fmt(amount)} ${_sell.symbol} to MoonPay to complete the swap:',
-                style: const TextStyle(fontSize: 13.5, height: 1.5, color: Bk.muted)),
-            const SizedBox(height: 10),
-            SelectableText(deposit,
-                style: const TextStyle(fontSize: 13, fontFamily: 'monospace', color: Bk.text)),
-            const SizedBox(height: 6),
-            Row(children: [
-              TextButton.icon(
-                icon: const Icon(Icons.copy, size: 16),
-                label: const Text('Copy'),
+    await bkShowSheet<void>(
+      context,
+      title: 'Swap started',
+      subtitle: 'MoonPay says: $status',
+      actions: Builder(
+        builder: (sheetCtx) => Column(
+          children: [
+            if (hasDeposit && sellChain != null)
+              BkButton.primary(
+                label: 'Send ${_sell.symbol} now',
+                icon: Icons.north_east_rounded,
                 onPressed: () {
-                  Clipboard.setData(ClipboardData(text: deposit));
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(const SnackBar(content: Text('Deposit address copied.')));
-                },
-              ),
-            ]),
-            const SizedBox(height: 8),
-            if (_sell.chain != null)
-              FilledButton.icon(
-                style: FilledButton.styleFrom(
-                    minimumSize: const Size.fromHeight(48), backgroundColor: Bk.accent),
-                icon: const Icon(Icons.north_east, size: 18),
-                label: Text('Send ${_sell.symbol} now'),
-                onPressed: () {
-                  Navigator.pop(sheetCtx);
+                  Navigator.of(sheetCtx).pop();
                   // The deposit address is pre-filled; the user enters the shown
                   // amount and signs through the wallet's existing gated Send.
                   Navigator.push(
                     context,
                     MaterialPageRoute(
                       builder: (_) =>
-                          MultiSendScreen(chain: _sell.chain!, prefillTo: deposit),
+                          MultiSendScreen(chain: sellChain, prefillTo: dep),
                     ),
                   );
                 },
+              ),
+            if (hasDeposit && sellChain != null) BkSpace.gapSm,
+            BkButton.secondary(
+              label: 'Done',
+              onPressed: () => Navigator.of(sheetCtx).pop(),
+            ),
+          ],
+        ),
+      ),
+      builder: (sheetCtx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (hasDeposit) ...[
+            BkCard(
+              tone: BkCardTone.sunken,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  BkAmount(
+                    amount: _fmt(amount),
+                    symbol: _sell.symbol,
+                    size: BkAmountSize.title,
+                    label: 'Send exactly',
+                  ),
+                  BkSpace.gapMd,
+                  const BkDivider(),
+                  BkSpace.gapMd,
+                  const Text('To this MoonPay deposit address',
+                      style: BkType.labelSm),
+                  BkSpace.gapSm,
+                  SelectableText(dep, style: BkType.mono),
+                  BkSpace.gapMd,
+                  BkButton(
+                    label: 'Copy deposit address',
+                    variant: BkButtonVariant.secondary,
+                    size: BkButtonSize.compact,
+                    icon: Icons.copy_rounded,
+                    expand: false,
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: dep));
+                      BkHaptics.success();
+                      bkSnack(sheetCtx, 'Deposit address copied',
+                          tone: BkTone.good);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            BkSpace.gapLg,
+            if (sellChain == null)
+              const BkNotice(
+                tone: BkTone.warn,
+                iconName: 'warning',
+                message: 'This wallet does not hold that asset, so fund the '
+                    'deposit address from wherever you do hold it. Send the '
+                    'exact amount shown.',
               )
             else
-              const Text('Fund this address manually from where you hold the asset.',
-                  style: TextStyle(fontSize: 12.5, color: Bk.faint)),
+              const BkNotice(
+                tone: BkTone.info,
+                icon: Icons.info_outline_rounded,
+                message: 'Tap "Send now" to pay the deposit from this wallet. '
+                    'You still review and sign that send yourself.',
+              ),
           ] else
-            const Text(
-              'MoonPay has created your swap. Open MoonPay from your account to '
-              'see deposit instructions and track settlement.',
-              style: TextStyle(fontSize: 13.5, height: 1.5, color: Bk.muted),
+            const BkNotice(
+              tone: BkTone.info,
+              icon: Icons.info_outline_rounded,
+              message: 'MoonPay has created your swap but has not returned a '
+                  'deposit address yet. Open MoonPay from your account to see '
+                  'the deposit instructions and track settlement.',
             ),
-          const SizedBox(height: 14),
-          TextButton(
-              onPressed: () => Navigator.pop(sheetCtx), child: const Text('Done')),
-        ]),
+          BkSpace.gapSm,
+        ],
       ),
     );
   }

@@ -224,7 +224,13 @@ void main() {
         tools: buildTools(ctx),
         policy: Policy.create(confirm: (_) async => true), // null allowlist => all allowed
         ctx: StrategyContext(now: () => 0),
-        strategies: {'fixed': _FixedStrategy([_intent('get_markets', tag: 'fixed:ro')])},
+        // A read-only tool that is actually REGISTERED in this build. This used
+        // to name `get_markets`, which is exchange-gated and no longer
+        // registered when ctx.exchange is null — so the intent named an unknown
+        // tool and was rejected for the wrong reason, testing nothing. The gate
+        // under test is "registered but not value-moving", so the fixture has to
+        // name a tool that exists. `_intent` already supplies `chain`.
+        strategies: {'fixed': _FixedStrategy([_intent('get_balance', tag: 'fixed:ro')])},
       );
       final res = await sr.tick('fixed', {}, mode: 'auto');
       expect(broadcast, 0);

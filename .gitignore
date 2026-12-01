@@ -40,3 +40,13 @@ secrets/
 *.p12
 *.pem
 *.key
+
+# BlockleOS lives in its own repository (github.com/Blocklechain/blockle-os) and
+# the signing service in a PRIVATE one (blockle-signer). Both are ignored here so
+# that work-in-progress in this checkout can never be committed into the public
+# monorepo by accident — the public/private boundary of that business runs
+# between VERIFY (public) and SIGN (private), and a stray `git add -A` here would
+# erase it.
+/blockle-os/
+/blockle-web-os/
+/blockle-signer/

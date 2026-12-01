@@ -26,6 +26,8 @@ import 'package:flutter/material.dart';
 
 import '../../agent/command.dart' show CommandRouter;
 import '../../theme.dart';
+import '../../ui/components.dart';
+import '../../ui/tokens.dart';
 
 // ---- pure renderers (unit-tested; mirror command-ui.js) --------------------
 
@@ -152,6 +154,10 @@ class _CommandBarState extends State<CommandBar> {
   final List<CmdFragment> _transcript = [];
   bool _busy = false;
 
+  /// Set when Run is tapped with nothing typed — a designed answer instead of
+  /// a dead button.
+  String? _inputError;
+
   @override
   void dispose() {
     _ctrl.dispose();
@@ -171,8 +177,17 @@ class _CommandBarState extends State<CommandBar> {
 
   Future<void> _submit() async {
     final text = _ctrl.text.trim();
-    if (text.isEmpty || _busy || !widget.enabled) return;
-    setState(() => _busy = true);
+    if (_busy || !widget.enabled) return;
+    if (text.isEmpty) {
+      setState(() => _inputError =
+          'Type what you want the agent to do — for example "what is my net '
+          'worth?".');
+      return;
+    }
+    setState(() {
+      _inputError = null;
+      _busy = true;
+    });
     _append(CmdFragment('you', text));
     _ctrl.clear();
     try {
@@ -198,154 +213,289 @@ class _CommandBarState extends State<CommandBar> {
     }
   }
 
+  /// Three example commands, so the first run costs one tap instead of a
+  /// paragraph of typing. The chip stays short (a chip cannot wrap, so a long
+  /// label would clip at large Dynamic Type sizes); the tap writes the full
+  /// example into the field, where the user reads it before running. Examples
+  /// of the SYNTAX — never real amounts or real addresses.
+  static const _examples = <(String, String)>[
+    ('Net worth', 'What is my net worth?'),
+    ('Send', 'Send 0.1 ETH to alice.eth'),
+    ('Swap', 'Swap 100 USDC to SOL'),
+  ];
+
   @override
   Widget build(BuildContext context) {
+    // Deliberately NOT gated on the field being non-empty: a primary action
+    // that greys itself out while you are typing is worse than one that tells
+    // you what is missing. Empty input is answered inline instead.
+    final canRun = widget.enabled && !_busy;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _ctrl,
-                enabled: widget.enabled && !_busy,
-                decoration: const InputDecoration(
-                  hintText:
-                      'Try: send 0.1 ETH to alice.eth · swap 100 USDC to SOL · what is my net worth?',
-                  isDense: true,
+        if (!widget.enabled) ...[
+          const BkNotice(
+            tone: BkTone.warn,
+            icon: Icons.power_off_rounded,
+            message: 'No agent channel is running, so there is nothing to run '
+                'commands against. Start a channel above, then come back here.',
+          ),
+          BkSpace.gapMd,
+        ],
+        BkField(
+          label: 'Tell the agent what you want',
+          controller: _ctrl,
+          enabled: widget.enabled && !_busy,
+          hintText: 'Send 0.1 ETH to alice.eth',
+          helper: 'Plain English. Amounts, assets and names are read back to '
+              'you before anything happens.',
+          errorText: _inputError,
+          textInputAction: TextInputAction.go,
+          onChanged: (_) => setState(() => _inputError = null),
+          onSubmitted: (_) => _submit(),
+        ),
+        // Examples are a shortcut INTO the field, never an auto-run: the user
+        // still reads what they are about to send. They retire once there is a
+        // transcript to read instead.
+        if (widget.enabled && _transcript.isEmpty) ...[
+          BkSpace.gapMd,
+          Wrap(
+            spacing: BkSpace.sm,
+            runSpacing: BkSpace.sm,
+            children: [
+              for (final (label, example) in _examples)
+                BkChip(
+                  label: label,
+                  onTap: _busy
+                      ? null
+                      : () {
+                          _ctrl
+                            ..text = example
+                            ..selection = TextSelection.collapsed(
+                                offset: example.length);
+                          setState(() => _inputError = null);
+                        },
                 ),
-                onSubmitted: (_) => _submit(),
-              ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(
-              onPressed: (widget.enabled && !_busy) ? _submit : null,
-              style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 44),
-                  padding: const EdgeInsets.symmetric(horizontal: 16)),
-              child: _busy
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Text('Run'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        const Text(
-          'The agent only proposes actions. Every fund move is capped and needs your confirmation.',
-          style: TextStyle(color: Bk.muted, fontSize: 11),
-        ),
-        if (_transcript.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          Container(
-            constraints: const BoxConstraints(maxHeight: 260),
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: Bk.surface2,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: ListView.builder(
-              controller: _scroll,
-              shrinkWrap: true,
-              itemCount: _transcript.length,
-              itemBuilder: (_, i) => _row(_transcript[i]),
-            ),
+            ],
           ),
         ],
+        BkSpace.gapLg,
+        BkButton.primary(
+          label: 'Run',
+          icon: Icons.play_arrow_rounded,
+          loading: _busy,
+          onPressed: canRun ? _submit : null,
+          disabledReason: 'Start an agent channel first, then run a command.',
+        ),
+        BkSpace.gapMd,
+        const BkNotice(
+          tone: BkTone.info,
+          icon: Icons.verified_user_outlined,
+          message: 'The agent only proposes. Every move of funds is capped and '
+              'has to be confirmed by you in the wallet\'s own security sheet.',
+        ),
+        BkSpace.gapLg,
+        const BkSectionHeader(
+          title: 'What happened',
+          padding: EdgeInsets.only(bottom: BkSpace.sm),
+        ),
+        BkCard(
+          tone: BkCardTone.sunken,
+          padding: const EdgeInsets.symmetric(
+              horizontal: BkSpace.md, vertical: BkSpace.sm),
+          child: _transcript.isEmpty
+              ? const BkEmptyState(
+                  compact: true,
+                  icon: Icons.terminal_rounded,
+                  headline: 'Nothing run yet',
+                  body: 'Each step the agent proposes shows up here with its '
+                      'outcome — confirmed, declined or blocked.',
+                )
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 200),
+                  child: ListView.builder(
+                    controller: _scroll,
+                    shrinkWrap: true,
+                    itemCount: _transcript.length,
+                    itemBuilder: (_, i) => _row(_transcript[i]),
+                  ),
+                ),
+        ),
       ],
     );
   }
 
+  /// One transcript fragment as a row. The MAPPING from router event to
+  /// fragment stays in the pure functions above (shared with the tests); this
+  /// only decides how a fragment looks.
   Widget _row(CmdFragment f) {
     switch (f.kind) {
       case 'you':
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Text('“${f.text}”',
-              style: const TextStyle(
-                  fontWeight: FontWeight.w600, fontStyle: FontStyle.italic)),
-        );
-      case 'intent':
-        final isAction = f.text == 'ACTION';
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              decoration: BoxDecoration(
-                color: (isAction ? Bk.accent : Bk.muted).withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(f.text,
-                  style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: isAction ? Bk.accent : Bk.muted)),
-            ),
-          ),
-        );
-      case 'plan':
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(f.text,
-                  style: const TextStyle(
-                      fontWeight: FontWeight.w700, fontSize: 12, color: Bk.muted)),
-              const SizedBox(height: 4),
+              const Text('You asked', style: BkType.labelSm),
+              const SizedBox(height: BkSpace.xxs),
+              // Quoted verbatim so the user can see EXACTLY what was parsed.
+              Text('\u201C${f.text}\u201D', style: BkType.body),
+            ],
+          ),
+        );
+
+      case 'intent':
+        // Jargon out, plain words in: an "ACTION" is something that needs a
+        // confirmation; a "QUERY" is a read-only question.
+        final isAction = f.text == 'ACTION';
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: BkBadge(
+              label: isAction ? 'Needs your confirmation' : 'Read-only answer',
+              tone: isAction ? BkTone.brand : BkTone.neutral,
+              icon: isAction
+                  ? Icons.lock_outline_rounded
+                  : Icons.search_rounded,
+            ),
+          ),
+        );
+
+      case 'plan':
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(f.text, style: BkType.labelSm),
+              BkSpace.gapSm,
               for (var i = 0; i < f.planLines.length; i++)
                 Padding(
-                  padding: const EdgeInsets.only(top: 2, left: 4),
+                  padding: const EdgeInsets.only(bottom: BkSpace.sm),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('${i + 1}. ',
-                          style: const TextStyle(fontSize: 12, color: Bk.muted)),
-                      Expanded(
-                        child: Text(f.planLines[i],
-                            style: const TextStyle(fontSize: 12)),
+                      SizedBox(
+                        width: 22,
+                        child: Text('${i + 1}.', style: BkType.amountSm),
                       ),
-                      const Text('awaiting confirm',
-                          style: TextStyle(fontSize: 10, color: Bk.muted)),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(f.planLines[i], style: BkType.body),
+                            const SizedBox(height: BkSpace.xs),
+                            const BkBadge(
+                              label: 'Awaiting your confirmation',
+                              tone: BkTone.warn,
+                            ),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
                 ),
             ],
           ),
         );
+
       case 'resolved':
+        // Anti-spoofing: the name the user typed next to the address it really
+        // resolved to, in tabular mono so it can be compared character by
+        // character.
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Text(f.text,
-              style: const TextStyle(
-                  fontSize: 12, fontFamily: 'monospace', color: Bk.muted)),
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(top: BkSpace.xxs),
+                child: Icon(Icons.alternate_email_rounded,
+                    size: 14, color: Bk.textTertiary),
+              ),
+              BkSpace.hSm,
+              Expanded(child: SelectableText(f.text, style: BkType.mono)),
+            ],
+          ),
         );
+
       case 'outcome':
-        final color = f.status == 'committed'
-            ? Bk.good
+        final tone = f.status == 'committed'
+            ? BkTone.good
             : f.status == 'error'
-                ? Bk.bad
-                : Bk.muted;
+                ? BkTone.bad
+                : BkTone.neutral;
+        final icon = f.status == 'committed'
+            ? Icons.check_circle_outline_rounded
+            : f.status == 'error'
+                ? Icons.block_rounded
+                : Icons.do_not_disturb_on_outlined;
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Text(f.text,
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color)),
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: BkSpace.xxs),
+                child: Icon(icon, size: 16, color: _toneFg(tone)),
+              ),
+              BkSpace.hSm,
+              Expanded(
+                child: Text(
+                  f.text,
+                  style: BkType.body.copyWith(
+                      fontWeight: FontWeight.w600, color: _toneFg(tone)),
+                ),
+              ),
+            ],
+          ),
         );
+
       case 'error':
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Text(f.text, style: const TextStyle(fontSize: 12, color: Bk.bad)),
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(top: BkSpace.xxs),
+                child: Icon(Icons.error_outline_rounded,
+                    size: 16, color: Bk.statusBad),
+              ),
+              BkSpace.hSm,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(f.text,
+                        style:
+                            BkType.body.copyWith(color: Bk.statusBad)),
+                    const SizedBox(height: BkSpace.xxs),
+                    const Text('Nothing was signed. Rephrase the command and '
+                        'run it again.', style: BkType.caption),
+                  ],
+                ),
+              ),
+            ],
+          ),
         );
+
       case 'answer':
       default:
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Text(f.text, style: const TextStyle(fontSize: 13)),
+          padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+          child: SelectableText(f.text, style: BkType.body),
         );
     }
   }
+
+  static Color _toneFg(BkTone t) => switch (t) {
+        BkTone.good => Bk.statusGood,
+        BkTone.bad => Bk.statusBad,
+        BkTone.warn => Bk.statusWarn,
+        BkTone.info => Bk.statusInfo,
+        BkTone.brand => Bk.brand,
+        BkTone.neutral => Bk.textSecondary,
+      };
 }

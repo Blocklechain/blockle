@@ -7,6 +7,8 @@ import '../services/chain.dart';
 import '../services/open_url.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/tokens.dart';
 
 /// Transaction queue — submitted BLOCK txs sit here with a live status until a
 /// block includes them. Status comes from the explorer's /tx read (normalised
@@ -15,8 +17,10 @@ import '../theme.dart';
 /// honestly (after a short grace period for propagation) instead of spinning
 /// as "pending" forever. Entries can be removed; the list auto-refreshes.
 ///
-/// A second tab, History, lists the address's on-chain transactions from the
-/// explorer (`/address/<addr>` history: {txid, height, time, kind, net}).
+/// A second view, History, lists the address's on-chain transactions from the
+/// explorer (`/address/<addr>` history: {txid, height, time, kind, net}). The
+/// two views are the same content at different ages, so they sit behind one
+/// segmented control rather than a tab bar.
 class QueueScreen extends StatefulWidget {
   const QueueScreen({super.key});
   @override
@@ -50,6 +54,9 @@ class _QueueScreenState extends State<QueueScreen> {
   List<Map<String, dynamic>> _history = [];
   bool _historyLoading = true;
   String? _historyAddr;
+
+  /// Which of the two views is showing. false = Queue, true = History.
+  bool _showHistory = false;
 
   @override
   void initState() {
@@ -98,86 +105,79 @@ class _QueueScreenState extends State<QueueScreen> {
     setState(() => _refreshing = false);
   }
 
+  Future<void> _refreshBoth() async {
+    await Future.wait([_refresh(), _loadHistory()]);
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final pending = app.pending;
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Transactions'),
-          actions: [
-            IconButton(
-              onPressed: _refreshing
-                  ? null
-                  : () {
-                      _refresh();
-                      _loadHistory();
-                    },
-              icon: _refreshing
-                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.refresh),
-            ),
-          ],
-          bottom: const TabBar(tabs: [Tab(text: 'Queue'), Tab(text: 'History')]),
+    final waiting = pending
+        .where((p) => (_status[p['txid']] ?? TxQueueStatus.pending) ==
+            TxQueueStatus.pending)
+        .length;
+
+    return BkScaffold(
+      title: 'Transactions',
+      subtitle: _showHistory
+          ? 'Everything this address has done on-chain.'
+          : 'What you have submitted and what is still waiting for a block.',
+      actions: [
+        BkIconButton(
+          icon: Icons.refresh_rounded,
+          tooltip: 'Refresh now',
+          onPressed: _refreshing ? null : _refreshBoth,
         ),
-        body: TabBarView(
-          children: [
-            ListView(
-              padding: const EdgeInsets.all(20),
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Bk.surface2,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Bk.border),
-                  ),
-                  child: const Text(
-                    'A submitted transaction stays pending until a block includes it. '
-                    'Swipe an entry away to remove it from this list.',
-                    style: TextStyle(color: Bk.muted, fontSize: 13),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                if (pending.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Text('No recent transactions.',
-                        textAlign: TextAlign.center, style: TextStyle(color: Bk.muted)),
-                  ),
-                ...pending.map((p) => _row(app, p)),
-              ],
-            ),
-            RefreshIndicator(
-              color: Bk.accent,
-              backgroundColor: Bk.surface,
-              onRefresh: _loadHistory,
-              child: _historyLoading
-                  ? const Center(child: CircularProgressIndicator())
-                  : ListView(
-                      padding: const EdgeInsets.all(20),
-                      children: [
-                        if (_historyAddr == null || _historyAddr!.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 24),
-                            child: Text('No wallet address yet.',
-                                textAlign: TextAlign.center, style: TextStyle(color: Bk.muted)),
-                          )
-                        else if (_history.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 24),
-                            child: Text('No on-chain transactions for this address yet.',
-                                textAlign: TextAlign.center, style: TextStyle(color: Bk.muted)),
-                          ),
-                        ..._history.map(historyRow),
-                      ],
-                    ),
-            ),
-          ],
-        ),
+      ],
+      scrollable: true,
+      onRefresh: _refreshBoth,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkSegmented<bool>(
+            value: _showHistory,
+            onChanged: (v) => setState(() => _showHistory = v),
+            segments: [
+              BkSegment(
+                value: false,
+                label: waiting > 0 ? 'Waiting · $waiting' : 'Waiting',
+              ),
+              const BkSegment(value: true, label: 'History'),
+            ],
+          ),
+          BkSpace.gapLg,
+          if (_showHistory) _historyView() else _queueView(app, pending),
+        ],
       ),
+    );
+  }
+
+  // ---- queue ---------------------------------------------------------------
+
+  Widget _queueView(AppState app, List<Map<String, dynamic>> pending) {
+    if (pending.isEmpty) {
+      return BkEmptyState(
+        icon: Icons.schedule_rounded,
+        headline: 'Nothing waiting',
+        body: 'Transactions you submit from this wallet appear here until a '
+            'block includes them — usually about ten minutes.',
+        actionLabel: 'See your history',
+        onAction: () => setState(() => _showHistory = true),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const BkNotice(
+          tone: BkTone.info,
+          icon: Icons.info_outline_rounded,
+          message: 'A submitted transaction stays pending until a block '
+              'includes it. Swipe an entry left to stop tracking it.',
+        ),
+        BkSpace.gapLg,
+        for (final p in pending) _row(app, p),
+      ],
     );
   }
 
@@ -185,96 +185,171 @@ class _QueueScreenState extends State<QueueScreen> {
     final txid = p['txid'] as String;
     final st = _status[txid] ?? TxQueueStatus.pending;
     final confN = _confs[txid];
-    final Color color;
-    final String label;
-    switch (st) {
-      case TxQueueStatus.confirmed:
-        color = Bk.good;
-        label = confN != null ? 'confirmed · $confN' : 'confirmed';
-        break;
-      case TxQueueStatus.notFound:
-        color = Bk.bad;
-        label = 'not found';
-        break;
-      case TxQueueStatus.pending:
-        color = const Color(0xFFF2B04A);
-        label = 'pending…';
-        break;
-    }
-    return Dismissible(
-      key: ValueKey('q:$txid'),
-      direction: DismissDirection.endToStart,
-      onDismissed: (_) => app.removePending(txid),
-      background: Container(
-        alignment: Alignment.centerRight,
-        padding: const EdgeInsets.only(right: 18),
-        margin: const EdgeInsets.only(bottom: 10),
-        decoration: BoxDecoration(
-          color: Bk.bad.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(12),
+
+    final (BkTone tone, String label) = switch (st) {
+      TxQueueStatus.confirmed => (
+          BkTone.good,
+          confN != null ? 'Confirmed · $confN' : 'Confirmed'
         ),
-        child: const Icon(Icons.delete_outline, color: Bk.bad),
-      ),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: Bk.surface,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Bk.border),
+      TxQueueStatus.notFound => (BkTone.bad, 'Not found'),
+      TxQueueStatus.pending => (BkTone.warn, 'Pending'),
+    };
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: BkSpace.md),
+      child: Dismissible(
+        key: ValueKey('q:$txid'),
+        direction: DismissDirection.endToStart,
+        // Removing a pending entry means losing the only place this wallet
+        // tracks it, so that one asks first. A settled entry just goes.
+        confirmDismiss: (_) async {
+          if (st != TxQueueStatus.pending) return true;
+          return bkConfirmDestructive(
+            context,
+            title: 'Stop tracking this transaction?',
+            message: 'It is still waiting for a block. Removing it only clears '
+                'it from this list — the transaction itself is unaffected and '
+                'will still confirm.',
+            confirmLabel: 'Stop tracking',
+            cancelLabel: 'Keep tracking',
+          );
+        },
+        onDismissed: (_) => app.removePending(txid),
+        background: DecoratedBox(
+          decoration: BoxDecoration(
+            color: Bk.statusBadWash,
+            borderRadius: BkRadius.brLg,
+            border: Border.all(color: Bk.statusBad),
+          ),
+          child: const Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: EdgeInsets.only(right: BkSpace.lg),
+              child: Icon(Icons.delete_outline_rounded, color: Bk.statusBad),
+            ),
+          ),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(p['kind']?.toString() ?? 'Transaction',
-                          style: const TextStyle(fontWeight: FontWeight.w700)),
-                      const SizedBox(height: 2),
-                      Row(mainAxisSize: MainAxisSize.min, children: [
-                        Flexible(
-                          child: GestureDetector(
-                            onTap: () => Clipboard.setData(ClipboardData(text: txid)),
-                            child: Text('${txid.length > 24 ? txid.substring(0, 24) : txid}…',
-                                style: kMono.copyWith(fontSize: 11, color: Bk.muted)),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        GestureDetector(
-                          onTap: () => openExternal('https://blockle.org/tx/$txid'),
-                          child: const Icon(Icons.open_in_new_rounded, size: 14, color: Bk.accent2),
-                        ),
-                      ]),
-                    ],
+        child: BkCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Text(
+                      p['kind']?.toString() ?? 'Transaction',
+                      style: BkType.titleSm,
+                    ),
                   ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(999),
+                  BkSpace.hMd,
+                  BkBadge(
+                    label: label,
+                    tone: tone,
+                    dot: st == TxQueueStatus.pending,
                   ),
-                  child: Text(label,
-                      style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600)),
+                ],
+              ),
+              BkSpace.gapSm,
+              _TxIdRow(txid: txid),
+              if (st == TxQueueStatus.notFound) ...[
+                BkSpace.gapMd,
+                const BkNotice(
+                  tone: BkTone.bad,
+                  iconName: 'warning',
+                  message: 'The node does not know this transaction — it never '
+                      'entered the mempool, so nothing was sent. Your coins '
+                      'were not spent and you can safely try again.',
                 ),
               ],
-            ),
-            if (st == TxQueueStatus.notFound) ...[
-              const SizedBox(height: 8),
-              const Text(
-                'The node does not know this transaction — it was never accepted into '
-                'the mempool (or was dropped), so nothing was sent. Your coins were not '
-                'spent; you can try again.',
-                style: TextStyle(color: Bk.muted, fontSize: 12),
-              ),
             ],
-          ],
+          ),
         ),
       ),
+    );
+  }
+
+  // ---- history -------------------------------------------------------------
+
+  Widget _historyView() {
+    if (_historyLoading) {
+      return BkCard(
+        padding: const EdgeInsets.symmetric(vertical: BkSpace.sm),
+        child: SizedBox(
+            width: double.infinity, child: BkSkeleton.tiles(count: 4)),
+      );
+    }
+    if (_historyAddr == null || _historyAddr!.isEmpty) {
+      return BkEmptyState(
+        icon: Icons.account_balance_wallet_outlined,
+        headline: 'No wallet address yet',
+        body: 'Create or restore a wallet and its on-chain history will show '
+            'up here.',
+        actionLabel: 'Go back',
+        onAction: () => Navigator.of(context).maybePop(),
+      );
+    }
+    if (_history.isEmpty) {
+      return BkEmptyState(
+        icon: Icons.history_rounded,
+        headline: 'No on-chain history yet',
+        body: 'Nothing has arrived at or left this address. Once a transfer '
+            'confirms it will be listed here.',
+        actionLabel: 'Check again',
+        onAction: _loadHistory,
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [for (final t in _history) historyRow(t)],
+    );
+  }
+}
+
+/// A txid with the only two things anyone wants from one: copy it, or open it
+/// in the explorer. Both ends are shown so it can be matched by eye, and both
+/// actions are full 44pt targets.
+class _TxIdRow extends StatelessWidget {
+  const _TxIdRow({required this.txid});
+
+  final String txid;
+
+  @override
+  Widget build(BuildContext context) {
+    final short = txid.length > 20
+        ? '${txid.substring(0, 10)}…${txid.substring(txid.length - 6)}'
+        : txid;
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            short,
+            style: BkType.mono.copyWith(color: Bk.textSecondary),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        BkIconButton(
+          icon: Icons.copy_rounded,
+          tooltip: 'Copy the transaction ID',
+          color: Bk.textSecondary,
+          onPressed: txid.isEmpty
+              ? null
+              : () {
+                  Clipboard.setData(ClipboardData(text: txid));
+                  bkSnack(context, 'Transaction ID copied',
+                      tone: BkTone.good);
+                },
+        ),
+        BkIconButton(
+          icon: Icons.open_in_new_rounded,
+          tooltip: 'View on the explorer',
+          color: Bk.brandAlt,
+          onPressed: txid.isEmpty
+              ? null
+              : () => openExternal('https://blockle.org/tx/$txid'),
+        ),
+      ],
     );
   }
 }
@@ -315,53 +390,59 @@ String _historyWhen(Map<String, dynamic> t) {
 }
 
 /// One on-chain history row (explorer `/address/<addr>` history item).
+///
+/// BLOCK only — never a fiat equivalent, derived or otherwise.
 Widget historyRow(Map<String, dynamic> t) {
   final txid = (t['txid'] ?? '').toString();
   final net = (t['net'] as num?) ?? 0;
   final inc = net > 0;
-  final color = inc ? Bk.good : (net < 0 ? Bk.text : Bk.muted);
-  return Container(
-    margin: const EdgeInsets.only(bottom: 10),
-    padding: const EdgeInsets.all(14),
-    decoration: BoxDecoration(
-      color: Bk.surface,
-      borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: Bk.border),
-    ),
-    child: Row(
-      children: [
-        Icon(inc ? Icons.south_west : Icons.north_east, size: 18, color: inc ? Bk.good : Bk.muted),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
+  return Padding(
+    padding: const EdgeInsets.only(bottom: BkSpace.md),
+    child: BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(historyKindLabel(t), style: const TextStyle(fontWeight: FontWeight.w700)),
-              const SizedBox(height: 2),
-              Text(_historyWhen(t), style: const TextStyle(color: Bk.muted, fontSize: 12)),
-              const SizedBox(height: 2),
-              Row(mainAxisSize: MainAxisSize.min, children: [
-                Flexible(
-                  child: GestureDetector(
-                    onTap: () => Clipboard.setData(ClipboardData(text: txid)),
-                    child: Text(txid.isNotEmpty ? '${txid.substring(0, txid.length.clamp(0, 24))}…' : '',
-                        style: kMono.copyWith(fontSize: 11, color: Bk.muted)),
-                  ),
+              BkIconBadge(
+                icon: inc
+                    ? Icons.south_west_rounded
+                    : Icons.north_east_rounded,
+                color: inc ? Bk.statusGood : Bk.textSecondary,
+                fill: inc ? Bk.statusGoodWash : Bk.bgRaised2,
+              ),
+              BkSpace.hMd,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(historyKindLabel(t), style: BkType.titleSm),
+                    const SizedBox(height: BkSpace.xxs),
+                    Text(_historyWhen(t), style: BkType.caption),
+                  ],
                 ),
-                if (txid.isNotEmpty) ...[
-                  const SizedBox(width: 6),
-                  GestureDetector(
-                    onTap: () => openExternal('https://blockle.org/tx/$txid'),
-                    child: const Icon(Icons.open_in_new_rounded, size: 14, color: Bk.accent2),
-                  ),
-                ],
-              ]),
+              ),
+              BkSpace.hMd,
+              // No label: the row title above it already says Received /
+              // Sent, and the sign + colour carry the direction.
+              BkAmount(
+                amount: Chain.fmt(net.abs()),
+                symbol: 'BLOCK',
+                chain: 'block',
+                sign: net == 0 ? null : (inc ? 1 : -1),
+                alignEnd: true,
+              ),
             ],
           ),
-        ),
-        Text(historyAmountLabel(t),
-            style: TextStyle(color: color, fontWeight: FontWeight.w600, fontSize: 13)),
-      ],
+          if (txid.isNotEmpty) ...[
+            BkSpace.gapSm,
+            const BkDivider(),
+            BkSpace.gapSm,
+            _TxIdRow(txid: txid),
+          ],
+        ],
+      ),
     ),
   );
 }

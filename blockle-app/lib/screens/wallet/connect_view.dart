@@ -1,17 +1,22 @@
 // connect_view.dart — the CONNECT surface (docs/design/wallet "CONNECT").
-// WalletConnect v2 sessions list + paste-URI connect, plus the proposal review
+// WalletConnect v2 sessions list + paste-link connect, plus the proposal review
 // sheet. Every dApp signing request is gated through the SHARED security confirm
 // sheet (wired in WalletController.wcRequestCtx) — a DANGER forces the explicit
-// confirm and nothing auto-signs. The paste-URI path validates through the real
+// confirm and nothing auto-signs. The paste path validates through the real
 // WC core (rejects v1 / malformed). Read-only; the core holds no keys.
+//
+// Presentation is built on lib/ui/components.dart: the link goes in a labelled
+// field with Paste built in, "Connect" sits in a sticky footer within thumb
+// reach, a bad link reports the problem AND the fix on the field itself, and
+// disconnecting is confirmed rather than firing from a bare ✕.
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../state/wallet_controller.dart';
-import '../bots/bots_tokens.dart';
-import 'wallet_widgets.dart';
+import '../../theme.dart';
+import '../../ui/components.dart';
+import '../../ui/tokens.dart';
 
 class ConnectView extends StatefulWidget {
   const ConnectView({super.key});
@@ -24,6 +29,7 @@ class _ConnectViewState extends State<ConnectView> {
   late Future<List<Map<String, dynamic>>> _future;
   String? _error;
   String? _ok;
+  bool _busy = false;
 
   @override
   void initState() {
@@ -48,276 +54,396 @@ class _ConnectViewState extends State<ConnectView> {
       _ok = null;
     });
     if (uri.isEmpty) {
-      setState(() => _error = 'Paste a WalletConnect URI (wc:…@2).');
+      setState(() => _error =
+          'Paste the WalletConnect link first — it starts with "wc:" and ends '
+          'in "@2".');
       return;
     }
+    setState(() => _busy = true);
     try {
       await context.read<WalletController>().pairUri(uri);
+      if (!mounted) return;
       setState(() {
-        _ok = 'Pairing accepted — approve the dApp’s session proposal when it arrives.';
+        _ok = 'Pairing accepted — approve the dApp’s session request when it '
+            'arrives.';
         _uri.clear();
       });
     } catch (e) {
-      setState(() => _error = '$e'.replaceFirst('Invalid argument(s): ', ''));
+      if (!mounted) return;
+      setState(() => _error =
+          '${'$e'.replaceFirst('Invalid argument(s): ', '')} — copy a fresh '
+          'link from the dApp and paste it again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final t = BotTheme.of(context);
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 90),
+    return Column(
       children: [
-        const SectionHead(title: 'Connected dApps', count: 'WalletConnect'),
-        WCard(
-          child: Column(children: [
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(children: [
-                Row(children: [
-                  Expanded(
-                    child: Container(
-                      height: 44,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      decoration: BoxDecoration(
-                        color: t.elevated,
-                        border: Border.all(color: t.line),
-                        borderRadius: BorderRadius.circular(BotTokens.radiusSm),
-                      ),
-                      child: Row(children: [
-                        Icon(Icons.qr_code_2, size: 16, color: t.inkFaint),
-                        const SizedBox(width: 9),
-                        Expanded(
-                          child: TextField(
-                            controller: _uri,
-                            style: TextStyle(
-                                color: t.ink, fontFamily: kMonoFamily, fontSize: 13),
-                            decoration: InputDecoration(
-                              isCollapsed: true,
-                              border: InputBorder.none,
-                              hintText: 'Paste a WalletConnect URI (wc:…@2)',
-                              hintStyle: TextStyle(color: t.inkFaint, fontSize: 13),
-                            ),
-                            onSubmitted: (_) => _connect(),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Paste',
-                          icon: Icon(Icons.content_paste, size: 16, color: t.inkMuted),
-                          onPressed: () async {
-                            final d = await Clipboard.getData('text/plain');
-                            if (d?.text != null) _uri.text = d!.text!.trim();
-                          },
-                        ),
-                      ]),
-                    ),
-                  ),
-                  const SizedBox(width: 9),
-                  FilledButton(
-                    style: FilledButton.styleFrom(
-                        backgroundColor: t.accent,
-                        foregroundColor: Colors.white,
-                        minimumSize: const Size(0, 44)),
-                    onPressed: _connect,
-                    child: const Text('Connect'),
-                  ),
-                ]),
-                if (_error != null) ...[
-                  const SizedBox(height: 10),
-                  Row(children: [
-                    Icon(Icons.error_outline, size: 15, color: t.loss),
-                    const SizedBox(width: 8),
-                    Expanded(child: Text(_error!, style: TextStyle(color: t.loss, fontSize: 12.5))),
-                  ]),
-                ],
-                if (_ok != null) ...[
-                  const SizedBox(height: 10),
-                  Row(children: [
-                    Icon(Icons.check_circle_outline, size: 15, color: t.gain),
-                    const SizedBox(width: 8),
-                    Expanded(child: Text(_ok!, style: TextStyle(color: t.gain, fontSize: 12.5))),
-                  ]),
-                ],
-              ]),
-            ),
-            FutureBuilder<List<Map<String, dynamic>>>(
-              future: _future,
-              builder: (context, snap) {
-                final sessions = snap.data ?? const [];
-                if (snap.connectionState != ConnectionState.done) {
-                  return Padding(
-                    padding: const EdgeInsets.all(18),
-                    child: Center(child: CircularProgressIndicator(color: t.accent)),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(
+                BkSpace.page, BkSpace.md, BkSpace.page, BkSpace.lg),
+            children: [
+              const BkSectionHeader(
+                title: 'Connect a dApp',
+                subtitle: 'Choose “WalletConnect” on the site, then paste the '
+                    'link it shows you.',
+                padding: EdgeInsets.only(bottom: BkSpace.md),
+              ),
+              BkField(
+                label: 'WalletConnect link',
+                controller: _uri,
+                mono: true,
+                showPaste: true,
+                enabled: !_busy,
+                hintText: 'wc:…@2',
+                errorText: _error,
+                helper: 'Nothing is signed by connecting — every later request '
+                    'still needs your approval.',
+                textInputAction: TextInputAction.go,
+                onSubmitted: (_) => _connect(),
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+              ),
+              if (_ok != null) ...[
+                BkSpace.gapMd,
+                BkNotice(
+                  message: _ok!,
+                  tone: BkTone.good,
+                  icon: Icons.check_circle_outline_rounded,
+                  onDismiss: () => setState(() => _ok = null),
+                ),
+              ],
+              BkSpace.gapXl,
+              const BkSectionHeader(
+                title: 'Connected dApps',
+                padding: EdgeInsets.only(bottom: BkSpace.sm),
+              ),
+              FutureBuilder<List<Map<String, dynamic>>>(
+                future: _future,
+                builder: (context, snap) {
+                  if (snap.hasError) {
+                    return BkErrorBanner(
+                      message: "Couldn't list your connections",
+                      fix: 'Try again — your existing sessions are unaffected.',
+                      detail: '${snap.error}',
+                      onRetry: () async => _reload(),
+                    );
+                  }
+                  if (snap.connectionState != ConnectionState.done) {
+                    return BkCard(
+                      padding: EdgeInsets.zero,
+                      child: BkSkeleton.tiles(count: 2),
+                    );
+                  }
+                  final sessions = snap.data ?? const [];
+                  if (sessions.isEmpty) {
+                    return const BkEmptyState(
+                      headline: 'Nothing connected',
+                      body: 'Sites you connect appear here, with a way to cut '
+                          'them off at any time.',
+                      iconName: 'link',
+                    );
+                  }
+                  return BkTileGroup(
+                    children: [
+                      for (final s in sessions) _sessionRow(s),
+                    ],
                   );
-                }
-                if (sessions.isEmpty) {
-                  return Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(border: Border(top: BorderSide(color: t.lineSoft))),
-                    child: Center(
-                      child: Text('No connected dApps yet.',
-                          style: TextStyle(color: t.inkMuted, fontSize: 13)),
-                    ),
-                  );
-                }
-                return Column(children: [
-                  for (var i = 0; i < sessions.length; i++) _sessionRow(t, sessions[i]),
-                ]);
-              },
-            ),
-          ]),
+                },
+              ),
+              BkSpace.gapXl,
+              const BkNotice(
+                message: 'dApps are untrusted. Every signing request needs '
+                    'your explicit approval and runs the security check first '
+                    '— nothing auto-signs.',
+                tone: BkTone.neutral,
+                iconName: 'shield',
+              ),
+            ],
+          ),
         ),
-        const SizedBox(height: 12),
-        _footnote(t,
-            'dApps are untrusted — every signing request needs your explicit approval and runs the security check. Nothing auto-signs.'),
+        BkFooterBar(
+          child: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _uri,
+            builder: (_, v, __) => BkButton.primary(
+              label: 'Connect',
+              icon: Icons.link_rounded,
+              loading: _busy,
+              onPressed: v.text.trim().isEmpty ? null : _connect,
+              disabledReason: 'Paste a WalletConnect link first.',
+            ),
+          ),
+        ),
       ],
     );
   }
 
-  Widget _sessionRow(BotTokens t, Map<String, dynamic> s) {
+  Widget _sessionRow(Map<String, dynamic> s) {
     final dapp = (s['dapp'] as Map?)?.cast<String, dynamic>() ?? const {};
-    final namespaces = (s['namespaces'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final name = '${dapp['name'] ?? 'Unknown dApp'}';
+    final url = '${dapp['url'] ?? ''}';
+    final methods = _methodsOf(s);
+
+    return BkTile(
+      leading: const BkIconBadge(iconName: 'globe', icon: Icons.language_rounded),
+      title: name,
+      subtitle: url.isNotEmpty
+          ? url
+          : 'No website given — treat this connection with extra care.',
+      trailing: BkIconButton(
+        icon: Icons.link_off_rounded,
+        tooltip: 'Disconnect $name',
+        destructive: true,
+        onPressed: () => _disconnect(s, name),
+      ),
+      onTap: () => _showPermissions(name, url, methods),
+    );
+  }
+
+  List<String> _methodsOf(Map<String, dynamic> s) {
+    final namespaces = (s['namespaces'] as Map?)?.cast<String, dynamic>() ??
+        const <String, dynamic>{};
     final methods = <String>{};
     for (final ns in namespaces.values) {
       for (final m in ((ns as Map)['methods'] as List? ?? const [])) {
         methods.add('$m');
       }
     }
-    final name = '${dapp['name'] ?? 'Unknown dApp'}';
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
-      decoration: BoxDecoration(border: Border(top: BorderSide(color: t.lineSoft))),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Container(
-          width: 38,
-          height: 38,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: t.elevated,
-            border: Border.all(color: t.line),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Icon(Icons.language, size: 18, color: t.inkMuted),
+    return methods.toList()..sort();
+  }
+
+  /// RPC method names are developer jargon; say what they let the site ask for.
+  List<String> _plainPermissions(List<String> methods) {
+    final out = <String>[];
+    final lower = methods.map((m) => m.toLowerCase()).toList();
+    if (lower.any((m) => m.contains('sendtransaction') ||
+        m.contains('signtransaction') ||
+        m.contains('signandsend'))) {
+      out.add('Ask you to approve transactions');
+    }
+    if (lower.any((m) => m.contains('sign') && !m.contains('transaction'))) {
+      out.add('Ask you to sign messages');
+    }
+    if (lower.any((m) => m.contains('chain') || m.contains('accounts'))) {
+      out.add('See your addresses and the networks you use');
+    }
+    if (out.isEmpty && methods.isNotEmpty) {
+      out.add('Send requests you will have to approve one by one');
+    }
+    return out;
+  }
+
+  Future<void> _showPermissions(
+      String name, String url, List<String> methods) async {
+    final plain = _plainPermissions(methods);
+    await bkShowSheet<void>(
+      context,
+      title: name,
+      subtitle: url.isNotEmpty ? url : 'No website given',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (plain.isEmpty)
+            const Text(
+              'This connection has not requested any capability yet.',
+              style: BkType.bodySm,
+            )
+          else ...[
+            const Text('While connected, this site can:', style: BkType.bodySm),
+            BkSpace.gapMd,
+            for (final p in plain)
+              Padding(
+                padding: const EdgeInsets.only(bottom: BkSpace.sm),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(top: BkSpace.xs),
+                      child: Icon(Icons.circle, size: 5, color: Bk.textTertiary),
+                    ),
+                    BkSpace.hSm,
+                    Expanded(child: Text(p, style: BkType.body)),
+                  ],
+                ),
+              ),
+          ],
+          if (methods.isNotEmpty) ...[
+            BkSpace.gapLg,
+            BkCard(
+              tone: BkCardTone.sunken,
+              padding: const EdgeInsets.all(BkSpace.md),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Requested methods', style: BkType.labelSm),
+                  BkSpace.gapSm,
+                  Wrap(
+                    spacing: BkSpace.sm,
+                    runSpacing: BkSpace.sm,
+                    children: [
+                      for (final m in methods) BkBadge(label: m),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+          BkSpace.gapSm,
+        ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.secondary(
+          label: 'Done',
+          onPressed: () => Navigator.of(sheetCtx).pop(),
         ),
-        const SizedBox(width: 13),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(name, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.ink)),
-            if (dapp['url'] != null)
-              Text('${dapp['url']}', style: TextStyle(fontSize: 12, color: t.inkMuted)),
-            if (methods.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Wrap(spacing: 6, runSpacing: 6, children: [
-                for (final m in methods.take(4)) WTag(m, mono: true, color: t.inkMuted),
-              ]),
-            ],
-          ]),
-        ),
-        IconButton(
-          tooltip: 'Disconnect',
-          icon: Icon(Icons.close, size: 16, color: t.inkMuted),
-          onPressed: () async {
-            await context.read<WalletController>().disconnectSession('${s['topic']}');
-            _reload();
-          },
-        ),
-      ]),
+      ),
     );
   }
 
-  Widget _footnote(BotTokens t, String text) => Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.info_outline, size: 14, color: t.inkFaint),
-          const SizedBox(width: 8),
-          Expanded(
-              child: Text(text, style: TextStyle(fontSize: 12, color: t.inkFaint, height: 1.4))),
-        ],
-      );
+  Future<void> _disconnect(Map<String, dynamic> s, String name) async {
+    final ok = await bkConfirmDestructive(
+      context,
+      title: 'Disconnect $name?',
+      message: 'The site loses access to your addresses straight away.',
+      consequence: 'Anything in progress on that site will stop working until '
+          'you connect again.',
+      confirmLabel: 'Disconnect',
+      cancelLabel: 'Stay connected',
+      iconName: 'plug',
+    );
+    if (!ok || !mounted) return;
+    try {
+      await context
+          .read<WalletController>()
+          .disconnectSession('${s['topic']}');
+      if (!mounted) return;
+      bkSnack(context, 'Disconnected $name', tone: BkTone.good);
+    } catch (e) {
+      if (!mounted) return;
+      bkSnack(context, "Couldn't disconnect $name",
+          tone: BkTone.bad, fix: '$e');
+    }
+    _reload();
+  }
 }
 
 /// Present the WalletConnect proposal review sheet (CLAIMED metadata + the
 /// requested chains/methods + any warnings). Returns true iff the user approves
 /// the session. Driven by the WC core's reviewProposal — surfaced, never trusted.
 /// The relay integration calls this on an incoming session proposal.
-Future<bool> showWcProposalReview(BuildContext context, Map<String, dynamic> review) async {
-  final t = BotTheme.of(context);
+Future<bool> showWcProposalReview(
+    BuildContext context, Map<String, dynamic> review) async {
   final dapp = (review['dapp'] as Map?)?.cast<String, dynamic>() ?? const {};
   final chains = (review['chains'] as List?)?.map((e) => '$e').toList() ?? const [];
   final methods = (review['methods'] as List?)?.map((e) => '$e').toList() ?? const [];
   final warnings = (review['warnings'] as List?) ?? const [];
-  final res = await showModalBottomSheet<bool>(
-    context: context,
-    backgroundColor: Colors.transparent,
-    isScrollControlled: true,
-    builder: (ctx) => BotTheme(
-      tokens: t,
-      child: Container(
-        decoration: BoxDecoration(
-          color: t.surface,
-          border: Border.all(color: t.line),
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-        ),
-        child: SafeArea(
-          top: false,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
-            child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Connection request',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.ink)),
-                  const SizedBox(height: 6),
-                  Text('${dapp['name'] ?? 'Unknown dApp'}${dapp['url'] != null ? ' · ${dapp['url']}' : ''}',
-                      style: TextStyle(fontSize: 13, color: t.inkMuted)),
-                  const SizedBox(height: 14),
-                  Text('Requested chains',
-                      style: TextStyle(fontSize: 12, color: t.inkFaint)),
-                  const SizedBox(height: 6),
-                  Wrap(spacing: 6, runSpacing: 6, children: [
-                    for (final c in chains) WTag(c, mono: true, color: t.inkMuted),
-                  ]),
-                  const SizedBox(height: 12),
-                  Text('Requested methods', style: TextStyle(fontSize: 12, color: t.inkFaint)),
-                  const SizedBox(height: 6),
-                  Wrap(spacing: 6, runSpacing: 6, children: [
-                    for (final m in methods) WTag(m, mono: true, color: t.inkMuted),
-                  ]),
-                  for (final w in warnings)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        Icon(Icons.warning_amber_rounded, size: 16, color: t.warn),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                              w is Map ? '${w['message']}' : '$w',
-                              style: TextStyle(fontSize: 12.5, color: t.inkMuted)),
-                        ),
-                      ]),
-                    ),
-                  const SizedBox(height: 18),
-                  Row(children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () => Navigator.of(ctx).pop(false),
-                        child: const Text('Reject'),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: FilledButton(
-                        style: FilledButton.styleFrom(
-                            backgroundColor: t.accent, foregroundColor: Colors.white),
-                        onPressed: () => Navigator.of(ctx).pop(true),
-                        child: const Text('Approve'),
-                      ),
-                    ),
-                  ]),
-                ]),
+  final name = '${dapp['name'] ?? 'Unknown dApp'}';
+  final url = '${dapp['url'] ?? ''}';
+
+  final res = await bkShowSheet<bool>(
+    context,
+    title: 'Connection request',
+    showClose: false,
+    builder: (_) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        BkCard(
+          tone: BkCardTone.nested,
+          padding: const EdgeInsets.all(BkSpace.md),
+          radius: BkRadius.md,
+          child: Row(
+            children: [
+              const BkIconBadge(
+                  iconName: 'globe', icon: Icons.language_rounded, size: 34),
+              BkSpace.hMd,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('Wants to connect', style: BkType.labelSm),
+                    const SizedBox(height: BkSpace.xxs),
+                    Text(name,
+                        style: BkType.titleSm,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    if (url.isNotEmpty)
+                      Text(url,
+                          style: BkType.mono.copyWith(color: Bk.textTertiary),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
+        for (final w in warnings) ...[
+          BkSpace.gapMd,
+          BkNotice(
+            message: w is Map ? '${w['message']}' : '$w',
+            tone: BkTone.warn,
+            icon: Icons.warning_amber_rounded,
+          ),
+        ],
+        BkSpace.gapLg,
+        BkCard(
+          tone: BkCardTone.sunken,
+          padding: const EdgeInsets.all(BkSpace.md),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Networks it asked for', style: BkType.labelSm),
+              BkSpace.gapSm,
+              if (chains.isEmpty)
+                const Text('None listed', style: BkType.caption)
+              else
+                Wrap(
+                  spacing: BkSpace.sm,
+                  runSpacing: BkSpace.sm,
+                  children: [for (final c in chains) BkBadge(label: c)],
+                ),
+              BkSpace.gapLg,
+              const Text('What it will be able to ask for', style: BkType.labelSm),
+              BkSpace.gapSm,
+              if (methods.isEmpty)
+                const Text('None listed', style: BkType.caption)
+              else
+                Wrap(
+                  spacing: BkSpace.sm,
+                  runSpacing: BkSpace.sm,
+                  children: [for (final m in methods) BkBadge(label: m)],
+                ),
+            ],
+          ),
+        ),
+        BkSpace.gapMd,
+        const Text(
+          'Connecting shares your addresses. It does not move anything — each '
+          'request still goes through the security review.',
+          style: BkType.caption,
+        ),
+        BkSpace.gapSm,
+      ],
+    ),
+    actions: Builder(
+      builder: (sheetCtx) => Column(
+        children: [
+          BkButton.primary(
+            label: 'Approve',
+            onPressed: () => Navigator.of(sheetCtx).pop(true),
+          ),
+          BkSpace.gapSm,
+          // The SAFE option sits bottom-most, where the thumb rests.
+          BkButton.secondary(
+            label: 'Reject',
+            onPressed: () => Navigator.of(sheetCtx).pop(false),
+          ),
+        ],
       ),
     ),
   );

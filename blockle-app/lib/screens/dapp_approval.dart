@@ -11,11 +11,23 @@
 // and a Reject / Approve pair. On Approve it unlocks if needed, runs the
 // injected [onApprove] (which performs the connect/mint), and pops with the
 // approved resolve-body.
+//
+// PRESENTATION RULES THIS SCREEN OBEYS (it is a security decision, not a form):
+//   • WHAT / WHO / WHAT IT PERMITS are legible before anything else: the
+//     request kind is the page title, the requesting app is named on the first
+//     card, and the permissions are an explicit list — not prose.
+//   • The risky option is never the default and never under the thumb. "Not
+//     now" is the bottom-most button, where the thumb rests; Approve sits
+//     above it. Nothing is pre-selected and nothing auto-approves.
+//   • A mint moves funds, so it is announced as irreversible before the tap.
 
 import 'package:flutter/material.dart';
 
 import '../state/app_state.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/motion.dart';
+import '../ui/tokens.dart';
 
 class DappApprovalScreen extends StatefulWidget {
   const DappApprovalScreen({
@@ -44,6 +56,7 @@ class _DappApprovalScreenState extends State<DappApprovalScreen> {
   final _pw = TextEditingController();
   bool _busy = false;
   String? _error;
+  String? _errorFix;
 
   bool get _isMint => widget.kind == 'mint';
 
@@ -53,41 +66,55 @@ class _DappApprovalScreenState extends State<DappApprovalScreen> {
     super.dispose();
   }
 
+  void _fail(String message, String fix) {
+    setState(() {
+      _busy = false;
+      _error = message;
+      _errorFix = fix;
+    });
+    BkHaptics.failure();
+  }
+
   Future<void> _approve() async {
     setState(() {
       _busy = true;
       _error = null;
+      _errorFix = null;
     });
     try {
       // MINT signs an on-chain tx → the wallet MUST be unlocked. CONNECT only
       // needs the public address, but we still unlock if the user typed one.
       if (!widget.app.store.isUnlocked) {
         if (_pw.text.isEmpty) {
-          setState(() {
-            _busy = false;
-            _error = 'Enter your password to unlock the wallet.';
-          });
+          _fail('Your wallet is locked',
+              'Enter your wallet password above, then approve again.');
           return;
         }
         try {
           await widget.app.store.unlock(_pw.text);
           widget.app.refresh();
         } catch (_) {
-          setState(() {
-            _busy = false;
-            _error = 'Wrong password.';
-          });
+          _fail('That password did not unlock the wallet',
+              'Check for typos and try again. Nothing has been approved.');
           return;
         }
       }
       final body = await widget.onApprove();
-      if (mounted) Navigator.pop(context, body);
+      if (mounted) {
+        BkHaptics.success();
+        Navigator.pop(context, body);
+      }
     } catch (e) {
-      setState(() {
-        _busy = false;
-        _error = e.toString().replaceFirst('Exception: ', '');
-      });
+      _fail(
+        _isMint ? "The mint couldn't be completed" : "The connection failed",
+        'Nothing was approved. ${e.toString().replaceFirst('Exception: ', '')}',
+      );
     }
+  }
+
+  void _reject() {
+    if (_busy) return;
+    Navigator.pop(context, null);
   }
 
   @override
@@ -96,101 +123,252 @@ class _DappApprovalScreenState extends State<DappApprovalScreen> {
     // public address but offers inline unlock if the wallet is locked. Either
     // way the field appears exactly when the wallet is currently locked.
     final needsUnlock = !widget.app.store.isUnlocked;
-    final title = _isMint ? 'Mint request' : 'Connect request';
     final name = '${widget.payload['name'] ?? ''}'.trim();
     final cosmetic = '${widget.payload['cosmetic'] ?? ''}'.trim();
+    final address = widget.app.store.address;
 
-    return Scaffold(
-      appBar: AppBar(title: Text(title)),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: EdgeInsets.only(
-              left: 20,
-              right: 20,
-              top: 16,
-              bottom: MediaQuery.of(context).viewInsets.bottom + 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(_isMint ? Icons.auto_awesome : Icons.link, color: Bk.accent),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(widget.appName,
-                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+    return BkScaffold(
+      title: _isMint ? 'Mint request' : 'Connect request',
+      subtitle: _isMint
+          ? 'An app outside the wallet is asking you to sign an on-chain mint.'
+          : 'An app outside the wallet is asking for your BLOCK address.',
+      // The wallet must stay closed unless the user says otherwise, so backing
+      // out is a rejection — which is exactly what popping with null means.
+      leading: BkIconButton(
+        icon: Icons.close_rounded,
+        tooltip: 'Close without approving',
+        color: Bk.textSecondary,
+        onPressed: _reject,
+      ),
+      scrollable: true,
+      // ORDER IS DELIBERATE: the safe option is bottom-most, in the thumb zone.
+      // mainAxisSize.min matters: a sticky footer is laid out with a LOOSE
+      // height, so a default Column would stretch over the whole page.
+      footer: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BkButton.primary(
+            label: _isMint ? 'Approve and mint' : 'Approve connection',
+            loading: _busy,
+            onPressed: _busy ? null : _approve,
+          ),
+          BkSpace.gapSm,
+          BkButton.secondary(
+            label: 'Not now',
+            onPressed: _busy ? null : _reject,
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // WHO IS ASKING.
+          BkCard(
+            child: Row(
+              children: [
+                BkIconBadge(
+                  iconName: _isMint ? 'sparkle' : 'link',
+                  icon: _isMint ? Icons.auto_awesome_rounded : Icons.link_rounded,
+                  color: Bk.brand,
+                  fill: Bk.brandWash,
+                  size: 44,
+                ),
+                BkSpace.hMd,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(_appLabel, style: BkType.title),
+                      const SizedBox(height: BkSpace.xxs),
+                      Text(
+                        _isMint
+                            ? 'Wants to mint a Blockling into your wallet'
+                            : 'Wants to connect to your wallet',
+                        style: BkType.bodySm,
+                      ),
+                    ],
                   ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Text(
-                _isMint
-                    ? '$_appLabel wants to mint a Blockling NFT into your wallet. This builds, signs and broadcasts a BLOCK-721 collection on the Blockle chain and costs a small gas fee.'
-                    : '$_appLabel wants to connect and read your BLOCK wallet address.',
-                style: const TextStyle(color: Bk.muted),
-              ),
-              if (_isMint) ...[
-                const SizedBox(height: 16),
-                _row('Item', name.isEmpty ? '(unnamed)' : name),
-                if (cosmetic.isNotEmpty) _row('Cosmetic', cosmetic),
-                _row('Collection symbol', 'BLKG'),
-              ],
-              const SizedBox(height: 16),
-              _row('Wallet', widget.app.store.address ?? '(no wallet set up)'),
-              if (needsUnlock) ...[
-                const SizedBox(height: 16),
-                TextField(
-                  controller: _pw,
-                  obscureText: true,
-                  decoration: const InputDecoration(labelText: 'Password to unlock'),
-                  onSubmitted: (_) => _busy ? null : _approve(),
                 ),
               ],
-              if (_error != null) ...[
-                const SizedBox(height: 12),
-                Text(_error!, style: const TextStyle(color: Bk.bad)),
+            ),
+          ),
+
+          // WHAT IT PERMITS. A list, so nothing hides inside a paragraph.
+          const BkSectionHeader(title: 'What you are allowing'),
+          BkCard(
+            tone: BkCardTone.nested,
+            padding: const EdgeInsets.symmetric(vertical: BkSpace.xs),
+            child: Column(
+              children: [
+                for (final p in _permissions) ...[
+                  if (p != _permissions.first) const BkDivider(indent: BkSpace.lg),
+                  _Permission(p),
+                ],
               ],
-              const SizedBox(height: 22),
-              Row(
+            ),
+          ),
+
+          if (_isMint) ...[
+            const BkSectionHeader(title: 'What gets minted'),
+            BkCard(
+              child: Column(
                 children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: _busy ? null : () => Navigator.pop(context, null),
-                      child: const Text('Reject'),
-                    ),
+                  BkKeyValue(
+                    label: 'Item',
+                    text: name.isEmpty ? 'Unnamed item' : name,
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: FilledButton(
-                      onPressed: _busy ? null : _approve,
-                      child: _busy
-                          ? const SizedBox(
-                              height: 20,
-                              width: 20,
-                              child: CircularProgressIndicator(strokeWidth: 2))
-                          : Text(_isMint ? 'Approve & mint' : 'Approve'),
-                    ),
+                  if (cosmetic.isNotEmpty)
+                    BkKeyValue(label: 'Cosmetic', text: cosmetic),
+                  const BkKeyValue(
+                    label: 'Collection',
+                    text: 'BLKG',
+                    hint: 'The Blocklings BLOCK-721 collection',
+                  ),
+                  const BkKeyValue(
+                    label: 'Network fee',
+                    text: 'Paid in BLOCK',
+                    hint: 'A small fee for the Blockle chain to record it',
                   ),
                 ],
               ),
-            ],
+            ),
+            BkSpace.gapMd,
+            const BkNotice(
+              tone: BkTone.warn,
+              icon: Icons.warning_amber_rounded,
+              message: 'A mint is signed and broadcast immediately. Once it is '
+                  'in a block it cannot be undone or refunded.',
+            ),
+          ],
+
+          // WHICH WALLET. Mono + tabular so the address can be read character
+          // by character; labelled so it cannot be mistaken for anything else.
+          const BkSectionHeader(title: 'Wallet being used'),
+          BkCard(
+            tone: BkCardTone.sunken,
+            child: address == null || address.isEmpty
+                ? const BkEmptyState(
+                    compact: true,
+                    icon: Icons.account_balance_wallet_outlined,
+                    headline: 'No wallet set up yet',
+                    body: 'Create or restore a BLOCK wallet first — there is no '
+                        'address for this app to connect to.',
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Your BLOCK address', style: BkType.labelSm),
+                      const SizedBox(height: BkSpace.sm),
+                      SelectableText(address, style: BkType.mono),
+                    ],
+                  ),
           ),
-        ),
+
+          if (needsUnlock) ...[
+            const BkSectionHeader(title: 'Unlock to continue'),
+            BkField(
+              label: 'Wallet password',
+              controller: _pw,
+              obscureText: true,
+              helper: _isMint
+                  ? 'Needed to sign the mint. Your keys never leave this device.'
+                  : 'Your wallet is locked. Unlocking shares nothing extra.',
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _busy ? null : _approve(),
+            ),
+          ],
+
+          if (_error != null) ...[
+            BkSpace.gapLg,
+            BkErrorBanner(
+              message: _error!,
+              fix: _errorFix,
+              onDismiss: () => setState(() {
+                _error = null;
+                _errorFix = null;
+              }),
+            ),
+          ],
+
+          BkSpace.gapLg,
+          Text(
+            _isMint
+                ? 'Blockle never signs anything you have not approved on this '
+                    'screen.'
+                : 'Connecting shares your public address only. It can never '
+                    'move funds on its own.',
+            style: BkType.caption,
+          ),
+          BkSpace.gapLg,
+        ],
       ),
     );
   }
 
-  String get _appLabel =>
-      widget.appName.isEmpty ? 'This app' : widget.appName;
+  /// The permission list, in plain words — the thing a person actually needs to
+  /// read before tapping Approve.
+  List<({IconData icon, String title, String body})> get _permissions => _isMint
+      ? const [
+          (
+            icon: Icons.visibility_outlined,
+            title: 'See your BLOCK address',
+            body: 'So the item can be minted to you.',
+          ),
+          (
+            icon: Icons.edit_note_rounded,
+            title: 'Sign one mint transaction',
+            body: 'This exact item, once. Not a standing permission.',
+          ),
+          (
+            icon: Icons.local_gas_station_outlined,
+            title: 'Spend a network fee',
+            body: 'A small amount of BLOCK, paid to the chain.',
+          ),
+        ]
+      : const [
+          (
+            icon: Icons.visibility_outlined,
+            title: 'See your BLOCK address',
+            body: 'Your public address and its balance history.',
+          ),
+          (
+            icon: Icons.block_outlined,
+            title: 'It cannot move your funds',
+            body: 'Every transfer still needs your approval in this wallet.',
+          ),
+        ];
 
-  Widget _row(String label, String value) => Padding(
-        padding: const EdgeInsets.only(bottom: 10),
-        child: Column(
+  String get _appLabel => widget.appName.trim().isEmpty
+      ? 'An unidentified app'
+      : widget.appName.trim();
+}
+
+class _Permission extends StatelessWidget {
+  const _Permission(this.p);
+  final ({IconData icon, String title, String body}) p;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(
+            horizontal: BkSpace.md, vertical: BkSpace.md),
+        child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(label, style: const TextStyle(color: Bk.muted, fontSize: 12)),
-            const SizedBox(height: 2),
-            Text(value, style: kMono.copyWith(fontSize: 12.5)),
+            Padding(
+              padding: const EdgeInsets.only(top: BkSpace.xxs),
+              child: Icon(p.icon, size: 18, color: Bk.textSecondary),
+            ),
+            BkSpace.hMd,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(p.title, style: BkType.titleSm),
+                  const SizedBox(height: BkSpace.xxs),
+                  Text(p.body, style: BkType.bodySm),
+                ],
+              ),
+            ),
           ],
         ),
       );

@@ -4,7 +4,7 @@
 // shell / eval / arbitrary-RPC tool.
 //
 // Each tool declares a typed JSON-schema `parameters`, a `valueMoving` flag, and
-// a handler that routes to a ChainAdapter, the embedded ExchangeClient, or the
+// a handler that routes to a ChainAdapter, an optional ExchangeLike venue, or the
 // SDK. Two handler shapes, both enforced by the runner:
 //   - read / non-value tools:  run(args) -> result
 //   - value-moving tools:      prepare(args) -> PreparedAction { summary, value,
@@ -288,6 +288,13 @@ ToolRegistry buildTools(AgentContext ctx) {
 
   final tools = <Tool>[];
 
+  // The custodial exchange is gone, so nothing supplies an ExchangeLike and
+  // ctx.exchange is always null. Tools are ADVERTISED to the model by name and
+  // description, so registering them anyway would have the Alien offer to place
+  // an order on an exchange this build does not have, then fail inside _need()
+  // when asked to. A tool the host cannot perform must not be offered.
+  final hasExchange = ctx.exchange != null;
+
   // ============================ reads (no value) ==========================
 
   tools.add(Tool(
@@ -327,57 +334,65 @@ ToolRegistry buildTools(AgentContext ctx) {
     run: (a) => _need(ctx.listAssets, 'listAssets')(),
   ));
 
-  tools.add(Tool(
-    name: 'get_markets',
-    description: 'List exchange markets (base/quote pairs) on the non-custodial exchange.',
-    valueMoving: false,
-    parameters: {'type': 'object', 'properties': {}},
-    run: (a) => _need(ctx.exchange?.getMarkets, 'exchange.getMarkets')(),
-  ));
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'get_markets',
+      description: 'List exchange markets (base/quote pairs) on the non-custodial exchange.',
+      valueMoving: false,
+      parameters: {'type': 'object', 'properties': {}},
+      run: (a) => _need(ctx.exchange?.getMarkets, 'exchange.getMarkets')(),
+    ));
+  }
 
-  tools.add(Tool(
-    name: 'get_book',
-    description: 'Order book (bids/asks) for a market, e.g. BLOCK/USDC.',
-    valueMoving: false,
-    parameters: {
-      'type': 'object',
-      'properties': {'market': {'type': 'string'}},
-      'required': ['market']
-    },
-    run: (a) => _need(ctx.exchange?.getBook, 'exchange.getBook')(a['market'] as String),
-  ));
-
-  tools.add(Tool(
-    name: 'get_trades',
-    description: 'Recent fills for a market.',
-    valueMoving: false,
-    parameters: {
-      'type': 'object',
-      'properties': {'market': {'type': 'string'}},
-      'required': ['market']
-    },
-    run: (a) => _need(ctx.exchange?.getTrades, 'exchange.getTrades')(a['market'] as String),
-  ));
-
-  tools.add(Tool(
-    name: 'quote',
-    description:
-        'Price a swap without executing it. Returns expected out + slippage-adjusted minimum.',
-    valueMoving: false,
-    parameters: {
-      'type': 'object',
-      'properties': {
-        'from': {'type': 'string'},
-        'to': {'type': 'string'},
-        'amount': {'type': 'string', 'description': 'base units of `from`'},
-        'slippage': {'type': 'number'}
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'get_book',
+      description: 'Order book (bids/asks) for a market, e.g. BLOCK/USDC.',
+      valueMoving: false,
+      parameters: {
+        'type': 'object',
+        'properties': {'market': {'type': 'string'}},
+        'required': ['market']
       },
-      'required': ['from', 'to', 'amount']
-    },
-    run: (a) => _need(ctx.exchange?.quote, 'exchange.quote')(
-        a['from'] as String, a['to'] as String, '${a['amount']}',
-        {'slippage': a['slippage']}),
-  ));
+      run: (a) => _need(ctx.exchange?.getBook, 'exchange.getBook')(a['market'] as String),
+    ));
+  }
+
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'get_trades',
+      description: 'Recent fills for a market.',
+      valueMoving: false,
+      parameters: {
+        'type': 'object',
+        'properties': {'market': {'type': 'string'}},
+        'required': ['market']
+      },
+      run: (a) => _need(ctx.exchange?.getTrades, 'exchange.getTrades')(a['market'] as String),
+    ));
+  }
+
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'quote',
+      description:
+          'Price a swap without executing it. Returns expected out + slippage-adjusted minimum.',
+      valueMoving: false,
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'from': {'type': 'string'},
+          'to': {'type': 'string'},
+          'amount': {'type': 'string', 'description': 'base units of `from`'},
+          'slippage': {'type': 'number'}
+        },
+        'required': ['from', 'to', 'amount']
+      },
+      run: (a) => _need(ctx.exchange?.quote, 'exchange.quote')(
+          a['from'] as String, a['to'] as String, '${a['amount']}',
+          {'slippage': a['slippage']}),
+    ));
+  }
 
   // ========================= value-moving actions =========================
 
@@ -535,180 +550,188 @@ ToolRegistry buildTools(AgentContext ctx) {
     },
   ));
 
-  tools.add(Tool(
-    name: 'place_order',
-    description:
-        'Place a signed limit/market order on the exchange. amount + price are base units.',
-    valueMoving: true,
-    parameters: {
-      'type': 'object',
-      'properties': {
-        'market': {'type': 'string'},
-        'side': {'type': 'string', 'enum': ['buy', 'sell']},
-        'amount': {'type': 'string'},
-        'type': {'type': 'string', 'enum': ['limit', 'market']},
-        'price': {'type': 'string'},
-        'expiry': {'type': 'number'}
-      },
-      'required': ['market', 'side', 'amount']
-    },
-    prepare: (a) async {
-      final market = a['market'] as String;
-      final usd = await usdOf(market.split('/')[0], a['amount']);
-      return PreparedAction(
-        summary: {
-          'action': 'place_order',
-          'market': market,
-          'side': a['side'],
-          'type': a['type'] ?? 'limit',
-          'amount': '${a['amount']}',
-          'price': a['price'],
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'place_order',
+      description:
+          'Place a signed limit/market order on the exchange. amount + price are base units.',
+      valueMoving: true,
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'market': {'type': 'string'},
+          'side': {'type': 'string', 'enum': ['buy', 'sell']},
+          'amount': {'type': 'string'},
+          'type': {'type': 'string', 'enum': ['limit', 'market']},
+          'price': {'type': 'string'},
+          'expiry': {'type': 'number'}
         },
-        value: SpendValue(asset: market.split('/')[0], amount: '${a['amount']}', usd: usd),
-        commit: () => _need(ctx.exchange?.placeOrder, 'exchange.placeOrder')({
-          'market': market,
-          'side': a['side'],
-          'amount': '${a['amount']}',
-          'type': a['type'],
-          'price': a['price'],
-          'expiry': a['expiry'],
-        }),
-      );
-    },
-  ));
+        'required': ['market', 'side', 'amount']
+      },
+      prepare: (a) async {
+        final market = a['market'] as String;
+        final usd = await usdOf(market.split('/')[0], a['amount']);
+        return PreparedAction(
+          summary: {
+            'action': 'place_order',
+            'market': market,
+            'side': a['side'],
+            'type': a['type'] ?? 'limit',
+            'amount': '${a['amount']}',
+            'price': a['price'],
+          },
+          value: SpendValue(asset: market.split('/')[0], amount: '${a['amount']}', usd: usd),
+          commit: () => _need(ctx.exchange?.placeOrder, 'exchange.placeOrder')({
+            'market': market,
+            'side': a['side'],
+            'amount': '${a['amount']}',
+            'type': a['type'],
+            'price': a['price'],
+            'expiry': a['expiry'],
+          }),
+        );
+      },
+    ));
+  }
 
-  tools.add(Tool(
-    name: 'cancel_order',
-    description:
-        'Cancel one of your resting orders (signed cancel). No funds move, but it is an authenticated action.',
-    valueMoving: true,
-    parameters: {
-      'type': 'object',
-      'properties': {'orderId': {'type': 'string'}},
-      'required': ['orderId']
-    },
-    prepare: (a) async {
-      return PreparedAction(
-        summary: {'action': 'cancel_order', 'orderId': a['orderId']},
-        value: const SpendValue(asset: null, amount: '0', usd: 0),
-        commit: () => _need(ctx.exchange?.cancelOrder, 'exchange.cancelOrder')(a['orderId'] as String),
-      );
-    },
-  ));
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'cancel_order',
+      description:
+          'Cancel one of your resting orders (signed cancel). No funds move, but it is an authenticated action.',
+      valueMoving: true,
+      parameters: {
+        'type': 'object',
+        'properties': {'orderId': {'type': 'string'}},
+        'required': ['orderId']
+      },
+      prepare: (a) async {
+        return PreparedAction(
+          summary: {'action': 'cancel_order', 'orderId': a['orderId']},
+          value: const SpendValue(asset: null, amount: '0', usd: 0),
+          commit: () => _need(ctx.exchange?.cancelOrder, 'exchange.cancelOrder')(a['orderId'] as String),
+        );
+      },
+    ));
+  }
 
-  tools.add(Tool(
-    name: 'buy_block',
-    description:
-        'Buy BLOCK with USDC over the x402 rail. usdc is base units (6 dp). Delivered to this wallet. When the seller returns an x402 payment challenge, the wallet settles it by signing a USDC transfer on Base/Ethereum.',
-    valueMoving: true,
-    parameters: {
-      'type': 'object',
-      'properties': {'usdc': {'type': 'string'}},
-      'required': ['usdc']
-    },
-    prepare: (a) async {
-      final usd = (double.tryParse('${a['usdc']}') ?? 0) / 1e6;
-      return PreparedAction(
-        summary: {'action': 'buy_block', 'usdc': '${a['usdc']}', 'usdEquivalent': usd},
-        value: SpendValue(asset: 'USDC', amount: '${a['usdc']}', usd: usd),
-        commit: () async {
-          final ex = ctx.exchange ?? const ExchangeLike();
-          final buy = _need(ex.buyBlock, 'exchange.buyBlock');
-          final first = await buy('${a['usdc']}');
-          if (first['paymentRequired'] != true) return first;
-          if (ctx.payX402Usdc == null) return first;
-          // WALLET SECURITY SUITE: the x402 payTo is RELAY/SELLER-SUPPLIED and is
-          // revealed only here, in the challenge, AFTER the buy_block policy gate
-          // ran on the USDC spend. Run a READ-ONLY inspect over that
-          // externally-influenced recipient so a flagged/drainer payTo is decoded
-          // and surfaced (never silently settled). The host's payX402Usdc ALSO
-          // re-inspects and FORCES an explicit human confirm on a DANGER severity
-          // before it signs/broadcasts the USDC transfer (defense-in-depth); a
-          // decline/fail-closed there throws, caught below => challenge UNPAID.
-          Inspection? payInspect;
-          final acc = x402Accept(first['challenge']);
-          if (acc != null) {
-            final assetAddr = acc['asset'];
-            payInspect = await inspect(acc['chain'] as String, {
-              'to': acc['to'],
-              'amount': '${acc['amount']}',
-              'asset': assetAddr != null
-                  ? {
-                      'chain': acc['chain'],
-                      'kind': 'erc20',
-                      'symbol': 'USDC',
-                      'decimals': 6,
-                      'address': assetAddr,
-                    }
-                  : null,
-            });
-          }
-          Map<String, dynamic>? pay;
-          try {
-            pay = await ctx.payX402Usdc!(first['challenge']);
-          } catch (_) {
-            pay = null;
-          }
-          if (pay == null || pay['paymentTxid'] == null) {
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'buy_block',
+      description:
+          'Buy BLOCK with USDC over the x402 rail. usdc is base units (6 dp). Delivered to this wallet. When the seller returns an x402 payment challenge, the wallet settles it by signing a USDC transfer on Base/Ethereum.',
+      valueMoving: true,
+      parameters: {
+        'type': 'object',
+        'properties': {'usdc': {'type': 'string'}},
+        'required': ['usdc']
+      },
+      prepare: (a) async {
+        final usd = (double.tryParse('${a['usdc']}') ?? 0) / 1e6;
+        return PreparedAction(
+          summary: {'action': 'buy_block', 'usdc': '${a['usdc']}', 'usdEquivalent': usd},
+          value: SpendValue(asset: 'USDC', amount: '${a['usdc']}', usd: usd),
+          commit: () async {
+            final ex = ctx.exchange ?? const ExchangeLike();
+            final buy = _need(ex.buyBlock, 'exchange.buyBlock');
+            final first = await buy('${a['usdc']}');
+            if (first['paymentRequired'] != true) return first;
+            if (ctx.payX402Usdc == null) return first;
+            // WALLET SECURITY SUITE: the x402 payTo is RELAY/SELLER-SUPPLIED and is
+            // revealed only here, in the challenge, AFTER the buy_block policy gate
+            // ran on the USDC spend. Run a READ-ONLY inspect over that
+            // externally-influenced recipient so a flagged/drainer payTo is decoded
+            // and surfaced (never silently settled). The host's payX402Usdc ALSO
+            // re-inspects and FORCES an explicit human confirm on a DANGER severity
+            // before it signs/broadcasts the USDC transfer (defense-in-depth); a
+            // decline/fail-closed there throws, caught below => challenge UNPAID.
+            Inspection? payInspect;
+            final acc = x402Accept(first['challenge']);
+            if (acc != null) {
+              final assetAddr = acc['asset'];
+              payInspect = await inspect(acc['chain'] as String, {
+                'to': acc['to'],
+                'amount': '${acc['amount']}',
+                'asset': assetAddr != null
+                    ? {
+                        'chain': acc['chain'],
+                        'kind': 'erc20',
+                        'symbol': 'USDC',
+                        'decimals': 6,
+                        'address': assetAddr,
+                      }
+                    : null,
+              });
+            }
+            Map<String, dynamic>? pay;
+            try {
+              pay = await ctx.payX402Usdc!(first['challenge']);
+            } catch (_) {
+              pay = null;
+            }
+            if (pay == null || pay['paymentTxid'] == null) {
+              return {
+                ...first,
+                if (payInspect != null)
+                  'security': {
+                    'severity': payInspect.severity,
+                    'warnings': payInspect.warnings.map((w) => w.code).toList(),
+                  },
+              };
+            }
+            Map<String, dynamic>? settled;
+            try {
+              settled = await buy('${a['usdc']}', null,
+                  {'paymentTxid': pay['paymentTxid'], 'payment': pay});
+            } catch (_) {}
             return {
-              ...first,
+              'paid': true,
+              'paymentTxid': pay['paymentTxid'],
+              'chain': pay['chain'],
+              'explorer': explorer(pay['chain'] as String? ?? '', pay['paymentTxid'] as String?),
+              'settlement': settled,
               if (payInspect != null)
                 'security': {
                   'severity': payInspect.severity,
                   'warnings': payInspect.warnings.map((w) => w.code).toList(),
                 },
+              if (settled == null) 'challenge': first['challenge'],
             };
-          }
-          Map<String, dynamic>? settled;
-          try {
-            settled = await buy('${a['usdc']}', null,
-                {'paymentTxid': pay['paymentTxid'], 'payment': pay});
-          } catch (_) {}
-          return {
-            'paid': true,
-            'paymentTxid': pay['paymentTxid'],
-            'chain': pay['chain'],
-            'explorer': explorer(pay['chain'] as String? ?? '', pay['paymentTxid'] as String?),
-            'settlement': settled,
-            if (payInspect != null)
-              'security': {
-                'severity': payInspect.severity,
-                'warnings': payInspect.warnings.map((w) => w.code).toList(),
-              },
-            if (settled == null) 'challenge': first['challenge'],
-          };
-        },
-      );
-    },
-  ));
-
-  tools.add(Tool(
-    name: 'sell_block',
-    description:
-        'Sell BLOCK back for USDC (non-custodial): send to the reserve, settle USDC to your Base address. blockAmount is base units.',
-    valueMoving: true,
-    parameters: {
-      'type': 'object',
-      'properties': {
-        'blockAmount': {'type': 'string'},
-        'userUsdcAddr': {'type': 'string'}
+          },
+        );
       },
-      'required': ['blockAmount']
-    },
-    prepare: (a) async {
-      final usd = await usdOf('BLOCK', a['blockAmount']);
-      return PreparedAction(
-        summary: {
-          'action': 'sell_block',
-          'blockAmount': '${a['blockAmount']}',
-          'userUsdcAddr': a['userUsdcAddr']
+    ));
+  }
+
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'sell_block',
+      description:
+          'Sell BLOCK back for USDC (non-custodial): send to the reserve, settle USDC to your Base address. blockAmount is base units.',
+      valueMoving: true,
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'blockAmount': {'type': 'string'},
+          'userUsdcAddr': {'type': 'string'}
         },
-        value: SpendValue(asset: 'BLOCK', amount: '${a['blockAmount']}', usd: usd),
-        commit: () => _need(ctx.exchange?.sellBlock, 'exchange.sellBlock')(
-            '${a['blockAmount']}', {'userUsdcAddr': a['userUsdcAddr']}),
-      );
-    },
-  ));
+        'required': ['blockAmount']
+      },
+      prepare: (a) async {
+        final usd = await usdOf('BLOCK', a['blockAmount']);
+        return PreparedAction(
+          summary: {
+            'action': 'sell_block',
+            'blockAmount': '${a['blockAmount']}',
+            'userUsdcAddr': a['userUsdcAddr']
+          },
+          value: SpendValue(asset: 'BLOCK', amount: '${a['blockAmount']}', usd: usd),
+          commit: () => _need(ctx.exchange?.sellBlock, 'exchange.sellBlock')(
+              '${a['blockAmount']}', {'userUsdcAddr': a['userUsdcAddr']}),
+        );
+      },
+    ));
+  }
 
   tools.add(Tool(
     name: 'launch_token',
@@ -826,49 +849,51 @@ ToolRegistry buildTools(AgentContext ctx) {
     },
   ));
 
-  tools.add(Tool(
-    name: 'list_asset',
-    description:
-        'List a new tradeable asset on the exchange (pays the listing fee non-custodially to the relay treasury).',
-    valueMoving: true,
-    parameters: {
-      'type': 'object',
-      'properties': {
-        'asset': {'type': 'object'},
-        'extraPairs': {'type': 'array', 'items': {'type': 'string'}},
-        'payWith': {'type': 'string'}
-      },
-      'required': ['asset']
-    },
-    prepare: (a) async {
-      final ex = ctx.exchange ?? const ExchangeLike();
-      Map<String, dynamic>? quote;
-      if (ex.listingQuote != null) {
-        try {
-          quote = await ex.listingQuote!(a['asset'], (a['extraPairs'] as List?) ?? const []);
-        } catch (_) {}
-      }
-      return PreparedAction(
-        summary: {
-          'action': 'list_asset',
-          'asset': a['asset'],
-          'extraPairs': a['extraPairs'] ?? [],
-          'payWith': a['payWith'] ?? 'block',
-          'quote': quote,
+  if (hasExchange) {
+    tools.add(Tool(
+      name: 'list_asset',
+      description:
+          'List a new tradeable asset on the exchange (pays the listing fee non-custodially to the relay treasury).',
+      valueMoving: true,
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'asset': {'type': 'object'},
+          'extraPairs': {'type': 'array', 'items': {'type': 'string'}},
+          'payWith': {'type': 'string'}
         },
-        value: SpendValue(
-          asset: (a['payWith'] ?? 'BLOCK') as String?,
-          amount: '0',
-          usd: quote != null && quote['totalUsd'] != null ? (quote['totalUsd'] as num) : null,
-        ),
-        commit: () => _need(ex.listAsset, 'exchange.listAsset')({
-          'asset': a['asset'],
-          'extraPairs': a['extraPairs'],
-          'payWith': a['payWith'],
-        }),
-      );
-    },
-  ));
+        'required': ['asset']
+      },
+      prepare: (a) async {
+        final ex = ctx.exchange ?? const ExchangeLike();
+        Map<String, dynamic>? quote;
+        if (ex.listingQuote != null) {
+          try {
+            quote = await ex.listingQuote!(a['asset'], (a['extraPairs'] as List?) ?? const []);
+          } catch (_) {}
+        }
+        return PreparedAction(
+          summary: {
+            'action': 'list_asset',
+            'asset': a['asset'],
+            'extraPairs': a['extraPairs'] ?? [],
+            'payWith': a['payWith'] ?? 'block',
+            'quote': quote,
+          },
+          value: SpendValue(
+            asset: (a['payWith'] ?? 'BLOCK') as String?,
+            amount: '0',
+            usd: quote != null && quote['totalUsd'] != null ? (quote['totalUsd'] as num) : null,
+          ),
+          commit: () => _need(ex.listAsset, 'exchange.listAsset')({
+            'asset': a['asset'],
+            'extraPairs': a['extraPairs'],
+            'payWith': a['payWith'],
+          }),
+        );
+      },
+    ));
+  }
 
   return ToolRegistry(tools);
 }

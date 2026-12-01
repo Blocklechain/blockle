@@ -1,10 +1,15 @@
-// accounts_screen.dart — the multi-chain ACCOUNTS screen (PASS 2 #1).
+// accounts_screen.dart — the multi-chain ACCOUNTS screen.
 //
 // Lists every chain's address + live balances (incl. ERC-20 USDC/USDT), a
 // per-chain Send flow (adapter.buildSend -> review fee/txid -> confirm ->
 // broadcast), add-token, and an endpoints settings panel. BLOCK is the only
 // chain labelled post-quantum; every other chain is honestly labelled classical
 // (secp256k1 / ed25519).
+//
+// Presentation is built entirely on the shared kit (lib/ui/*): tokens for
+// space/colour/type, `BkScaffold` for the page frame, `BkAmount` for every
+// number — which is also what structurally enforces the rule that BLOCK and
+// BLOCK-20 assets never show a fiat value.
 
 import 'dart:async';
 
@@ -23,9 +28,10 @@ import '../services/open_url.dart';
 import '../state/multichain_controller.dart';
 import '../state/wallet_controller.dart';
 import '../theme.dart';
-import '../ui/app_icons.dart';
+import '../ui/components.dart';
+import '../ui/motion.dart';
+import '../ui/tokens.dart';
 import '../widgets/chain_icon.dart';
-import 'liquidity_screen.dart';
 import 'wallet/security_sheet.dart';
 
 class AccountsScreen extends StatefulWidget {
@@ -83,75 +89,89 @@ class _AccountsScreenState extends State<AccountsScreen> {
   @override
   Widget build(BuildContext context) {
     final c = context.watch<MultichainController>();
-    return SafeArea(
-      child: RefreshIndicator(
-        color: Bk.accent,
-        backgroundColor: Bk.surface,
-        onRefresh: _loadAll,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
-          children: [
-            Row(
-              children: [
-                const Text('Accounts',
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
-                const Spacer(),
-                IconButton(
-                  tooltip: 'Endpoints',
-                  onPressed: () => Navigator.push(context,
-                      MaterialPageRoute(builder: (_) => const EndpointsScreen())),
-                  icon: const Icon(Icons.dns_outlined, color: Bk.muted),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            if (!c.vaultUnlocked) _vaultBanner(c),
-            const SizedBox(height: 8),
-            for (final chain in c.displayChains())
-              if (chain == 'block' || c.vaultUnlocked) _chainCard(c, chain),
-          ],
+    final chains = [
+      for (final chain in c.displayChains())
+        if (chain == 'block' || c.vaultUnlocked) chain,
+    ];
+    return BkScaffold.slivers(
+      title: 'Accounts',
+      subtitle: 'Every chain you hold, with its address and balance.',
+      actions: [
+        BkIconButton(
+          icon: Icons.dns_outlined,
+          tooltip: 'Networks and endpoints',
+          color: Bk.textSecondary,
+          onPressed: () => Navigator.push(context,
+              MaterialPageRoute(builder: (_) => const EndpointsScreen())),
         ),
-      ),
+      ],
+      onRefresh: _loadAll,
+      slivers: [
+        if (!c.vaultUnlocked)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: BkSpace.lg),
+              child: _vaultCard(c),
+            ),
+          ),
+        SliverList.separated(
+          itemCount: chains.length,
+          separatorBuilder: (_, __) => BkSpace.gapLg,
+          itemBuilder: (_, i) => _chainCard(c, chains[i]),
+        ),
+        const SliverToBoxAdapter(child: BkSpace.gapXl),
+      ],
     );
   }
 
-  Widget _vaultBanner(MultichainController c) {
+  /// The locked / not-yet-created multi-chain vault. Two clear ways forward,
+  /// never a dead end.
+  Widget _vaultCard(MultichainController c) {
     final exists = c.vaultExists;
-    return Container(
-      margin: const EdgeInsets.only(top: 8, bottom: 4),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Bk.accent.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Bk.accent.withValues(alpha: 0.4)),
-      ),
+    return BkCard(
+      tone: BkCardTone.brand,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(exists ? 'Multi-chain vault locked' : 'Enable multi-chain accounts',
-              style: const TextStyle(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 4),
-          Text(
-              exists
-                  ? 'Unlock to show your Ethereum, Base, Bitcoin, Litecoin, Dogecoin and Solana accounts. BLOCK stays available on its own post-quantum key.'
-                  : 'Add a single BIP39 recovery phrase to derive your ETH / Base / BTC / LTC / DOGE / SOL accounts. BLOCK remains post-quantum and separate.',
-              style: const TextStyle(color: Bk.muted, fontSize: 12)),
-          const SizedBox(height: 12),
-          Row(children: [
-            FilledButton(
-              onPressed: () =>
-                  exists ? _unlockVaultDialog(c) : _setupVaultDialog(c),
-              child: Text(exists ? 'Unlock' : 'Set up'),
-            ),
-            if (!exists) ...[
-              const SizedBox(width: 10),
-              OutlinedButton.icon(
-                onPressed: () => _importKeyDialog(c),
-                icon: const Icon(Icons.vpn_key_outlined, size: 16),
-                label: const Text('Import a key'),
+          Row(
+            children: [
+              const BkIconBadge(iconName: 'lock', icon: Icons.lock_outline_rounded),
+              BkSpace.hMd,
+              Expanded(
+                child: Text(
+                  exists
+                      ? 'Your other chains are locked'
+                      : 'Add your other chains',
+                  style: BkType.titleSm,
+                ),
               ),
             ],
-          ]),
+          ),
+          BkSpace.gapMd,
+          Text(
+            exists
+                ? 'Unlock to show your Ethereum, Base, Bitcoin, Litecoin, Dogecoin '
+                    'and Solana accounts. BLOCK stays available on its own '
+                    'post-quantum key.'
+                : 'Add a single recovery phrase to derive your ETH / Base / BTC / '
+                    'LTC / DOGE / SOL accounts. BLOCK remains post-quantum and '
+                    'separate.',
+            style: BkType.bodySm,
+          ),
+          BkSpace.gapLg,
+          BkButton.primary(
+            label: exists ? 'Unlock' : 'Set up',
+            icon: exists ? Icons.lock_open_rounded : Icons.add_rounded,
+            onPressed: () => exists ? _unlockVaultSheet(c) : _setupVaultSheet(c),
+          ),
+          if (!exists) ...[
+            BkSpace.gapSm,
+            BkButton.secondary(
+              label: 'Import a private key instead',
+              icon: Icons.vpn_key_outlined,
+              onPressed: () => _importKeySheet(c),
+            ),
+          ],
         ],
       ),
     );
@@ -160,58 +180,58 @@ class _AccountsScreenState extends State<AccountsScreen> {
   /// Import a wallet from a SINGLE private key in any supported native format
   /// (EVM 0x-hex, WIF, Solana base58, Stellar S…, Tezos edsk…, XRP, Cardano
   /// xprv). One key unlocks every chain of its scheme.
-  Future<void> _importKeyDialog(MultichainController c) async {
+  Future<void> _importKeySheet(MultichainController c) async {
     final pw = TextEditingController();
     final keyCtrl = TextEditingController();
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: Bk.surface,
-        title: const Text('Import a private key'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text(
-              'Paste a private key in any supported format — EVM/0x-hex, WIF '
-              '(BTC/LTC/DOGE/BCH), Solana base58, Stellar S…, Tezos edsk…, XRP, '
-              'or a Cardano account key. The format is detected automatically; '
-              'the key unlocks every chain it controls. It is sealed under your '
-              'password and never leaves this device.',
-              style: TextStyle(color: Bk.muted, fontSize: 12)),
-          const SizedBox(height: 12),
-          TextField(
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'Import a private key',
+      subtitle: 'The format is detected automatically. The key is sealed under '
+          'your password and never leaves this device.',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Private key',
             controller: keyCtrl,
+            mono: true,
             minLines: 2,
             maxLines: 3,
-            decoration: const InputDecoration(
-                labelText: 'Private key', hintText: '0x… · 5J… · S… · edsk… · …'),
+            showPaste: true,
+            hintText: '0x… · 5J… · S… · edsk… · …',
+            helper: 'EVM, WIF (BTC/LTC/DOGE/BCH), Solana, Stellar, Tezos, XRP '
+                'or a Cardano account key.',
           ),
-          const SizedBox(height: 10),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: 'New password for this wallet',
             controller: pw,
             obscureText: true,
-            decoration: const InputDecoration(labelText: 'New vault password'),
+            helper: 'You will need it every time you unlock these chains.',
           ),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Import')),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Import key',
+          onPressed: () => Navigator.of(sheetCtx).pop(true),
+        ),
       ),
     );
     if (res != true) return;
     if (pw.text.isEmpty || keyCtrl.text.trim().isEmpty) {
-      _snack('Enter the key and a password.');
+      _snack('Enter the key and a password.',
+          tone: BkTone.warn, fix: 'Both are needed to seal the key on-device.');
       return;
     }
     try {
       final chains = await c.importKeyVault(pw.text, keyCtrl.text.trim());
       await _loadAll();
-      _snack('Imported — ${chains.length} chains enabled.');
+      _snack('Imported — ${chains.length} chains enabled.', tone: BkTone.good);
     } catch (e) {
-      _snack(e.toString().replaceFirst('Exception: ', ''));
+      _snack(e.toString().replaceFirst('Exception: ', ''),
+          tone: BkTone.bad, fix: 'Check the key format and try again.');
     }
   }
 
@@ -224,100 +244,133 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final loading = _loading.contains(chain);
     final addr = acct?.address ?? '';
 
-    return Card(
-      margin: const EdgeInsets.only(top: 10),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                ChainIcon(chain, symbol: ticker, radius: 16),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Text(label,
-                              style: const TextStyle(fontWeight: FontWeight.w700)),
-                          const SizedBox(width: 8),
-                          _pqBadge(isPq),
-                        ],
-                      ),
-                      Text(ticker, style: const TextStyle(color: Bk.muted, fontSize: 12)),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  onPressed: loading ? null : () => _loadChain(c, chain),
-                  icon: loading
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.refresh, size: 18, color: Bk.muted),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            if (addr.isEmpty)
-              const Text('Address unavailable (unlock required).',
-                  style: TextStyle(color: Bk.muted, fontSize: 12))
-            else
-              InkWell(
-                onTap: () {
-                  Clipboard.setData(ClipboardData(text: addr));
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(const SnackBar(content: Text('Address copied')));
-                },
-                child: Row(
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              ChainIcon(chain, symbol: ticker, radius: 16),
+              BkSpace.hMd,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                        child: Text(addr,
-                            style: kMono.copyWith(fontSize: 11, color: Bk.muted),
-                            overflow: TextOverflow.ellipsis)),
-                    const Icon(Icons.copy, size: 14, color: Bk.muted),
+                    Text(label, style: BkType.titleSm),
+                    const SizedBox(height: BkSpace.xxs),
+                    Text(ticker, style: BkType.caption),
                   ],
                 ),
               ),
-            const SizedBox(height: 12),
-            // Primary actions FIRST — right under the address — so the big Send
-            // is ALWAYS visible, even on EVM chains whose auto-discovered token
-            // list below can be long (it used to push Send off the bottom).
-            Row(
-              children: [
+              BkBadge(
+                label: isPq ? 'Post-quantum' : 'Classical',
+                tone: isPq ? BkTone.good : BkTone.neutral,
+              ),
+              BkSpace.hXs,
+              if (loading)
+                const SizedBox(
+                  width: BkSpace.tap,
+                  height: BkSpace.tap,
+                  child: Center(
+                    child: SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ),
+                )
+              else
+                BkIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: 'Refresh $label',
+                  color: Bk.textSecondary,
+                  onPressed: () => _loadChain(c, chain),
+                ),
+            ],
+          ),
+          BkSpace.gapMd,
+          if (addr.isEmpty)
+            const Text('Address unavailable — unlock the wallet to see it.',
+                style: BkType.bodySm)
+          else
+            BkPressable(
+              semanticLabel: 'Copy $label address',
+              onTap: () {
+                Clipboard.setData(ClipboardData(text: addr));
+                _snack('$label address copied',
+                    tone: BkTone.good,
+                    fix: 'Paste it wherever you want to receive $ticker.');
+              },
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: BkSpace.tap),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Text('Your address', style: BkType.labelSm),
+                          const SizedBox(height: BkSpace.xxs),
+                          Text(addr,
+                              style: BkType.mono,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis),
+                        ],
+                      ),
+                    ),
+                    BkSpace.hSm,
+                    const Icon(Icons.copy_rounded,
+                        size: 16, color: Bk.textTertiary),
+                  ],
+                ),
+              ),
+            ),
+          BkSpace.gapMd,
+          // Primary actions FIRST — right under the address — so Send is ALWAYS
+          // visible, even on EVM chains whose auto-discovered token list below
+          // can be long (it used to push Send off the bottom).
+          Row(
+            children: [
+              Expanded(
+                child: BkButton.secondary(
+                  label: 'Send',
+                  icon: Icons.north_east_rounded,
+                  size: BkButtonSize.compact,
+                  onPressed: addr.isEmpty
+                      ? null
+                      : () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) =>
+                                          MultiSendScreen(chain: chain)))
+                              .then((_) => _loadChain(c, chain)),
+                  disabledReason: 'Unlock this wallet to send $ticker.',
+                ),
+              ),
+              if (c.isEvmChain(chain)) ...[
+                BkSpace.hSm,
                 Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: addr.isEmpty
-                        ? null
-                        : () => Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                    builder: (_) =>
-                                        MultiSendScreen(chain: chain)))
-                            .then((_) => _loadChain(c, chain)),
-                    icon: const Icon(Icons.north_east, size: 16),
-                    label: const Text('Send'),
+                  child: BkButton.secondary(
+                    label: 'Add token',
+                    icon: Icons.add_rounded,
+                    size: BkButtonSize.compact,
+                    onPressed: () => _addTokenSheet(c, chain),
                   ),
                 ),
-                if (c.isEvmChain(chain)) ...[
-                  const SizedBox(width: 10),
-                  OutlinedButton.icon(
-                    onPressed: () => _addTokenDialog(c, chain),
-                    icon: const Icon(Icons.add, size: 16),
-                    label: const Text('Token'),
-                  ),
-                ],
               ],
-            ),
-            const SizedBox(height: 12),
-            ...bals.map((b) => _balanceRow(c, chain, addr, b)),
-            if (isPq) _blockBuyNote(c),
+            ],
+          ),
+          if (bals.isEmpty && loading) ...[
+            BkSpace.gapMd,
+            BkSkeleton.text(lines: 2),
           ],
-        ),
+          ...bals.map((b) => _balanceRow(c, chain, addr, b)),
+          if (isPq) ...[
+            BkSpace.gapMd,
+            _blockBuyNote(),
+          ],
+        ],
       ),
     );
   }
@@ -331,46 +384,32 @@ class _AccountsScreenState extends State<AccountsScreen> {
     return p;
   }
 
-  static String _fmtUsd(double v) {
-    if (v == 0) return '\$0.00';
-    if (v >= 1) {
-      final s = v.toStringAsFixed(2);
-      // Thousands separators for readability.
-      final parts = s.split('.');
-      final buf = StringBuffer();
-      final intPart = parts[0];
-      for (var i = 0; i < intPart.length; i++) {
-        if (i > 0 && (intPart.length - i) % 3 == 0) buf.write(',');
-        buf.write(intPart[i]);
-      }
-      return '\$$buf.${parts[1]}';
-    }
-    return '\$${v.toStringAsFixed(v >= 0.01 ? 4 : 6)}';
-  }
-
   /// The holding's USD value, or null when the asset has no resolved price
   /// (BLOCK-denominated, or an unpriced token) — never a guessed value.
-  String? _fiatValue(Balance b) {
+  /// [BkAmount] applies the BLOCK rule again on the way out, so a BLOCK figure
+  /// cannot gain a dollar line by accident.
+  double? _fiatValue(Balance b) {
     final p = _usd[priceKey(b.asset)];
     if (p == null) return null;
     final base = BigInt.tryParse(b.confirmed) ?? BigInt.zero;
     final whole = base.toDouble() / _pow10(b.asset.decimals);
-    return _fmtUsd(whole * p);
+    return whole * p;
   }
 
-  /// The unit spot price (e.g. "$2,232.97") for the asset, or null if unpriced.
-  String? _unitPrice(AssetRef a) {
-    final p = _usd[priceKey(a)];
-    return p == null ? null : _fmtUsd(p);
-  }
+  /// The unit spot price (e.g. "$2,232.97") for the asset, or null if unpriced
+  /// or BLOCK-denominated.
+  String? _unitPrice(AssetRef a, String chain) => BkFiat.label(
+        _usd[priceKey(a)],
+        chain: a.chain.isEmpty ? chain : a.chain,
+        symbol: a.symbol,
+      );
 
   Widget _balanceRow(
       MultichainController c, String chain, String addr, Balance b) {
     final err = b.error != null;
     final logo = b.asset.logo;
     final isToken = b.asset.kind != 'native';
-    final fiat = err ? null : _fiatValue(b);
-    final unit = _unitPrice(b.asset);
+    final unit = err ? null : _unitPrice(b.asset, chain);
     // "Buy with card" is offered per asset that MoonPay supports — never for
     // BLOCK, and only when we have a receive address to deliver to.
     final moonpaySupported = !moonpayIsBlock(chain) &&
@@ -380,26 +419,14 @@ class _AccountsScreenState extends State<AccountsScreen> {
     // "Sell for cash" (off-ramp) is offered for the same supported asset set;
     // the address is the source/refund address MoonPay shows the user.
     final canSell = addr.isNotEmpty && moonpaySupported;
-    final chips = <Widget>[
-      if (addr.isNotEmpty)
-        _sendChip(() => Navigator.push(
-                context,
-                MaterialPageRoute(
-                    builder: (_) =>
-                        MultiSendScreen(chain: chain, initialAsset: b.asset)))
-            .then((_) => _loadChain(c, chain))),
-      if (canBuy) _buyChip(() => _buyWithCard(c, chain, addr, b.asset)),
-      if (canSell)
-        _sellChip(() => _sellForCash(c, chain, addr, b.asset, b.display)),
-    ];
+
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 5),
+      padding: const EdgeInsets.only(top: BkSpace.md),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Identity (left, flexes/ellipsizes) + balance (right, NEVER truncated
-          // — it sizes to its content and wraps the FULL number across lines
-          // rather than clipping it).
+          const BkDivider(),
+          BkSpace.gapMd,
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -410,9 +437,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
                   isToken: true,
                   logoUri: logo,
                   address: b.asset.address,
-                  radius: 9,
+                  radius: 11,
                 ),
-                const SizedBox(width: 6),
+                BkSpace.hSm,
               ],
               Expanded(
                 child: Column(
@@ -423,56 +450,76 @@ class _AccountsScreenState extends State<AccountsScreen> {
                       Flexible(
                         child: Text(b.asset.symbol,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                fontWeight: FontWeight.w600, fontSize: 13)),
+                            style: BkType.titleSm),
                       ),
                       if (isToken) ...[
-                        const SizedBox(width: 6),
-                        const Text('token',
-                            style: TextStyle(color: Bk.muted, fontSize: 10)),
+                        BkSpace.hXs,
+                        const Text('token', style: BkType.caption),
                       ],
                     ]),
-                    if (unit != null)
-                      Text('$unit each',
-                          style: const TextStyle(color: Bk.faint, fontSize: 10)),
+                    if (unit != null) ...[
+                      const SizedBox(height: BkSpace.xxs),
+                      Text('$unit each', style: BkType.caption),
+                    ],
                   ],
                 ),
               ),
-              const SizedBox(width: 10),
+              BkSpace.hMd,
+              // The balance is never truncated: it sizes to its content, with a
+              // label so a token amount can't be mistaken for a fiat figure.
               ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 170),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (err)
-                      const Text('unavailable',
-                          style: TextStyle(color: Bk.bad, fontSize: 12))
-                    else
-                      Text(b.display,
-                          textAlign: TextAlign.right,
-                          style: kMono.copyWith(fontSize: 13)),
-                    if (fiat != null)
-                      Text(fiat,
-                          style:
-                              const TextStyle(fontSize: 11, color: Bk.muted)),
-                  ],
-                ),
+                constraints: const BoxConstraints(maxWidth: 180),
+                child: err
+                    ? Text('Unavailable',
+                        style:
+                            BkType.bodySm.copyWith(color: Bk.statusBad))
+                    : BkAmount(
+                        amount: b.display,
+                        symbol: b.asset.symbol,
+                        chain: b.asset.chain.isEmpty ? chain : b.asset.chain,
+                        usd: _fiatValue(b),
+                        label: 'Balance',
+                        alignEnd: true,
+                      ),
               ),
             ],
           ),
           // Per-asset actions on their OWN line (right-aligned Wrap) so the
           // chips never squeeze or overflow the balance — every asset, incl.
           // EVM tokens, gets a one-tap Send (+ Buy/Sell where supported).
-          if (chips.isNotEmpty) ...[
-            const SizedBox(height: 7),
+          if (addr.isNotEmpty) ...[
+            BkSpace.gapSm,
             Align(
               alignment: Alignment.centerRight,
               child: Wrap(
                 alignment: WrapAlignment.end,
-                spacing: 8,
-                runSpacing: 6,
-                children: chips,
+                spacing: BkSpace.sm,
+                runSpacing: BkSpace.xs,
+                children: [
+                  BkButton.ghost(
+                    label: 'Send ${b.asset.symbol}',
+                    icon: Icons.north_east_rounded,
+                    onPressed: () => Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (_) => MultiSendScreen(
+                                    chain: chain, initialAsset: b.asset)))
+                        .then((_) => _loadChain(c, chain)),
+                  ),
+                  if (canBuy)
+                    BkButton.ghost(
+                      label: 'Buy with card',
+                      icon: Icons.credit_card_rounded,
+                      onPressed: () => _buyWithCard(c, chain, addr, b.asset),
+                    ),
+                  if (canSell)
+                    BkButton.ghost(
+                      label: 'Sell for cash',
+                      icon: Icons.account_balance_outlined,
+                      onPressed: () =>
+                          _sellForCash(c, chain, addr, b.asset, b.display),
+                    ),
+                ],
               ),
             ),
           ],
@@ -481,134 +528,15 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
   }
 
-  Widget _buyChip(VoidCallback onTap) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: Bk.accent.withValues(alpha: 0.15),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.credit_card, size: 12, color: Bk.accent),
-            SizedBox(width: 4),
-            Text('Buy',
-                style: TextStyle(
-                    color: Bk.accent,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _sendChip(VoidCallback onTap) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          border: Border.all(color: Bk.border),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.north_east, size: 12, color: Bk.text),
-            SizedBox(width: 4),
-            Text('Send',
-                style: TextStyle(
-                    color: Bk.text, fontSize: 11, fontWeight: FontWeight.w700)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _sellChip(VoidCallback onTap) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: Bk.muted.withValues(alpha: 0.15),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.account_balance_outlined, size: 12, color: Bk.muted),
-            SizedBox(width: 4),
-            Text('Sell',
-                style: TextStyle(
-                    color: Bk.muted,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// BLOCK is not on MoonPay — acquire it by swapping a coin you already hold
-  /// (USDC, ETH, …) for BLOCK against Blockle Liquidity, the fee-funded treasury.
-  Widget _blockBuyNote(MultichainController c) {
-    return Container(
-      margin: const EdgeInsets.only(top: 8),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: Bk.surface2,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            'BLOCK isn’t available to buy with a card. Get it by swapping a coin '
-            'you already hold — USDC, ETH and more — for BLOCK against Blockle '
-            'Liquidity, the fee-funded treasury.',
-            style: TextStyle(color: Bk.muted, fontSize: 11),
-          ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: InkWell(
-              onTap: () => Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const LiquidityScreen())),
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                decoration: BoxDecoration(
-                  color: Bk.accent.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.swap_horiz, size: 12, color: Bk.accent),
-                    SizedBox(width: 5),
-                    Text('Swap for BLOCK',
-                        style: TextStyle(
-                            color: Bk.accent,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  /// BLOCK is not on MoonPay, and with Blockle Liquidity retired there is no
+  /// in-app swap for it either. Say so plainly rather than offer a route that
+  /// no longer exists — this notice used to point at the treasury swap, which
+  /// would now send someone to a page that is gone, or to an empty pool.
+  Widget _blockBuyNote() => const BkNotice(
+        message: 'BLOCK cannot be bought with a card, and there is no in-app '
+            'swap for it. You can mine it, or receive it from someone who has.',
+        icon: Icons.info_outline_rounded,
+      );
 
   /// Build the MoonPay widget URL for [asset] on [chain] and open it — the
   /// in-app webview on mobile/desktop, a new browser tab on web. MoonPay hosts
@@ -626,7 +554,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
       colorCode: '#7C5CFF',
     );
     if (url == null) {
-      _snack('Buying ${asset.symbol} with a card isn’t available yet.');
+      _snack('Buying ${asset.symbol} with a card isn’t available yet.',
+          tone: BkTone.warn,
+          fix: 'Receive it from elsewhere, or buy a supported asset and swap.');
       return;
     }
     if (!mounted) return;
@@ -663,7 +593,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
       colorCode: '#7C5CFF',
     );
     if (url == null) {
-      _snack('Selling ${asset.symbol} for cash isn’t available yet.');
+      _snack('Selling ${asset.symbol} for cash isn’t available yet.',
+          tone: BkTone.warn, fix: 'Try a different asset.');
       return;
     }
     if (!mounted) return;
@@ -679,65 +610,44 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
   }
 
-  Widget _pqBadge(bool isPq) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-      decoration: BoxDecoration(
-        color: (isPq ? Bk.good : Bk.muted).withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        isPq ? 'post-quantum' : 'classical',
-        style: TextStyle(
-            color: isPq ? Bk.good : Bk.muted,
-            fontSize: 9,
-            fontWeight: FontWeight.w700),
-      ),
-    );
-  }
+  // ---- sheets --------------------------------------------------------------
 
-  // ---- dialogs -------------------------------------------------------------
-
-  Future<void> _setupVaultDialog(MultichainController c) async {
+  Future<void> _setupVaultSheet(MultichainController c) async {
     final pw = TextEditingController();
     final mnemonic = TextEditingController();
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: Bk.surface,
-        title: const Text('Set up multi-chain'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-                'Leave the phrase blank to generate a new 12-word recovery phrase, '
-                'or paste an existing BIP39 phrase to import.',
-                style: TextStyle(color: Bk.muted, fontSize: 12)),
-            const SizedBox(height: 12),
-            TextField(
-              controller: mnemonic,
-              minLines: 2,
-              maxLines: 3,
-              decoration: const InputDecoration(
-                  labelText: 'Recovery phrase (optional)',
-                  hintText: 'word word word …'),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: pw,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: 'Vault password'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Create')),
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'Add your other chains',
+      subtitle: 'One recovery phrase derives your ETH, Base, BTC, LTC, DOGE and '
+          'SOL accounts.',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Recovery phrase (optional)',
+            controller: mnemonic,
+            mono: true,
+            minLines: 2,
+            maxLines: 3,
+            showPaste: true,
+            hintText: 'word word word …',
+            helper: 'Leave blank to generate a brand-new 12-word phrase.',
+          ),
+          BkSpace.gapLg,
+          BkField(
+            label: 'Password for these chains',
+            controller: pw,
+            obscureText: true,
+            helper: 'Needed each time you unlock them on this device.',
+          ),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Create',
+          onPressed: () => Navigator.of(sheetCtx).pop(true),
+        ),
       ),
     );
     if (res != true) return;
@@ -745,34 +655,37 @@ class _AccountsScreenState extends State<AccountsScreen> {
       await c.setupVault(pw.text,
           mnemonic: mnemonic.text.trim().isEmpty ? null : mnemonic.text.trim());
       await _loadAll();
-      _snack('Multi-chain accounts enabled');
+      _snack('Multi-chain accounts enabled', tone: BkTone.good);
     } catch (e) {
-      _snack(e.toString().replaceFirst('Exception: ', ''));
+      _snack(e.toString().replaceFirst('Exception: ', ''),
+          tone: BkTone.bad, fix: 'Check the phrase and password, then retry.');
     }
   }
 
-  Future<void> _unlockVaultDialog(MultichainController c) async {
+  Future<void> _unlockVaultSheet(MultichainController c) async {
     final pw = TextEditingController();
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: Bk.surface,
-        title: const Text('Unlock multi-chain'),
-        content: TextField(
-          controller: pw,
-          obscureText: true,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: 'Vault password'),
-          onSubmitted: (_) => Navigator.pop(context, true),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Unlock')),
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'Unlock your chains',
+      builder: (sheetCtx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Password',
+            controller: pw,
+            obscureText: true,
+            autofocus: true,
+            onSubmitted: (_) => Navigator.of(sheetCtx).pop(true),
+            helper: 'The password you set when you added these chains.',
+          ),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Unlock',
+          onPressed: () => Navigator.of(sheetCtx).pop(true),
+        ),
       ),
     );
     if (res != true) return;
@@ -780,51 +693,60 @@ class _AccountsScreenState extends State<AccountsScreen> {
     if (ok) {
       await _loadAll();
     } else {
-      _snack('Wrong password or vault unavailable');
+      _snack('That password did not unlock the wallet',
+          tone: BkTone.bad, fix: 'Check for typos and try again.');
     }
   }
 
-  Future<void> _addTokenDialog(MultichainController c, String chain) async {
+  Future<void> _addTokenSheet(MultichainController c, String chain) async {
     final addr = TextEditingController();
     final sym = TextEditingController();
     final dec = TextEditingController(text: '6');
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: Bk.surface,
-        title: Text('Add ${c.chainLabel(chain)} token'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-                controller: addr,
-                decoration: const InputDecoration(
-                    labelText: 'Contract address', hintText: '0x…')),
-            const SizedBox(height: 10),
-            TextField(
-                controller: sym,
-                decoration: const InputDecoration(labelText: 'Symbol')),
-            const SizedBox(height: 10),
-            TextField(
-                controller: dec,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Decimals')),
-          ],
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Add')),
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'Add a ${c.chainLabel(chain)} token',
+      subtitle: 'Most tokens are found automatically — add one by hand only if '
+          'it is missing.',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Contract address',
+            controller: addr,
+            mono: true,
+            showPaste: true,
+            hintText: '0x…',
+          ),
+          BkSpace.gapLg,
+          BkField(
+            label: 'Ticker',
+            controller: sym,
+            hintText: 'USDC',
+          ),
+          BkSpace.gapLg,
+          BkField(
+            label: 'Decimals',
+            controller: dec,
+            keyboardType: TextInputType.number,
+            mono: true,
+            helper: 'Usually 6 for stablecoins, 18 for most other tokens.',
+          ),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Add token',
+          onPressed: () => Navigator.of(sheetCtx).pop(true),
+        ),
       ),
     );
     if (res != true) return;
     final a = addr.text.trim();
     if (!RegExp(r'^0x[0-9a-fA-F]{40}$').hasMatch(a)) {
-      _snack('Enter a valid 0x… contract address');
+      _snack('That is not a valid contract address',
+          tone: BkTone.bad,
+          fix: 'It should start with 0x and be 42 characters long.');
       return;
     }
     await c.addToken(AssetRef(
@@ -837,10 +759,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
     await _loadChain(c, chain);
   }
 
-  void _snack(String m) {
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
-    }
+  void _snack(String m, {BkTone tone = BkTone.neutral, String? fix}) {
+    if (mounted) bkSnack(context, m, tone: tone, fix: fix);
   }
 }
 
@@ -903,6 +823,14 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
     // Pre-select a specific holding when opened from its row (native stays null).
     final ia = widget.initialAsset;
     if (ia != null && ia.kind != 'native') _asset = ia;
+  }
+
+  @override
+  void dispose() {
+    _to.dispose();
+    _amt.dispose();
+    _feeRate.dispose();
+    super.dispose();
   }
 
   @override
@@ -1070,8 +998,6 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
   Future<bool> _presentReview(
       sec.Inspection insp, String address, String source, String typed) {
     final label = context.read<MultichainController>().chainLabel(widget.chain);
-    // The shared sheet is themed with the ported BotTokens — wrap in a BotTheme
-    // so it renders identically wherever it's invoked from.
     return showSecuritySheet(
       context,
       SecuritySheetConfig.fromInspection(
@@ -1097,6 +1023,18 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
     });
     try {
       final res = await c.registry.get(widget.chain).broadcast(built);
+      // CLEAR THE AMOUNT ON SUCCESS, so a sent transaction cannot be sent twice
+      // by a stray tap. Clearing `_built` alone only removed the Broadcast
+      // button: the recipient and the amount stayed filled in, directly below a
+      // green "Sent. The network has your transaction." notice, with a live
+      // "Review send" beneath them. The screen simultaneously said the money had
+      // gone and offered to send the same amount again.
+      //
+      // The RECIPIENT is deliberately kept — paying the same person twice in a
+      // row is a normal thing to want, and retyping an address is where people
+      // make mistakes. The amount is the part that must be stated again on
+      // purpose, which is also why the Review button goes inert until it is.
+      _amt.clear();
       setState(() {
         _busy = false;
         _okTxid = res.txid;
@@ -1128,7 +1066,7 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
     final addr = acct?.address ?? '';
     if (!mounted) return;
     if (addr.isEmpty) {
-      setState(() => _error = 'Unlock the vault to receive gas first.');
+      setState(() => _error = 'Unlock the wallet to receive the network coin first.');
       return;
     }
     // A small, practical minimum for a handful of transactions.
@@ -1157,271 +1095,270 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
     );
   }
 
+  Future<void> _pickAsset(List<AssetRef> assets) async {
+    final picked = await bkShowSheet<String>(
+      context,
+      title: 'What are you sending?',
+      builder: (sheetCtx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkTileGroup(children: [
+            for (final a in assets)
+              BkTile(
+                title: a.symbol,
+                subtitle: a.kind == 'native'
+                    ? 'The network’s own coin'
+                    : 'Token on this network',
+                onTap: () => Navigator.of(sheetCtx).pop(a.address ?? '@native'),
+              ),
+          ]),
+          BkSpace.gapSm,
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _asset = assets.firstWhere((a) => (a.address ?? '@native') == picked,
+          orElse: () => assets.first);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.watch<MultichainController>();
     final assets = _assets(c);
     _asset ??= assets.first;
     final label = c.chainLabel(widget.chain);
-    final feeHint = _feeHint(widget.chain, c.isEvmChain(widget.chain));
+    final sel = _asset ?? c.registry.get(widget.chain).native;
+    final reviewing = _built != null;
 
-    return Scaffold(
-      appBar: AppBar(title: Text('Send on $label')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          DropdownButtonFormField<String>(
-            initialValue: _asset?.address ?? '@native',
-            dropdownColor: Bk.surface2,
-            decoration: const InputDecoration(labelText: 'Asset'),
-            items: [
-              for (final a in assets)
-                DropdownMenuItem(
-                  value: a.address ?? '@native',
-                  child: Text('${a.symbol}${a.kind == 'native' ? '' : ' (token)'}'),
-                ),
-            ],
-            onChanged: (v) => setState(() {
-              _asset = assets.firstWhere(
-                  (a) => (a.address ?? '@native') == v,
-                  orElse: () => assets.first);
-            }),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _to,
-            decoration: const InputDecoration(
-              labelText: 'Recipient address or name',
-              hintText: 'alice.eth · toly.sol · a saved label · 0x…',
-            ),
-          ),
-          if (_resolvedAddress != null) ...[
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: Bk.accent.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Bk.accent.withValues(alpha: 0.5)),
-              ),
-              child: Row(children: [
-                const Icon(Icons.check_circle_outline, size: 15, color: Bk.accent),
-                const SizedBox(width: 9),
+    return BkScaffold(
+      title: 'Send on $label',
+      subtitle: reviewing
+          ? 'Check the details below — a sent transfer cannot be reversed.'
+          : 'Double-check the recipient. Transfers cannot be reversed.',
+      scrollable: true,
+      footer: reviewing
+          ? Row(
+              children: [
                 Expanded(
-                  child: Text(
-                    _resolvedName != null
-                        ? '$_resolvedName (${_resolvedSource?.toUpperCase()}) → ${_shortAddr(_resolvedAddress!)}'
-                        : 'Sending to ${_shortAddr(_resolvedAddress!)}',
-                    style: kMono.copyWith(fontSize: 11, color: Bk.accent),
+                  child: BkButton.secondary(
+                    label: 'Back',
+                    onPressed: _busy ? null : () => setState(() => _built = null),
                   ),
                 ),
-              ]),
+                BkSpace.hMd,
+                Expanded(
+                  child: BkButton.primary(
+                    label: 'Confirm & send',
+                    loading: _busy,
+                    onPressed: _busy ? null : _broadcast,
+                  ),
+                ),
+              ],
+            )
+          : BkButton.primary(
+              label: 'Review send',
+              loading: _busy,
+              onPressed: _busy ? null : _review,
+            ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (_error != null) ...[
+            BkErrorBanner(
+              message: _error!,
+              fix: _looksLikeGasShortfall(_error!)
+                  ? 'You need a little ${c.chainTicker(widget.chain)} to pay the '
+                      'network fee.'
+                  : 'Check the recipient and the amount, then review again.',
+              actionLabel: (_looksLikeGasShortfall(_error!) &&
+                      !moonpayIsBlock(widget.chain) &&
+                      moonpayCurrencyCode(widget.chain) != null &&
+                      c.moonpayConfig.featureBuy)
+                  ? 'Buy ${c.chainTicker(widget.chain)} with a card'
+                  : null,
+              onAction: (_looksLikeGasShortfall(_error!) &&
+                      !moonpayIsBlock(widget.chain) &&
+                      moonpayCurrencyCode(widget.chain) != null &&
+                      c.moonpayConfig.featureBuy)
+                  ? () => _buyGasWithCard(c)
+                  : null,
+              onDismiss: () => setState(() => _error = null),
+            ),
+            BkSpace.gapLg,
+          ],
+          if (_okTxid != null) ...[
+            const BkNotice(
+              message: 'Sent. The network has your transaction.',
+              tone: BkTone.good,
+              icon: Icons.check_circle_outline_rounded,
+            ),
+            BkSpace.gapSm,
+            BkKeyValue(
+              label: 'Transaction id',
+              text: _okTxid,
+              mono: true,
+            ),
+            BkSpace.gapLg,
+          ],
+          BkTileGroup(children: [
+            BkTile(
+              title: 'Sending',
+              subtitle: sel.kind == 'native'
+                  ? 'The network’s own coin'
+                  : 'Token on $label',
+              value: sel.symbol,
+              onTap: assets.length > 1 ? () => _pickAsset(assets) : null,
+              chevron: assets.length > 1,
+            ),
+          ]),
+          BkSpace.gapLg,
+          BkField(
+            label: 'Send to',
+            controller: _to,
+            mono: true,
+            showPaste: true,
+            hintText: 'alice.eth · toly.sol · a saved label · 0x…',
+            helper: 'A name, a saved contact, or a full address.',
+          ),
+          if (_resolvedAddress != null) ...[
+            BkSpace.gapSm,
+            BkNotice(
+              message: _resolvedName != null
+                  ? '$_resolvedName (${_resolvedSource?.toUpperCase()}) resolves to '
+                      '${_shortAddr(_resolvedAddress!)}'
+                  : 'Sending to ${_shortAddr(_resolvedAddress!)}',
+              tone: BkTone.brand,
+              icon: Icons.check_circle_outline_rounded,
             ),
           ],
-          const SizedBox(height: 12),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: 'Amount (${sel.symbol})',
             controller: _amt,
+            mono: true,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(labelText: 'Amount (${_asset?.symbol ?? ''})'),
+            hintText: '0.0',
             // Typing an exact amount cancels the gas-reserving Max mode.
             onChanged: (_) {
               if (_sendMax) setState(() => _sendMax = false);
             },
           ),
-          // Quick amounts — 25% / 50% / Max of the selected asset's balance.
-          const SizedBox(height: 8),
-          Row(children: [
-            for (final p in const [25, 50, 100])
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: OutlinedButton(
-                  onPressed: () => _setPct(c, p),
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    side: const BorderSide(color: Bk.border),
-                  ),
-                  child: Text(p == 100 ? 'Max' : '$p%',
-                      style: const TextStyle(fontSize: 12.5)),
-                ),
-              ),
-            const Spacer(),
-            Builder(builder: (_) {
-              final sel = _asset ?? c.registry.get(widget.chain).native;
-              final base = _selectedBase(c);
-              return Text('Balance ${formatUnits(base.toString(), sel.decimals)}',
-                  style: const TextStyle(fontSize: 11.5, color: Bk.muted));
-            }),
-          ]),
-          if (widget.chain == 'xrp' || widget.chain == 'stellar') ...[
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: Bk.warn.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Bk.warn.withValues(alpha: 0.5)),
-              ),
-              child: Row(children: [
-                const Icon(Icons.info_outline, size: 15, color: Bk.warn),
-                const SizedBox(width: 9),
-                Expanded(
-                  child: Text(
-                    widget.chain == 'xrp'
-                        ? 'XRP keeps a 10 XRP base reserve — the account cannot drop below it, and the destination must already exist (or be funded with ≥10 XRP).'
-                        : 'Stellar keeps a 1 XLM base reserve per account — the balance cannot drop below it, and the destination must already exist.',
-                    style: const TextStyle(fontSize: 11, color: Bk.warn),
+          BkSpace.gapSm,
+          Row(
+            children: [
+              for (final p in const [25, 50, 100])
+                Padding(
+                  padding: const EdgeInsets.only(right: BkSpace.sm),
+                  child: BkChip(
+                    label: p == 100 ? 'Max' : '$p%',
+                    onTap: () => _setPct(c, p),
                   ),
                 ),
-              ]),
-            ),
-          ],
-          const SizedBox(height: 12),
-          TextField(
-            controller: _feeRate,
-            keyboardType: TextInputType.number,
-            decoration: InputDecoration(labelText: feeHint),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 12),
-            Text(_error!, style: const TextStyle(color: Bk.bad)),
-            // C3 GAS TOP-UP — when the send failed for lack of native gas and
-            // gas-sponsorship doesn't cover it, offer a one-tap minimal card BUY
-            // of the chain's native gas token (hidden for BLOCK / unsupported).
-            if (_looksLikeGasShortfall(_error!) &&
-                !moonpayIsBlock(widget.chain) &&
-                moonpayCurrencyCode(widget.chain) != null &&
-                c.moonpayConfig.featureBuy) ...[
-              const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: () => _buyGasWithCard(c),
-                icon: const Icon(Icons.credit_card, size: 16),
-                label: Text('Buy ${c.chainTicker(widget.chain)} for gas'),
+              const Spacer(),
+              Flexible(
+                child: BkAmount(
+                  amount: formatUnits(_selectedBase(c).toString(), sel.decimals),
+                  symbol: sel.symbol,
+                  chain: sel.chain.isEmpty ? widget.chain : sel.chain,
+                  size: BkAmountSize.caption,
+                  label: 'Balance',
+                  alignEnd: true,
+                ),
               ),
             ],
+          ),
+          if (_sendMax) ...[
+            BkSpace.gapSm,
+            const Text(
+              'Max sends everything except the network fee, which is worked out '
+              'when you review.',
+              style: BkType.caption,
+            ),
           ],
+          if (widget.chain == 'xrp' || widget.chain == 'stellar') ...[
+            BkSpace.gapLg,
+            BkNotice(
+              message: widget.chain == 'xrp'
+                  ? 'XRP keeps a 10 XRP base reserve — the account cannot drop '
+                      'below it, and the destination must already exist (or be '
+                      'funded with at least 10 XRP).'
+                  : 'Stellar keeps a 1 XLM base reserve per account — the balance '
+                      'cannot drop below it, and the destination must already exist.',
+              tone: BkTone.warn,
+            ),
+          ],
+          BkSpace.gapLg,
+          BkField(
+            label: 'Network fee (optional)',
+            controller: _feeRate,
+            keyboardType: TextInputType.number,
+            mono: true,
+            helper: 'Leave blank and the wallet picks a sensible fee. '
+                '${_feeHint(widget.chain, c.isEvmChain(widget.chain))}',
+          ),
           if (_built != null) ...[
-            const SizedBox(height: 16),
-            _reviewCard(_built!),
-          ],
-          if (_okTxid != null) ...[
-            const SizedBox(height: 16),
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Bk.good.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Bk.good.withValues(alpha: 0.4)),
-              ),
+            BkSpace.gapXl,
+            const BkSectionHeader(
+              title: 'Review',
+              padding: EdgeInsets.only(bottom: BkSpace.sm),
+            ),
+            BkCard(
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(mainAxisSize: MainAxisSize.min, children: [
-                    const Text('Broadcast',
-                        style: TextStyle(
-                            color: Bk.good, fontWeight: FontWeight.w700)),
-                    const SizedBox(width: 6),
-                    AppIcons.icon('check', size: 15, color: Bk.good),
-                  ]),
-                  const SizedBox(height: 4),
-                  Text(_okTxid!, style: kMono.copyWith(fontSize: 11)),
+                  BkKeyValue(
+                      label: 'To', text: _built!.summary.to, mono: true),
+                  const BkDivider(),
+                  BkKeyValue(
+                    label: 'Amount',
+                    value: BkAmount(
+                      amount: formatUnits(_built!.summary.amount, sel.decimals),
+                      symbol: sel.symbol,
+                      chain: sel.chain.isEmpty ? widget.chain : sel.chain,
+                      alignEnd: true,
+                    ),
+                    emphasize: true,
+                  ),
+                  const BkDivider(),
+                  BkKeyValue(
+                    label: 'Network fee',
+                    hint: 'Paid to the network, not to Blockle',
+                    text: _built!.fee,
+                  ),
+                  const BkDivider(),
+                  BkKeyValue(
+                      label: 'Transaction id',
+                      text: _built!.txid,
+                      mono: true),
                 ],
               ),
             ),
           ],
-          const SizedBox(height: 22),
-          if (_built == null)
-            FilledButton(
-              onPressed: _busy ? null : _review,
-              child: _busy
-                  ? const SizedBox(
-                      height: 22,
-                      width: 22,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Text('Review'),
-            )
-          else
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: _busy ? null : () => setState(() => _built = null),
-                    child: const Text('Back'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton(
-                    onPressed: _busy ? null : _broadcast,
-                    child: _busy
-                        ? const SizedBox(
-                            height: 22,
-                            width: 22,
-                            child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Text('Confirm & broadcast'),
-                  ),
-                ),
-              ],
-            ),
+          BkSpace.gapXl,
         ],
       ),
     );
   }
 
-  Widget _reviewCard(BuiltTx b) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Bk.surface2,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Bk.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('Review',
-              style: TextStyle(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          _kv('To', b.summary.to),
-          _kv('Amount', b.summary.amount),
-          _kv('Network fee', b.fee),
-          _kv('Txid', b.txid),
-        ],
-      ),
-    );
-  }
-
-  Widget _kv(String k, String v) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-                width: 90,
-                child: Text(k,
-                    style: const TextStyle(color: Bk.muted, fontSize: 12))),
-            Expanded(child: Text(v, style: kMono.copyWith(fontSize: 11))),
-          ],
-        ),
-      );
-
+  /// The chain-specific fee unit, kept as a plain-language hint under the
+  /// "Network fee" field instead of as its jargon label.
   String _feeHint(String chain, bool isEvm) {
     switch (chain) {
       case 'bitcoin':
       case 'litecoin':
       case 'dogecoin':
-        return 'Fee rate (sat/vB, optional)';
+        return 'Advanced: a fee rate in sat/vB.';
       case 'block':
-        return 'Network fee (base units, optional)';
+        return 'Advanced: a fee in base units.';
       case 'xrp':
-        return 'Fee (drops, optional — default 10)';
+        return 'Advanced: a fee in drops (default 10).';
       case 'stellar':
-        return 'Base fee (stroops, optional — default 100)';
+        return 'Advanced: a base fee in stroops (default 100).';
       default:
         return isEvm
-            ? 'Max fee per gas (wei, optional)'
-            : 'Fee (optional)';
+            ? 'Advanced: max fee per gas, in wei.'
+            : 'Advanced: a custom fee.';
     }
   }
 }
@@ -1437,73 +1374,80 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
   @override
   Widget build(BuildContext context) {
     final c = context.watch<MultichainController>();
-    return Scaffold(
-      appBar: AppBar(title: const Text('Endpoints')),
-      body: ListView(
-        padding: const EdgeInsets.all(18),
+    return BkScaffold(
+      title: 'Networks',
+      subtitle: 'Where this wallet reads each chain from. Configuration only — '
+          'no keys are stored here.',
+      scrollable: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-              'Override the public default RPC / Esplora endpoints. Endpoints are '
-              'configuration only — no key material is stored here.',
-              style: TextStyle(color: Bk.muted, fontSize: 12)),
-          const SizedBox(height: 14),
-          for (final chain in kDisplayChains)
-            if (chain != 'block') _endpointTile(c, chain),
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              const Expanded(
-                child: Text('Custom networks',
-                    style: TextStyle(fontWeight: FontWeight.w700)),
-              ),
-              TextButton.icon(
-                onPressed: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                        builder: (_) => const CustomNetworkEditScreen())),
-                icon: const Icon(Icons.add, size: 16),
-                label: const Text('Add network'),
-              ),
-            ],
+          const BkSectionHeader(
+            title: 'Node addresses',
+            subtitle: 'Override the public defaults if you run your own node.',
+            padding: EdgeInsets.only(bottom: BkSpace.sm),
           ),
-          const Text(
-              'Add any EVM network by chain ID + RPC URL. It uses the same '
-              'account/address as your other EVM chains. Network definitions are '
-              'configuration, not secrets.',
-              style: TextStyle(color: Bk.muted, fontSize: 12)),
-          const SizedBox(height: 8),
+          BkTileGroup(children: [
+            for (final chain in kDisplayChains)
+              if (chain != 'block') _endpointTile(c, chain),
+          ]),
+          BkSectionHeader(
+            title: 'Custom networks',
+            subtitle: 'Any EVM network, by chain ID and node address.',
+            actionLabel: 'Add',
+            onAction: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const CustomNetworkEditScreen())),
+          ),
           if (c.customNetworks.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 6),
-              child: Text('No custom networks yet.',
-                  style: TextStyle(color: Bk.muted, fontSize: 12)),
+            const BkCard(
+              child: BkEmptyState(
+                compact: true,
+                icon: Icons.lan_outlined,
+                headline: 'No custom networks',
+                body: 'Add one and it uses the same account and address as your '
+                    'other EVM chains.',
+              ),
             )
           else
-            for (final n in c.customNetworks) _customNetTile(c, n),
-          const SizedBox(height: 20),
-          const Text('Token auto-detect',
-              style: TextStyle(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 4),
-          const Text(
+            BkTileGroup(children: [
+              for (final n in c.customNetworks) _customNetTile(c, n),
+            ]),
+          const BkSectionHeader(
+            title: 'Tokens',
+            padding: EdgeInsets.only(top: BkSpace.xl, bottom: BkSpace.sm),
+          ),
+          const BkCard(
+            tone: BkCardTone.nested,
+            child: Text(
               'Every ERC-20 you hold on Ethereum, Base, Arbitrum, Optimism and '
-              'Polygon is auto-listed out of the box — Blockle supplies the '
-              'indexer, there is nothing to configure. BNB Chain and Avalanche '
-              'use the built-in known-token list.',
-              style: TextStyle(color: Bk.muted, fontSize: 12)),
-          const SizedBox(height: 20),
-          const Text('Buy & sell with card (MoonPay)',
-              style: TextStyle(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 4),
-          const Text(
-              'Buy crypto with a card or bank, or sell it back to cash, via '
-              'MoonPay. The publishable key below is client-side and safe. '
-              'MoonPay handles KYC, payment and payout — this wallet never sees '
-              'card or banking data. BLOCK is not on MoonPay; buy/sell a '
+              'Polygon is listed automatically — Blockle supplies the indexer, '
+              'there is nothing to configure. BNB Chain and Avalanche use the '
+              'built-in known-token list.',
+              style: BkType.bodySm,
+            ),
+          ),
+          const BkSectionHeader(
+            title: 'Buy and sell with a card',
+            subtitle: 'Handled by MoonPay.',
+            padding: EdgeInsets.only(top: BkSpace.xl, bottom: BkSpace.sm),
+          ),
+          const BkCard(
+            tone: BkCardTone.nested,
+            child: Text(
+              'MoonPay handles identity checks, payment and payout — this wallet '
+              'never sees card or banking data. BLOCK is not on MoonPay: buy a '
               'supported asset and swap to or from BLOCK.',
-              style: TextStyle(color: Bk.muted, fontSize: 12)),
-          const SizedBox(height: 8),
-          _moonpayTile(c),
-          _moonpaySignerTile(c),
+              style: BkType.bodySm,
+            ),
+          ),
+          BkSpace.gapLg,
+          BkTileGroup(children: [
+            _moonpayTile(c),
+            _moonpaySignerTile(c),
+          ]),
+          BkSpace.gapXl,
         ],
       ),
     );
@@ -1512,115 +1456,114 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
   Widget _moonpayTile(MultichainController c) {
     final cfg = c.moonpayConfig;
     final live = cfg.isLive;
-    return Card(
-      child: ListTile(
-        title: const Text('MoonPay publishable key'),
-        subtitle: Text(
-            '${c.hasMoonpayApiKeyOverride ? 'custom' : 'default'} · '
-            '${live ? 'LIVE' : 'sandbox'}\n${cfg.apiKey}',
-            style: kMono.copyWith(
-                fontSize: 11, color: live ? Bk.good : Bk.muted),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis),
-        isThreeLine: true,
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (c.hasMoonpayApiKeyOverride)
-              IconButton(
-                icon: const Icon(Icons.restore, size: 18, color: Bk.muted),
-                onPressed: () => c.setMoonpayApiKey(null),
-              ),
-            IconButton(
-              icon: const Icon(Icons.edit, size: 18, color: Bk.muted),
-              onPressed: () => _editMoonpayKeyDialog(c),
+    return BkTile(
+      title: 'MoonPay key',
+      subtitle: '${c.hasMoonpayApiKeyOverride ? 'Custom' : 'Default'} · ${cfg.apiKey}',
+      onTap: () => _editMoonpayKeySheet(c),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BkBadge(
+            label: live ? 'Live' : 'Sandbox',
+            tone: live ? BkTone.good : BkTone.neutral,
+            dot: true,
+          ),
+          if (c.hasMoonpayApiKeyOverride)
+            BkIconButton(
+              icon: Icons.restore_rounded,
+              tooltip: 'Use the default key',
+              color: Bk.textSecondary,
+              onPressed: () => c.setMoonpayApiKey(null),
             ),
-          ],
-        ),
+          const Icon(Icons.chevron_right_rounded,
+              size: 20, color: Bk.textTertiary),
+        ],
       ),
     );
   }
 
   Widget _moonpaySignerTile(MultichainController c) {
     final signer = c.moonpayConfig.signerUrl ?? '';
-    return Card(
-      child: ListTile(
-        title: const Text('MoonPay URL signer (optional)'),
-        subtitle: Text(
-            signer.isEmpty
-                ? 'not set — unsigned sandbox URLs (production needs a signer)'
-                : signer,
-            style: kMono.copyWith(fontSize: 11),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (signer.isNotEmpty)
-              IconButton(
-                icon: const Icon(Icons.clear, size: 18, color: Bk.muted),
-                onPressed: () => c.setMoonpaySignerUrl(null),
-              ),
-            IconButton(
-              icon: const Icon(Icons.edit, size: 18, color: Bk.muted),
-              onPressed: () => _editMoonpaySignerDialog(c),
+    return BkTile(
+      title: 'MoonPay URL signer',
+      subtitle: signer.isEmpty
+          ? 'Not set — unsigned sandbox links only'
+          : signer,
+      onTap: () => _editMoonpaySignerSheet(c),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (signer.isNotEmpty)
+            BkIconButton(
+              icon: Icons.clear_rounded,
+              tooltip: 'Clear the signer',
+              color: Bk.textSecondary,
+              onPressed: () => c.setMoonpaySignerUrl(null),
             ),
-          ],
-        ),
+          const Icon(Icons.chevron_right_rounded,
+              size: 20, color: Bk.textTertiary),
+        ],
       ),
     );
   }
 
-  Future<void> _editMoonpayKeyDialog(MultichainController c) async {
+  Future<void> _editMoonpayKeySheet(MultichainController c) async {
     final ctrl = TextEditingController(
         text: c.hasMoonpayApiKeyOverride ? c.moonpayConfig.apiKey : '');
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: Bk.surface,
-        title: const Text('MoonPay publishable key'),
-        content: TextField(
-          controller: ctrl,
-          decoration: const InputDecoration(
-              labelText: 'pk_test_… or pk_live_…',
-              hintText: 'leave blank to use the default'),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Save')),
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'MoonPay key',
+      subtitle: 'The publishable key is client-side and safe to store here.',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Publishable key',
+            controller: ctrl,
+            mono: true,
+            showPaste: true,
+            hintText: 'pk_test_… or pk_live_…',
+            helper: 'Leave blank to use the built-in default.',
+          ),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Save',
+          onPressed: () => Navigator.of(sheetCtx).pop(true),
+        ),
       ),
     );
     if (res != true) return;
     await c.setMoonpayApiKey(ctrl.text.trim());
   }
 
-  Future<void> _editMoonpaySignerDialog(MultichainController c) async {
+  Future<void> _editMoonpaySignerSheet(MultichainController c) async {
     final ctrl = TextEditingController(text: c.moonpayConfig.signerUrl ?? '');
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: Bk.surface,
-        title: const Text('MoonPay URL signer'),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: TextInputType.url,
-          decoration: const InputDecoration(
-              labelText: 'Signer endpoint URL',
-              hintText: 'https://…/moonpay/sign'),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Save')),
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'MoonPay URL signer',
+      subtitle: 'Production links must be signed by your own endpoint.',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: 'Signer address',
+            controller: ctrl,
+            mono: true,
+            showPaste: true,
+            keyboardType: TextInputType.url,
+            hintText: 'https://…/moonpay/sign',
+          ),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Save',
+          onPressed: () => Navigator.of(sheetCtx).pop(true),
+        ),
       ),
     );
     if (res != true) return;
@@ -1628,52 +1571,35 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
   }
 
   Widget _customNetTile(MultichainController c, CustomNetwork n) {
-    return Card(
-      child: ListTile(
-        title: Text(n.name),
-        subtitle: Text(
-            'chain ${n.chainId} · ${n.nativeSymbol}\n${n.rpcUrl}',
-            style: kMono.copyWith(fontSize: 11),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis),
-        isThreeLine: true,
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: const Icon(Icons.edit, size: 18, color: Bk.muted),
-              onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (_) =>
-                          CustomNetworkEditScreen(existing: n))),
-            ),
-            IconButton(
-              icon: const Icon(Icons.delete_outline, size: 18, color: Bk.bad),
-              onPressed: () async {
-                final ok = await showDialog<bool>(
-                  context: context,
-                  builder: (_) => AlertDialog(
-                    backgroundColor: Bk.surface,
-                    title: Text('Remove ${n.name}?'),
-                    content: const Text(
-                        'This removes the network definition from this wallet. '
-                        'Your funds are unaffected.'),
-                    actions: [
-                      TextButton(
-                          onPressed: () => Navigator.pop(context, false),
-                          child: const Text('Cancel')),
-                      FilledButton(
-                          onPressed: () => Navigator.pop(context, true),
-                          child: const Text('Remove')),
-                    ],
-                  ),
-                );
-                if (ok == true) await c.removeCustomNetwork(n.id);
-              },
-            ),
-          ],
-        ),
+    return BkTile(
+      title: n.name,
+      subtitle: 'Chain ${n.chainId} · ${n.nativeSymbol}\n${n.rpcUrl}',
+      onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute(
+              builder: (_) => CustomNetworkEditScreen(existing: n))),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BkIconButton(
+            icon: Icons.delete_outline_rounded,
+            tooltip: 'Remove ${n.name}',
+            destructive: true,
+            onPressed: () async {
+              final ok = await bkConfirmDestructive(
+                context,
+                title: 'Remove ${n.name}?',
+                message: 'This removes the network from this wallet. Your funds '
+                    'are not affected and you can add it again later.',
+                confirmLabel: 'Remove network',
+              );
+              if (!ok || !mounted) return;
+              await c.removeCustomNetwork(n.id);
+            },
+          ),
+          const Icon(Icons.chevron_right_rounded,
+              size: 20, color: Bk.textTertiary),
+        ],
       ),
     );
   }
@@ -1682,51 +1608,55 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
     final cfg = c.effectiveEndpoint(chain);
     final isUtxo = chain == 'bitcoin' || chain == 'litecoin' || chain == 'dogecoin';
     final value = isUtxo ? (cfg.esplora ?? '') : (cfg.rpcUrl ?? '');
-    return Card(
-      child: ListTile(
-        title: Text(kChainLabels[chain] ?? chain),
-        subtitle: Text(value.isEmpty ? 'not configured' : value,
-            style: kMono.copyWith(fontSize: 11), maxLines: 1, overflow: TextOverflow.ellipsis),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (c.hasEndpointOverride(chain))
-              IconButton(
-                icon: const Icon(Icons.restore, size: 18, color: Bk.muted),
-                onPressed: () => c.resetEndpoint(chain),
-              ),
-            IconButton(
-              icon: const Icon(Icons.edit, size: 18, color: Bk.muted),
-              onPressed: () => _editDialog(c, chain, isUtxo, value),
+    return BkTile(
+      title: kChainLabels[chain] ?? chain,
+      subtitle: value.isEmpty ? 'Not configured' : value,
+      onTap: () => _editEndpointSheet(c, chain, isUtxo, value),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (c.hasEndpointOverride(chain))
+            BkIconButton(
+              icon: Icons.restore_rounded,
+              tooltip: 'Use the default for ${kChainLabels[chain] ?? chain}',
+              color: Bk.textSecondary,
+              onPressed: () => c.resetEndpoint(chain),
             ),
-          ],
-        ),
+          const Icon(Icons.chevron_right_rounded,
+              size: 20, color: Bk.textTertiary),
+        ],
       ),
     );
   }
 
-  Future<void> _editDialog(
+  Future<void> _editEndpointSheet(
       MultichainController c, String chain, bool isUtxo, String current) async {
     final ctrl = TextEditingController(text: current);
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: Bk.surface,
-        title: Text('${kChainLabels[chain]} ${isUtxo ? 'Esplora' : 'RPC'}'),
-        content: TextField(
-          controller: ctrl,
-          decoration: InputDecoration(
-              labelText: isUtxo ? 'Esplora base URL' : 'RPC URL',
-              hintText: 'https://…'),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Save')),
+    final res = await bkShowSheet<bool>(
+      context,
+      title: '${kChainLabels[chain] ?? chain} node',
+      subtitle: isUtxo
+          ? 'A block-explorer API this wallet reads balances from.'
+          : 'A JSON-RPC node this wallet reads balances from.',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkField(
+            label: isUtxo ? 'Explorer address' : 'Node address',
+            controller: ctrl,
+            mono: true,
+            showPaste: true,
+            keyboardType: TextInputType.url,
+            hintText: 'https://…',
+          ),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => BkButton.primary(
+          label: 'Save',
+          onPressed: () => Navigator.of(sheetCtx).pop(true),
+        ),
       ),
     );
     if (res != true) return;
@@ -1820,8 +1750,8 @@ class _CustomNetworkEditScreenState extends State<CustomNetworkEditScreen> {
     final probed = await c.probeChainId(net.rpcUrl);
     if (probed != null && probed != net.chainId) {
       setState(() => _warn =
-          'The RPC reports chain ID $probed, but you entered ${net.chainId}. '
-          'Saving anyway — double-check the chain ID.');
+          'The node reports chain ID $probed, but you entered ${net.chainId}. '
+          'It was saved anyway — double-check the chain ID.');
     }
     try {
       await c.addCustomNetwork(net,
@@ -1844,105 +1774,103 @@ class _CustomNetworkEditScreenState extends State<CustomNetworkEditScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-          title: Text(_isEdit ? 'Edit network' : 'Add custom network')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
+    return BkScaffold(
+      title: _isEdit ? 'Edit network' : 'Add a network',
+      subtitle: 'Any EVM network. It reuses the account and address you already '
+          'have for your other EVM chains.',
+      scrollable: true,
+      footer: _warn == null
+          ? BkButton.primary(
+              label: _isEdit ? 'Save network' : 'Add network',
+              loading: _busy,
+              onPressed: _busy ? null : _save,
+            )
+          : BkButton.primary(
+              label: 'Done',
+              onPressed: () => Navigator.pop(context),
+            ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          TextField(
+          if (_error != null) ...[
+            BkErrorBanner(
+              message: _error!,
+              fix: 'Check the name, chain ID and node address, then save again.',
+              onDismiss: () => setState(() => _error = null),
+            ),
+            BkSpace.gapLg,
+          ],
+          if (_warn != null) ...[
+            BkNotice(message: _warn!, tone: BkTone.warn),
+            BkSpace.gapLg,
+          ],
+          BkField(
+            label: 'Network name',
             controller: _name,
-            decoration: const InputDecoration(
-                labelText: 'Network name', hintText: 'My EVM Network'),
+            hintText: 'My EVM Network',
           ),
-          const SizedBox(height: 12),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: 'Chain ID',
             controller: _chainId,
             keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-                labelText: 'Chain ID', hintText: '1'),
+            mono: true,
+            hintText: '1',
+            helper: 'The number the network identifies itself by.',
           ),
-          const SizedBox(height: 12),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: 'Node address',
             controller: _rpc,
             keyboardType: TextInputType.url,
-            decoration: const InputDecoration(
-                labelText: 'RPC URL', hintText: 'https://…'),
+            mono: true,
+            showPaste: true,
+            hintText: 'https://…',
           ),
-          const SizedBox(height: 12),
+          BkSpace.gapLg,
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: TextField(
+                child: BkField(
+                  label: 'Coin ticker',
                   controller: _symbol,
-                  decoration: const InputDecoration(
-                      labelText: 'Native symbol', hintText: 'ETH'),
+                  hintText: 'ETH',
                 ),
               ),
-              const SizedBox(width: 12),
+              BkSpace.hMd,
               Expanded(
-                child: TextField(
+                child: BkField(
+                  label: 'Decimals',
                   controller: _decimals,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Decimals'),
+                  mono: true,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: 'Explorer link base (optional)',
             controller: _explorer,
             keyboardType: TextInputType.url,
-            decoration: const InputDecoration(
-                labelText: 'Explorer tx base (optional)',
-                hintText: 'https://etherscan.io/tx/'),
+            mono: true,
+            hintText: 'https://etherscan.io/tx/',
+            helper: 'Used for the "view transaction" links.',
           ),
-          const SizedBox(height: 12),
-          TextField(
+          BkSpace.gapLg,
+          BkField(
+            label: 'Token indexer (optional)',
             controller: _indexer,
             keyboardType: TextInputType.url,
-            decoration: const InputDecoration(
-                labelText: 'Token indexer URL (optional)',
-                hintText: 'https://<net>.g.alchemy.com/v2/<key>'),
+            mono: true,
+            showPaste: true,
+            hintText: 'https://<net>.g.alchemy.com/v2/<key>',
+            helper: 'An Alchemy-style address turns on automatic token '
+                'detection. It may embed a read-only key; it is stored in '
+                'settings and never logged.',
           ),
-          const SizedBox(height: 6),
-          const Text(
-              'An Alchemy-style indexer URL enables ERC-20 auto-detect. It may '
-              'embed a read-only key — it is stored in settings and never logged.',
-              style: TextStyle(color: Bk.muted, fontSize: 11)),
-          if (_error != null) ...[
-            const SizedBox(height: 14),
-            Text(_error!, style: const TextStyle(color: Bk.bad)),
-          ],
-          if (_warn != null) ...[
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Bk.accent.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Bk.accent.withValues(alpha: 0.4)),
-              ),
-              child: Text(_warn!,
-                  style: const TextStyle(fontSize: 12)),
-            ),
-          ],
-          const SizedBox(height: 22),
-          if (_warn == null)
-            FilledButton(
-              onPressed: _busy ? null : _save,
-              child: _busy
-                  ? const SizedBox(
-                      height: 22,
-                      width: 22,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : Text(_isEdit ? 'Save network' : 'Add network'),
-            )
-          else
-            FilledButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Done'),
-            ),
+          BkSpace.gapXl,
         ],
       ),
     );
@@ -2044,10 +1972,12 @@ class _MoonPayRampScreenState extends State<_MoonPayRampScreen> {
   Widget build(BuildContext context) {
     final label = widget.isSell
         ? 'Sell ${widget.assetLabel} for cash'
-        : 'Buy ${widget.assetLabel} with card';
-    return Scaffold(
-      appBar: AppBar(title: Text(label)),
-      body: Stack(children: [
+        : 'Buy ${widget.assetLabel} with a card';
+    return BkScaffold(
+      title: label,
+      largeTitle: false,
+      padded: false,
+      child: Stack(children: [
         InAppWebView(
           initialUrlRequest: URLRequest(url: WebUri(widget.url)),
           initialSettings: InAppWebViewSettings(
@@ -2092,11 +2022,10 @@ class _MoonPayRampScreenState extends State<_MoonPayRampScreen> {
     final st = (s?.status ?? 'pending').toLowerCase();
     final failed = st.contains('fail');
     final completed = st == 'completed';
-    final color = failed ? Bk.bad : (completed ? Bk.good : Bk.accent);
     final text = s == null
         ? 'Confirming your transaction…'
         : failed
-            ? 'Transaction failed — a failed order is never charged.'
+            ? 'The transaction failed — a failed order is never charged.'
             : completed
                 ? (widget.isSell
                     ? 'Sold — cash is on its way to your bank.'
@@ -2106,31 +2035,28 @@ class _MoonPayRampScreenState extends State<_MoonPayRampScreen> {
       left: 0,
       right: 0,
       bottom: 0,
-      child: Material(
-        color: color.withValues(alpha: 0.14),
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Row(children: [
-              Icon(
-                  failed
-                      ? Icons.error_outline
-                      : completed
-                          ? Icons.check_circle_outline
-                          : Icons.sync,
-                  color: color,
-                  size: 20),
-              const SizedBox(width: 10),
-              Expanded(child: Text(text, style: const TextStyle(color: Bk.text, fontSize: 13))),
-              if (_done)
-                TextButton(
-                    // Hand the authoritative status back. A caller running a
-                    // checkout flow uses it to complete the step itself.
-                    onPressed: () =>
-                        Navigator.of(context).maybePop<MoonPayTxn?>(_status),
-                    child: const Text('Done')),
-            ]),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.all(BkSpace.md),
+          child: BkNotice(
+            message: text,
+            tone: failed
+                ? BkTone.bad
+                : completed
+                    ? BkTone.good
+                    : BkTone.info,
+            icon: failed
+                ? Icons.error_outline_rounded
+                : completed
+                    ? Icons.check_circle_outline_rounded
+                    : Icons.sync_rounded,
+            actionLabel: _done ? 'Done' : null,
+            // Hand the authoritative status back. A caller running a checkout
+            // flow uses it to complete the step itself.
+            onAction: _done
+                ? () => Navigator.of(context).maybePop<MoonPayTxn?>(_status)
+                : null,
           ),
         ),
       ),

@@ -64,21 +64,70 @@ class LiquidityPool {
   /// Coin reserves: coin symbol → whole units held (grown by fees).
   final Map<String, double> reserves;
 
-  /// Cumulative fee value deposited per coin (USD), for display.
+  /// BOOKED fee value per coin (USD) — every 0.05% bot fee ever charged. A
+  /// statistic for display. Nothing is priced off it: the in-app bot debits the
+  /// fee against its own allocation and trades from the user's wallet, so no
+  /// coin reaches the treasury and a booked fee is backed by nothing.
   final Map<String, double> feesUsd;
 
-  LiquidityPool({double? blockTreasury, Map<String, double>? reserves, Map<String, double>? feesUsd})
-      : blockTreasury = blockTreasury ?? kBlockSeedSupply,
-        reserves = reserves ?? {},
-        feesUsd = feesUsd ?? {};
+  /// SETTLED fee value per coin (USD) — the part that actually reached a hot
+  /// wallet. Only this is backed, so only this may lift the price floor.
+  final Map<String, double> feesSettledUsd;
 
-  /// Total fee value collected across every coin (USD).
+  /// Fee owed per coin, in coin units, awaiting collection (server aggregate).
+  final Map<String, double> feesOwed;
+
+  /// WRITTEN-OFF fee value per coin (USD) — booked, never collected, and
+  /// abandoned on purpose. Kept so that booked minus collected stops reading as
+  /// a collection failure. Like booked, it prices nothing.
+  final Map<String, double> feesWrittenOffUsd;
+
+  LiquidityPool({
+    double? blockTreasury,
+    Map<String, double>? reserves,
+    Map<String, double>? feesUsd,
+    Map<String, double>? feesSettledUsd,
+    Map<String, double>? feesOwed,
+    Map<String, double>? feesWrittenOffUsd,
+  })  : blockTreasury = blockTreasury ?? kBlockSeedSupply,
+        reserves = reserves ?? {},
+        feesUsd = feesUsd ?? {},
+        feesSettledUsd = feesSettledUsd ?? {},
+        feesOwed = feesOwed ?? {},
+        feesWrittenOffUsd = feesWrittenOffUsd ?? {};
+
+  /// Total fee value BOOKED across every coin (USD) — charged, not necessarily
+  /// collected. This is the headline figure; [totalFeesSettledUsd] is the money.
   double get totalFeesUsd => feesUsd.values.fold(0.0, (s, v) => s + v);
 
-  /// The fee-funded FLOOR price in USD — rises only as fees accumulate ("fees
-  /// just add liquidity"), identical for every currency.
+  /// Total fee value actually COLLECTED across every coin (USD).
+  double get totalFeesSettledUsd =>
+      feesSettledUsd.values.fold(0.0, (s, v) => s + v);
+
+  /// Total fee value deliberately ABANDONED as uncollectable (USD).
+  double get totalFeesWrittenOffUsd =>
+      feesWrittenOffUsd.values.fold(0.0, (s, v) => s + v);
+
+  /// Fee value still genuinely expected to be collected (USD).
+  ///
+  /// Written-off fees are subtracted as well as collected ones: an amount we
+  /// have decided not to pursue is not outstanding, and showing it as "still to
+  /// collect" would overstate what the treasury is owed — the same class of
+  /// error as the phantom reserve this split exists to remove.
+  double get totalFeesOutstandingUsd =>
+      (totalFeesUsd - totalFeesSettledUsd - totalFeesWrittenOffUsd)
+          .clamp(0.0, double.infinity);
+
+  /// The fee-funded FLOOR price in USD — rises only as SETTLED fees accumulate
+  /// ("fees just add liquidity"), identical for every currency.
+  ///
+  /// Settled, not booked: a fee that has not been collected is backed by no
+  /// coin, and an unbacked number must not price a real asset. Using the booked
+  /// total here is what let two cents of never-transferred fees move BLOCK's
+  /// computed floor while the reserve they claimed to create was being deleted
+  /// by on-chain reconciliation.
   double get priceFloorUsd =>
-      kBlockSeedPriceUsd + totalFeesUsd / kFeeAppreciationDivisor;
+      kBlockSeedPriceUsd + totalFeesSettledUsd / kFeeAppreciationDivisor;
 
   /// THE single SPOT BLOCK price in USD — the floor times the bonding-curve
   /// multiplier, so it moves UP as BLOCK is bought out of the treasury. Still one
@@ -90,14 +139,37 @@ class LiquidityPool {
 
   bool hasReserve(String coin) => (reserves[coin.toUpperCase()] ?? 0) > 0;
 
-  /// Deposit a bot fee: [feeUsd] worth of [coin] joins that coin's reserve.
+  /// Book a bot fee: [feeUsd] worth of [coin] is now OWED to the treasury.
   /// [coinUsd] is the coin's live USD price (stablecoins = 1).
+  ///
+  /// Deliberately credits no reserve. A reserve is a coin the treasury holds,
+  /// and this fee has not moved — so crediting one here only raced the server's
+  /// on-chain reconciliation, which snaps every reserve to the real wallet
+  /// balance and deleted the row again. What the fee creates is a claim.
   void accrueFee(String coin, double feeUsd, double coinUsd) {
     if (feeUsd <= 0) return;
     final c = coin.toUpperCase();
     final cu = coinUsd > 0 ? coinUsd : 1.0;
-    reserves[c] = (reserves[c] ?? 0) + feeUsd / cu;
     feesUsd[c] = (feesUsd[c] ?? 0) + feeUsd;
+    feesOwed[c] = (feesOwed[c] ?? 0) + feeUsd / cu;
+  }
+
+  /// Record that [units] of [coin] previously booked has actually been
+  /// COLLECTED — withheld from a payout, or flushed on-chain by the server-side
+  /// runner. This is the only path that grows a reserve from fees, and the only
+  /// one that may lift [priceFloorUsd], because it is the only one backed by
+  /// coin the treasury holds. Never settles more than is owed.
+  double settleFee(String coin, double units, double coinUsd) {
+    final c = coin.toUpperCase();
+    final owed = feesOwed[c] ?? 0;
+    final take = units < owed ? units : owed;
+    if (take <= 0) return 0;
+    final cu = coinUsd > 0 ? coinUsd : 1.0;
+    feesOwed[c] = owed - take;
+    if (feesOwed[c]! <= 1e-12) feesOwed.remove(c);
+    feesSettledUsd[c] = (feesSettledUsd[c] ?? 0) + take * cu;
+    reserves[c] = (reserves[c] ?? 0) + take;
+    return take;
   }
 
   /// Coin reserve of [coin] expressed in USD — the liquidity available to receive
@@ -177,6 +249,9 @@ class LiquidityPool {
         'treasury': blockTreasury,
         'reserves': reserves,
         'fees': feesUsd,
+        'feesSettled': feesSettledUsd,
+        'feesOwed': feesOwed,
+        'feesWrittenOff': feesWrittenOffUsd,
       };
   String encode() => jsonEncode(toJson());
 
@@ -185,6 +260,12 @@ class LiquidityPool {
         reserves: ((j['reserves'] as Map?) ?? const {})
             .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
         feesUsd: ((j['fees'] as Map?) ?? const {})
+            .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
+        feesSettledUsd: ((j['feesSettled'] as Map?) ?? const {})
+            .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
+        feesOwed: ((j['feesOwed'] as Map?) ?? const {})
+            .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
+        feesWrittenOffUsd: ((j['feesWrittenOff'] as Map?) ?? const {})
             .map((k, v) => MapEntry('$k'.toUpperCase(), (v as num).toDouble())),
       );
 

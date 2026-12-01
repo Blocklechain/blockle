@@ -3,9 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import 'state/app_state.dart';
-import 'state/exchange_controller.dart';
 import 'services/dapp_link.dart';
-import 'services/exchange_link.dart';
 import 'services/open_url.dart' as ou;
 import 'state/bots_controller.dart';
 import 'state/multichain_controller.dart';
@@ -14,8 +12,13 @@ import 'state/liquidity_controller.dart';
 import 'state/dev_settings.dart';
 import 'services/local_notifications.dart';
 import 'theme.dart';
+import 'ui/components.dart';
+import 'ui/tokens.dart';
+import 'multichain/chains/chain_adapter.dart' show AssetRef;
+import 'screens/asset_detail_screen.dart';
 import 'screens/onboarding.dart';
 import 'screens/home.dart';
+import 'screens/wallet/wallet_widgets.dart' show WalletAssetDetail;
 import 'widgets/blockle_3d_logo.dart';
 
 /// App-wide navigator key — lets the AgentService render its REQUIRED confirm
@@ -39,12 +42,44 @@ void main() {
   // Idle game). Routes BOTH the cold-start initial link and links received
   // while running; only our scheme+host is acted on, everything else ignored.
   _initDappDeepLinks(app);
+  // WIRE THE ASSET-DETAIL PAGE TO EVERY ASSET ROW IN THE WALLET.
+  //
+  // The wallet surfaces route through `openWalletAsset`, which runs the
+  // caller's fallback until a page registers here. Nothing ever registered, so
+  // every "tap one for details" row quietly did its fallback instead — on the
+  // Assets list that meant switching to the Accounts tab with no asset
+  // context. Registered once, at startup, because the hook exists so the
+  // wallet views need not import a 1,600-line screen.
+  //
+  // No `amountBase` is passed: `WalletAsset.amount` is a formatted DISPLAY
+  // string, and the page re-reads the authoritative balance itself.
+  WalletAssetDetail.register((ctx, a) => AssetDetailScreen(
+        asset: AssetRef(
+          chain: a.chain,
+          kind: a.isToken ? 'token' : 'native',
+          symbol: a.symbol,
+          decimals: a.decimals ?? 0,
+          address: a.contract,
+          name: a.name,
+          logo: a.logoUri,
+        ),
+      ));
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider<AppState>.value(value: app),
         ChangeNotifierProvider<MultichainController>(
-          create: (_) => MultichainController(app, appNavigatorKey)..init(),
+          create: (_) {
+            final mc = MultichainController(app, appNavigatorKey)..init();
+            // The liquidity singleton needs the account session for the one
+            // call that writes to the shared treasury. Read lazily through a
+            // closure rather than captured, so signing in or out takes effect
+            // without rebuilding the provider. This used to live in the
+            // exchange provider; it moved here when the custodial exchange was
+            // removed, because the session has always come from here.
+            LiquidityService.instance.accountToken = () => mc.moonpayBearer;
+            return mc;
+          },
         ),
         // The Blockle Bots view-model: a thin adapter over the real engine
         // (bots / bot_runner / arena / pnl / notify). It binds live orders to a
@@ -60,29 +95,14 @@ void main() {
           create: (ctx) =>
               WalletController(ctx.read<MultichainController>(), appNavigatorKey)..init(),
         ),
-        // The Blockle Liquidity treasury (app-wide singleton) — fees flow in from
-        // the bot engine; the Liquidity screen reads + swaps against it.
+        // The Blockle Liquidity treasury (app-wide singleton). The Liquidity
+        // SCREEN is gone, but this service stays: it is where the bot engine
+        // books its 0.05% fees, and it supplies the one BLOCK price the bots and
+        // Developer Tools read. Deleting it would take the price feed and the
+        // fee ledger with it.
         ChangeNotifierProvider<LiquidityService>.value(value: LiquidityService.instance),
         // Developer mode gate (off by default) — Developer Tools + testnets.
         ChangeNotifierProvider<DevSettings>.value(value: DevSettings.instance),
-        // The in-app exchange: markets, order books, your exchange balance.
-        //
-        // It is handed the accounts session so the authenticated routes work on
-        // a phone — the venue has no login of its own, and a SameSite=Lax
-        // cookie does not ride a cross-site fetch. Read lazily through a
-        // closure rather than captured, so signing in or out takes effect
-        // without rebuilding the provider.
-        ChangeNotifierProvider<ExchangeController>(
-          create: (ctx) {
-            final mc = ctx.read<MultichainController>();
-            // The liquidity singleton needs the SAME session, for the one call
-            // that writes to the shared treasury. Wired here rather than in
-            // the service so there is a single place the account token is
-            // handed out. See LiquidityService.accountToken.
-            LiquidityService.instance.accountToken = () => mc.moonpayBearer;
-            return ExchangeController(bearer: () => mc.moonpayBearer);
-          },
-        ),
       ],
       child: const BlockleApp(),
     ),
@@ -96,14 +116,7 @@ void main() {
 void _initDappDeepLinks(AppState app) {
   final link = DappLink(app, appNavigatorKey);
   final appLinks = AppLinks();
-  // `blockle://exchange/<section>[/<MARKET>]` is handled FIRST and short-
-  // circuits: it is navigation, not a signing handshake, and DappLink would
-  // simply ignore it. Anything that is not an exchange link falls through
-  // unchanged.
-  void route(Uri uri) {
-    if (handleExchangeLink(uri, app)) return;
-    link.handleUri(uri);
-  }
+  void route(Uri uri) => link.handleUri(uri);
 
   // Links received while the app is already running.
   appLinks.uriLinkStream.listen(route, onError: (_) {});
@@ -139,7 +152,7 @@ class _KeyboardDoneBar extends StatelessWidget {
   final Widget child;
   @override
   Widget build(BuildContext context) {
-    final insets = MediaQuery.of(context).viewInsets.bottom;
+    final insets = MediaQuery.viewInsetsOf(context).bottom;
     final open = insets > 0;
     return Stack(children: [
       child,
@@ -148,20 +161,20 @@ class _KeyboardDoneBar extends StatelessWidget {
           left: 0,
           right: 0,
           bottom: insets,
-          child: Material(
-            color: const Color(0xFF1F1F38),
-            elevation: 6,
-            child: SafeArea(
-              top: false,
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  child: TextButton(
-                    onPressed: () => FocusManager.instance.primaryFocus?.unfocus(),
-                    child: const Text('Done',
-                        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
-                  ),
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              color: Bk.bgRaised2,
+              border: Border(top: BorderSide(color: Bk.borderHair)),
+              boxShadow: BkElev.overlay,
+            ),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: BkSpace.sm),
+                child: BkButton.ghost(
+                  label: 'Done',
+                  onPressed: () =>
+                      FocusManager.instance.primaryFocus?.unfocus(),
                 ),
               ),
             ),
@@ -186,57 +199,72 @@ class _Gate extends StatelessWidget {
   }
 }
 
+/// First frame of the app: the mark, the name, and an honest line about what is
+/// happening. The skeleton bar is the loading affordance (it stills itself under
+/// Reduce Motion) — no fake progress percentage, because nothing measures one.
 class _Splash extends StatelessWidget {
   const _Splash();
   @override
   Widget build(BuildContext context) {
     return const Scaffold(
-      body: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Blockle3DLogo(size: 220),
-            SizedBox(height: 24),
-            Text('Blockle',
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
-            SizedBox(height: 8),
-            Text('starting the post-quantum engine…',
-                style: TextStyle(color: Bk.muted)),
-          ],
+      backgroundColor: Bk.bgBase,
+      body: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: BkSpace.page),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Blockle3DLogo(size: 220),
+                BkSpace.gapXl,
+                Text('Blockle', style: BkType.title),
+                BkSpace.gapSm,
+                Text('Starting your wallet…', style: BkType.bodySm),
+                BkSpace.gapLg,
+                BkSkeleton(width: 132, height: 6, radius: BkRadius.full),
+              ],
+            ),
+          ),
         ),
       ),
     );
   }
 }
 
+/// The wallet engine could not start. A designed failure: what happened, what
+/// to do about it, the technical detail folded away, and the retry one tap
+/// from the thumb.
 class _BootError extends StatelessWidget {
   const _BootError({required this.message});
   final String message;
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.error_outline, color: Bk.bad, size: 48),
-              const SizedBox(height: 16),
-              const Text('The wallet engine failed to start',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 8),
-              Text(message,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: Bk.muted)),
-              const SizedBox(height: 20),
-              FilledButton(
-                onPressed: () => context.read<AppState>().bootstrap(),
-                child: const Text('Retry'),
-              ),
-            ],
+    return BkScaffold(
+      title: 'Blockle could not start',
+      subtitle: 'Your wallets and keys are untouched — nothing was lost.',
+      footer: BkButton.primary(
+        label: 'Try again',
+        icon: Icons.refresh_rounded,
+        onPressed: () => context.read<AppState>().bootstrap(),
+      ),
+      scrollable: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkErrorBanner(
+            message: 'The wallet engine failed to start',
+            fix: 'Close Blockle completely and reopen it. If it keeps '
+                'failing, restart your phone — your wallet files stay where '
+                'they are.',
+            detail: message,
           ),
-        ),
+          BkSpace.gapLg,
+          const BkNotice(
+            message: 'Nothing on this screen can touch your funds. Keys are '
+                'only ever unlocked by your password.',
+            icon: Icons.lock_outline_rounded,
+          ),
+        ],
       ),
     );
   }

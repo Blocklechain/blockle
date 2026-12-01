@@ -1,13 +1,32 @@
-// bots_tokens.dart — the Blockle Bots design tokens, ported 1:1 from the shared
-// visual contract docs/design/bots/index.html (:root + :root[data-theme=light]).
-// ONE source of truth across the three wallets (extension CSS vars, this Flutter
-// token set, Qt QSS). Theme-aware: first-class light AND dark, never an automatic
-// invert — dark is its own validated step set.
+// bots_tokens.dart — LEGACY TOKEN SET. DO NOT USE IN NEW CODE.
 //
-// Colors carry their exact hex (including the ghost alphas: `1f`=0x1F, `14`=0x14).
-// Charts use the categorical triad (kBase azure / kSafety amber / kTp green —
-// the Okabe–Ito-safe set lifted for dark) and the diverging gain/loss pair with a
-// neutral zero, matching the dataviz method (validated palette, one axis).
+// ============================================================================
+// The app's token sources are now `Bk` (colour, lib/theme.dart) and
+// `lib/ui/tokens.dart` (BkSpace / BkRadius / BkDur / BkCurve / BkType), with
+// every repeated shape in `lib/ui/components.dart`. See lib/ui/README.md.
+//
+// None of the Bots surfaces reference this file any more — `bots_screen.dart`,
+// `bots/cockpit_view.dart`, `bots/create_view.dart`, `bots/detail_view.dart`,
+// `bots/arena_view.dart`, `bots/bots_widgets.dart` and `bots/charts.dart` are
+// built entirely on the shared kit.
+//
+// It is kept, with its values UNCHANGED, purely as a compatibility layer: the
+// wallet surfaces in `lib/screens/wallet/` (portfolio, NFTs, activity, address
+// book, connect, the security sheet, wallet_widgets) still import `BotTokens` /
+// `BotTheme`, and `test/bots_ui_test.dart` + `test/wallet_ui_test.dart` assert
+// its exact hex values. Re-pointing the fields at `Bk`'s roles would therefore
+// have changed surfaces this change does not own and broken those tests, so the
+// migration stops at the Bots boundary. When the wallet surfaces move onto the
+// kit, this file can be deleted outright.
+// ============================================================================
+//
+// Original note: ported 1:1 from the shared visual contract
+// docs/design/bots/index.html (:root + :root[data-theme=light]). Theme-aware:
+// first-class light AND dark, never an automatic invert. Colors carry their
+// exact hex (including the ghost alphas: `1f`=0x1F, `14`=0x14). The chart triad
+// (kBase azure / kSafety amber / kTp green) and the diverging gain/loss pair
+// live on in `charts.dart` as `kMarkBase` / `kMarkSafety` / `kMarkTakeProfit`,
+// expressed in `Bk.statusInfo` / `Bk.statusWarn` / `Bk.statusGood`.
 
 import 'package:flutter/widgets.dart';
 

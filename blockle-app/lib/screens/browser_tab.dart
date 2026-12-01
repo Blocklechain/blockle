@@ -21,6 +21,8 @@ import '../state/multichain_controller.dart';
 import '../services/open_url.dart';
 import '../browser/delivery.dart';
 import '../theme.dart';
+import '../ui/components.dart';
+import '../ui/tokens.dart';
 import 'browser/delivery_screen.dart';
 import 'wallet/security_sheet.dart';
 
@@ -153,11 +155,20 @@ class _BrowserTabState extends State<BrowserTab> {
     if (!mounted) return;
     final err = res['error'];
     final ok = res['result'] != null && err == null;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(ok
-          ? 'Connected to ${Uri.tryParse(_origin)?.host ?? _origin}'
-          : (err is Map ? '${err['message'] ?? 'Connection not established'}' : 'Connection not established')),
-    ));
+    if (ok) {
+      bkSnack(context, 'Connected to ${Uri.tryParse(_origin)?.host ?? _origin}',
+          tone: BkTone.good);
+    } else {
+      bkSnack(
+        context,
+        err is Map
+            ? '${err['message'] ?? 'Not connected'}'
+            : 'Not connected',
+        tone: BkTone.bad,
+        fix: 'Nothing was shared. Try the site\'s own Connect button, '
+            'or run a security scan first.',
+      );
+    }
   }
 
   /// The prominent toolbar Connect button: ask the current dApp to connect
@@ -193,57 +204,63 @@ class _BrowserTabState extends State<BrowserTab> {
     return raw;
   }
 
+  /// The signature gate. A signature moves no funds BY ITSELF, which is
+  /// exactly why people wave it through — so the sheet says that plainly, shows
+  /// the full message verbatim, and keeps "Cancel" bottom-most under the thumb.
   Future<bool> _confirmEvmSign(String origin, String message) async {
     final host = Uri.tryParse(origin)?.host ?? origin;
-    final res = await showModalBottomSheet<bool>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(children: [
-                const Icon(Icons.draw_outlined, color: Bk.accent),
-                const SizedBox(width: 10),
-                Expanded(
-                    child: Text('Signature request',
-                        style: Theme.of(context).textTheme.titleMedium)),
-              ]),
-              const SizedBox(height: 2),
-              Text(host, style: const TextStyle(color: Bk.muted, fontSize: 12)),
-              const SizedBox(height: 14),
-              const Text('You are signing this message — no funds move:',
-                  style: TextStyle(color: Bk.muted, fontSize: 13)),
-              const SizedBox(height: 8),
-              Container(
-                constraints: const BoxConstraints(maxHeight: 220),
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                    color: Bk.surface2,
-                    borderRadius: BorderRadius.circular(Bk.rMd),
-                    border: Border.all(color: Bk.border)),
-                child: SingleChildScrollView(
-                    child: SelectableText(message.isEmpty ? '(empty)' : message,
-                        style: kMono.copyWith(fontSize: 12))),
-              ),
-              const SizedBox(height: 16),
-              Row(children: [
-                Expanded(
-                    child: OutlinedButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        child: const Text('Cancel'))),
-                const SizedBox(width: 12),
-                Expanded(
-                    child: FilledButton(
-                        onPressed: () => Navigator.pop(context, true),
-                        child: const Text('Sign'))),
-              ]),
-            ],
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'Signature request',
+      subtitle: host,
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const BkNotice(
+            tone: BkTone.info,
+            icon: Icons.draw_outlined,
+            message: 'Signing proves you control this wallet. No funds move '
+                'from this signature alone.',
           ),
+          BkSpace.gapLg,
+          const Text('What you are signing', style: BkType.labelSm),
+          BkSpace.gapSm,
+          BkCard(
+            tone: BkCardTone.sunken,
+            padding: const EdgeInsets.all(BkSpace.md),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 220),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  message.isEmpty ? 'The site sent an empty message.' : message,
+                  style: BkType.mono,
+                ),
+              ),
+            ),
+          ),
+          BkSpace.gapMd,
+          const Text(
+            'Read it before you sign. A message you do not recognise is the '
+            'most common way a site takes an account over.',
+            style: BkType.caption,
+          ),
+          BkSpace.gapSm,
+        ],
+      ),
+      actions: Builder(
+        // The safe option sits bottom-most, where the thumb rests.
+        builder: (sheetCtx) => Column(
+          children: [
+            BkButton.primary(
+              label: 'Sign this message',
+              onPressed: () => Navigator.of(sheetCtx).pop(true),
+            ),
+            BkSpace.gapSm,
+            BkButton.secondary(
+              label: 'Cancel',
+              onPressed: () => Navigator.of(sheetCtx).pop(false),
+            ),
+          ],
         ),
       ),
     );
@@ -294,72 +311,91 @@ class _BrowserTabState extends State<BrowserTab> {
     return frac.isEmpty ? '$whole' : '$whole.$frac';
   }
 
+  /// Display-only native-asset ticker for an EVM chain name. Used so the
+  /// amount row says BNB on BNB Chain instead of labelling everything "ETH" —
+  /// on a signing surface the unit has to be the real one.
+  static String _nativeSymbol(String chain) => switch (chain) {
+        'bnb' => 'BNB',
+        'polygon' => 'POL',
+        'avalanche' => 'AVAX',
+        _ => 'ETH',
+      };
+
   /// Transaction confirm sheet — the non-bypassable gate before a dApp tx signs
-  /// and broadcasts. Shows chain, recipient, value and calldata so the user sees
-  /// exactly what they authorize.
+  /// and broadcasts. Shows the network, who receives it, how much, and whether
+  /// there is contract data, in plain words, so the user sees exactly what they
+  /// authorize. Cancel is bottom-most; Confirm never auto-focuses.
   Future<bool> _confirmEvmTx(String origin, String chain, Map tx) async {
     final host = Uri.tryParse(origin)?.host ?? origin;
     final to = '${tx['to'] ?? ''}';
     final value = _weiToEth(tx['value'] ?? '0x0');
+    final symbol = _nativeSymbol(chain);
     final data = '${tx['data'] ?? '0x'}';
     final dataBytes = (data.startsWith('0x') ? data.length - 2 : data.length) ~/ 2;
-    Widget row(String k, String v, {bool mono = true}) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            SizedBox(
-                width: 64,
-                child: Text(k,
-                    style: const TextStyle(color: Bk.muted, fontSize: 12))),
-            Expanded(
-                child: Text(v,
-                    style: mono
-                        ? kMono.copyWith(fontSize: 12)
-                        : const TextStyle(fontSize: 13))),
-          ]),
-        );
-    final res = await showModalBottomSheet<bool>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(children: [
-                const Icon(Icons.north_east, color: Bk.accent),
-                const SizedBox(width: 10),
-                Expanded(
-                    child: Text('Confirm transaction',
-                        style: Theme.of(context).textTheme.titleMedium)),
-              ]),
-              const SizedBox(height: 2),
-              Text(host, style: const TextStyle(color: Bk.muted, fontSize: 12)),
-              const SizedBox(height: 12),
-              row('Network', chain[0].toUpperCase() + chain.substring(1),
-                  mono: false),
-              row('To', to),
-              row('Value', '$value ETH', mono: false),
-              row('Data', dataBytes == 0 ? '(none)' : '$dataBytes bytes'),
-              const SizedBox(height: 8),
-              const Text(
-                  'This sends a transaction that can move funds or interact with a contract. Only confirm if you trust this site.',
-                  style: TextStyle(color: Bk.warn, fontSize: 12)),
-              const SizedBox(height: 16),
-              Row(children: [
-                Expanded(
-                    child: OutlinedButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        child: const Text('Cancel'))),
-                const SizedBox(width: 12),
-                Expanded(
-                    child: FilledButton(
-                        onPressed: () => Navigator.pop(context, true),
-                        child: const Text('Confirm'))),
-              ]),
-            ],
+    final network = chain.isEmpty
+        ? 'Unknown'
+        : chain[0].toUpperCase() + chain.substring(1);
+
+    final res = await bkShowSheet<bool>(
+      context,
+      title: 'Confirm transaction',
+      subtitle: host,
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // The one prominent number on the sheet: what leaves the wallet.
+          BkCard(
+            child: BkAmount(
+              amount: value,
+              symbol: symbol,
+              chain: chain,
+              size: BkAmountSize.title,
+              label: 'You send',
+            ),
           ),
+          BkSpace.gapLg,
+          const BkSectionHeader(
+            title: 'Details',
+            padding: EdgeInsets.only(bottom: BkSpace.xs),
+          ),
+          BkKeyValue(label: 'Network', text: network),
+          BkKeyValue(
+            label: 'Sends to',
+            text: to.isEmpty ? 'Not specified' : to,
+            mono: true,
+            hint: 'Check this against the address the site showed you.',
+          ),
+          BkKeyValue(
+            label: 'Contract data',
+            text: dataBytes == 0 ? 'None' : '$dataBytes bytes',
+            hint: dataBytes == 0
+                ? 'A plain transfer — no contract is being called.'
+                : 'This calls a contract, which can do more than transfer.',
+          ),
+          BkSpace.gapMd,
+          const BkNotice(
+            tone: BkTone.warn,
+            icon: Icons.warning_amber_rounded,
+            message: 'This can move funds or give a contract permission over '
+                'them. Once it is broadcast it cannot be reversed — only '
+                'confirm if you trust this site.',
+          ),
+          BkSpace.gapSm,
+        ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => Column(
+          children: [
+            BkButton.primary(
+              label: 'Confirm and send',
+              onPressed: () => Navigator.of(sheetCtx).pop(true),
+            ),
+            BkSpace.gapSm,
+            BkButton.secondary(
+              label: 'Cancel',
+              onPressed: () => Navigator.of(sheetCtx).pop(false),
+            ),
+          ],
         ),
       ),
     );
@@ -381,21 +417,31 @@ class _BrowserTabState extends State<BrowserTab> {
 
     final p = book.profile;
     if (p.isEmpty) {
-      final go = await showDialog<bool>(
-        context: context,
-        builder: (d) => AlertDialog(
-          title: const Text('No delivery details saved'),
-          content: const Text(
-              'Save your name and address once and Blockle can fill them in '
-              'at any checkout.'),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(d, false),
-                child: const Text('Not now')),
-            TextButton(
-                onPressed: () => Navigator.pop(d, true),
-                child: const Text('Add details')),
-          ],
+      final go = await bkShowSheet<bool>(
+        context,
+        title: 'Nothing saved yet',
+        builder: (_) => const BkEmptyState(
+          compact: true,
+          icon: Icons.badge_outlined,
+          headline: 'No delivery details saved',
+          body: 'Save your name and address once, on this device, and Blockle '
+              'can fill them in at any checkout — never card or password '
+              'fields, and never the order itself.',
+        ),
+        actions: Builder(
+          builder: (sheetCtx) => Column(
+            children: [
+              BkButton.primary(
+                label: 'Add my details',
+                onPressed: () => Navigator.of(sheetCtx).pop(true),
+              ),
+              BkSpace.gapSm,
+              BkButton.secondary(
+                label: 'Not now',
+                onPressed: () => Navigator.of(sheetCtx).pop(false),
+              ),
+            ],
+          ),
         ),
       );
       if (go == true && mounted) {
@@ -408,37 +454,59 @@ class _BrowserTabState extends State<BrowserTab> {
     // NAME THE SITE. The user must see which third party is about to receive
     // their home address — that is the whole decision being made here.
     final host = Uri.tryParse(_origin)?.host ?? _origin;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: Text('Fill your details on $host?'),
-        content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(p.fullName, style: const TextStyle(color: Bk.text)),
-              const SizedBox(height: 4),
-              Text(p.summary,
-                  style: const TextStyle(fontSize: 13, color: Bk.muted)),
-              if (p.email.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Text(p.email,
-                    style: const TextStyle(fontSize: 13, color: Bk.muted)),
+    final ok = await bkShowSheet<bool>(
+      context,
+      title: 'Fill your details on $host?',
+      subtitle: 'This names the site that is about to receive your home '
+          'address — that is the whole decision here.',
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BkCard(
+            tone: BkCardTone.sunken,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Will be typed into the page',
+                    style: BkType.labelSm),
+                BkSpace.gapSm,
+                Text(p.fullName, style: BkType.titleSm),
+                if (p.summary.isNotEmpty) ...[
+                  const SizedBox(height: BkSpace.xxs),
+                  Text(p.summary, style: BkType.bodySm),
+                ],
+                if (p.email.isNotEmpty) ...[
+                  const SizedBox(height: BkSpace.xxs),
+                  Text(p.email, style: BkType.bodySm),
+                ],
               ],
-              const SizedBox(height: 12),
-              const Text(
-                  'Blockle fills the delivery fields only. It never fills '
-                  'card or password fields, and never submits the order.',
-                  style: TextStyle(fontSize: 12, color: Bk.faint)),
-            ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d, false),
-              child: const Text('Cancel')),
-          TextButton(
-              onPressed: () => Navigator.pop(d, true),
-              child: const Text('Fill')),
+            ),
+          ),
+          BkSpace.gapMd,
+          const BkNotice(
+            tone: BkTone.good,
+            icon: Icons.verified_user_outlined,
+            message: 'Delivery fields only. Never card, password or '
+                'recovery-phrase fields — and the order is never submitted '
+                'for you.',
+          ),
+          BkSpace.gapSm,
         ],
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => Column(
+          children: [
+            BkButton.primary(
+              label: 'Fill my details',
+              onPressed: () => Navigator.of(sheetCtx).pop(true),
+            ),
+            BkSpace.gapSm,
+            BkButton.secondary(
+              label: 'Cancel',
+              onPressed: () => Navigator.of(sheetCtx).pop(false),
+            ),
+          ],
+        ),
       ),
     );
     if (ok != true || _ctrl == null || !mounted) return;
@@ -452,12 +520,22 @@ class _BrowserTabState extends State<BrowserTab> {
       final r = raw is String ? jsonDecode(raw) : raw;
       n = (r is Map ? r['filled'] : 0) as int? ?? 0;
     } catch (_) {}
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(n == 0
-            ? 'No delivery fields recognised on this page — you will need to '
-                'type them.'
-            : 'Filled $n field${n == 1 ? '' : 's'}. Check them before you '
-                'place the order.')));
+    if (n == 0) {
+      bkSnack(
+        context,
+        'No delivery fields found on this page',
+        tone: BkTone.warn,
+        fix: 'This checkout uses a layout Blockle does not recognise — '
+            'type the address in yourself.',
+      );
+    } else {
+      bkSnack(
+        context,
+        'Filled $n field${n == 1 ? '' : 's'}',
+        tone: BkTone.good,
+        fix: 'Check them before you place the order.',
+      );
+    }
   }
 
   void _emitEvm(String event, dynamic data) {
@@ -871,12 +949,16 @@ class _BrowserTabState extends State<BrowserTab> {
   Future<ApprovalResult> _approve(ApprovalRequest req) async {
     final app = context.read<AppState>();
     final agent = context.read<MultichainController>().agent;
+    // Presented exactly the way `bkShowSheet` does (transparent background,
+    // the kit scrim, safe-area aware) — the sheet body itself is a [BkSheet].
+    // It cannot go through `bkShowSheet` because its content is stateful AND
+    // owns the action row.
     final result = await showModalBottomSheet<ApprovalResult>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Bk.surface,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: Bk.scrim,
       builder: (_) => _ApprovalSheet(req: req, app: app, agent: agent, title: _title),
     );
     return result ?? ApprovalResult(false);
@@ -892,17 +974,63 @@ class _BrowserTabState extends State<BrowserTab> {
     _ctrl?.loadUrl(urlRequest: URLRequest(url: WebUri(u)));
   }
 
-  /// A compact toolbar icon button with a tight hit box so several fit without
-  /// crowding the URL field (the old wide IconButtons truncated the bar).
-  Widget _navIcon(IconData icon, double size, VoidCallback? onTap) {
-    return IconButton(
-      onPressed: onTap,
-      icon: Icon(icon, size: size),
-      color: Bk.text,
-      disabledColor: Bk.muted.withValues(alpha: 0.4),
-      visualDensity: VisualDensity.compact,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      constraints: const BoxConstraints(minWidth: 34, minHeight: 40),
+  /// The browser's overflow actions, as a sheet of full-width rows instead of
+  /// a cramped popup menu: every item keeps a 44pt target and gets a line
+  /// saying what it does. Nothing moved out of reach — all four actions that
+  /// were in the popup are here.
+  Future<void> _moreActions() async {
+    final onPage = !_atHome;
+    await bkShowSheet<void>(
+      context,
+      title: 'Browser actions',
+      subtitle: onPage
+          ? Uri.tryParse(_origin)?.host ?? _origin
+          : 'You are on the trusted-dApp directory.',
+      builder: (sheetCtx) => BkTileGroup(
+        children: [
+          BkTile(
+            icon: Icons.verified_user_outlined,
+            title: 'Trusted dApps',
+            subtitle: 'Back to the Blockle-vetted directory',
+            onTap: () {
+              Navigator.of(sheetCtx).pop();
+              setState(() => _atHome = true);
+            },
+          ),
+          if (onPage)
+            BkTile(
+              icon: Icons.security_outlined,
+              title: 'Security scan',
+              subtitle: 'Check this site without connecting anything',
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _quickScan();
+              },
+            ),
+          if (onPage)
+            BkTile(
+              icon: Icons.link_rounded,
+              title: 'Connect this dApp',
+              subtitle: 'Share your address after a security check',
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _connect();
+              },
+            ),
+          // Checkout autofill. Behind an explicit tap, never a page hook —
+          // see browser/delivery.dart.
+          if (onPage)
+            BkTile(
+              icon: Icons.badge_outlined,
+              title: 'Fill delivery details',
+              subtitle: 'Types your saved address into this checkout',
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _autofill();
+              },
+            ),
+        ],
+      ),
     );
   }
 
@@ -922,144 +1050,139 @@ class _BrowserTabState extends State<BrowserTab> {
     }
 
     if (_inpage == null) {
-      return const Center(child: CircularProgressIndicator(color: Bk.accent));
+      // The webview cannot exist until the injected provider is loaded; show
+      // the SHAPE of the browser rather than a bare spinner.
+      return const SafeArea(
+        child: Padding(
+          padding: EdgeInsets.all(BkSpace.page),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              BkSkeleton(height: 40, radius: BkRadius.full),
+              BkSpace.gapXl,
+              Expanded(child: _DappHomeSkeleton()),
+            ],
+          ),
+        ),
+      );
     }
 
     return SafeArea(
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(4, 6, 4, 6),
+            padding: const EdgeInsets.fromLTRB(
+                BkSpace.xs, BkSpace.xs, BkSpace.xs, BkSpace.xs),
             child: Row(
               children: [
-                _navIcon(Icons.arrow_back_ios_new, 16,
-                    _canBack ? () => _ctrl?.goBack() : null),
-                _navIcon(Icons.arrow_forward_ios, 16,
-                    _canFwd ? () => _ctrl?.goForward() : null),
+                BkIconButton(
+                  icon: Icons.arrow_back_ios_new_rounded,
+                  tooltip: 'Back',
+                  onPressed: _canBack ? () => _ctrl?.goBack() : null,
+                ),
+                BkIconButton(
+                  icon: Icons.arrow_forward_ios_rounded,
+                  tooltip: 'Forward',
+                  onPressed: _canFwd ? () => _ctrl?.goForward() : null,
+                ),
                 Expanded(
-                  child: Container(
-                    height: 40,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: DecoratedBox(
                     decoration: BoxDecoration(
-                        color: Bk.surface2,
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: Bk.border)),
-                    child: Center(
-                      child: TextField(
-                        controller: _urlBar,
-                        textInputAction: TextInputAction.go,
-                        onSubmitted: _go,
-                        onTapOutside: (_) =>
-                            FocusManager.instance.primaryFocus?.unfocus(),
-                        style: const TextStyle(fontSize: 13),
-                        decoration: const InputDecoration(
-                          border: InputBorder.none,
-                          isDense: true,
-                          hintText: 'Search or enter address',
-                        ),
+                      color: Bk.bgRaised2,
+                      borderRadius: BkRadius.brFull,
+                      border: Border.all(color: Bk.borderStrong),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: BkSpace.md, vertical: BkSpace.xs),
+                      child: Row(
+                        children: [
+                          // Padlock or not, stated rather than implied: a
+                          // person has to be able to see which site they are on.
+                          Icon(
+                            _origin.startsWith('https://')
+                                ? Icons.lock_outline_rounded
+                                : Icons.lock_open_rounded,
+                            size: 14,
+                            color: _origin.startsWith('https://')
+                                ? Bk.statusGood
+                                : Bk.statusWarn,
+                          ),
+                          BkSpace.hSm,
+                          Expanded(
+                            child: TextField(
+                              controller: _urlBar,
+                              textInputAction: TextInputAction.go,
+                              onSubmitted: _go,
+                              onTapOutside: (_) => FocusManager
+                                  .instance.primaryFocus
+                                  ?.unfocus(),
+                              style: BkType.bodySm
+                                  .copyWith(color: Bk.textPrimary),
+                              cursorColor: Bk.brand,
+                              decoration: InputDecoration(
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                filled: false,
+                                isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                    vertical: BkSpace.sm),
+                                hintText: 'Search or enter a site',
+                                hintStyle: BkType.bodySm
+                                    .copyWith(color: Bk.textTertiary),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ),
-                _navIcon(Icons.refresh, 19, () => _ctrl?.reload()),
-                // Prominent, always-visible Connect pill when on a dApp page —
-                // taps the dApp's own connect via the injected provider so the
-                // user just approves once.
+                BkIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: 'Reload this page',
+                  onPressed: () => _ctrl?.reload(),
+                ),
+                // The one prominent action while on a dApp page: taps the
+                // site's own connect through the injected provider, so the
+                // user only has to approve once.
                 if (!_atHome)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                    child: FilledButton.icon(
-                      onPressed: _connectEvm,
-                      icon: const Icon(Icons.link, size: 16),
-                      label: const Text('Connect'),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Bk.accent,
-                        foregroundColor: Colors.white,
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        minimumSize: const Size(0, 36),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        textStyle: const TextStyle(
-                            fontSize: 13, fontWeight: FontWeight.w700),
-                      ),
-                    ),
+                  BkButton.primary(
+                    label: 'Connect',
+                    icon: Icons.link_rounded,
+                    size: BkButtonSize.compact,
+                    expand: false,
+                    onPressed: _connectEvm,
                   ),
-                // Secondary actions live in an overflow menu so the bar never
-                // crowds/truncates on narrow phones.
-                PopupMenuButton<String>(
-                  tooltip: 'More',
-                  color: Bk.surface,
-                  icon: const Icon(Icons.more_vert, size: 20, color: Bk.muted),
-                  onSelected: (v) {
-                    switch (v) {
-                      case 'home':
-                        setState(() => _atHome = true);
-                        break;
-                      case 'scan':
-                        _quickScan();
-                        break;
-                      case 'connect':
-                        _connect();
-                        break;
-                      case 'autofill':
-                        _autofill();
-                        break;
-                    }
-                  },
-                  itemBuilder: (_) => [
-                    const PopupMenuItem(
-                        value: 'home',
-                        child: _MenuRow(Icons.home_outlined, 'Trusted dApps')),
-                    if (!_atHome)
-                      const PopupMenuItem(
-                          value: 'scan',
-                          child: _MenuRow(
-                              Icons.security_outlined, 'Security scan')),
-                    if (!_atHome)
-                      const PopupMenuItem(
-                          value: 'connect',
-                          child: _MenuRow(Icons.link, 'Connect dApp')),
-                    // Checkout autofill. Behind an explicit tap, never a page
-                    // hook — see browser/delivery.dart.
-                    if (!_atHome)
-                      const PopupMenuItem(
-                          value: 'autofill',
-                          child: _MenuRow(Icons.badge_outlined,
-                              'Fill delivery details')),
-                  ],
+                BkIconButton(
+                  icon: Icons.more_horiz_rounded,
+                  tooltip: 'More browser actions',
+                  color: Bk.textSecondary,
+                  onPressed: _moreActions,
                 ),
               ],
             ),
           ),
-          if (_loading && !_atHome) const LinearProgressIndicator(minHeight: 2, color: Bk.accent, backgroundColor: Bk.surface2),
+          if (_loading && !_atHome)
+            const LinearProgressIndicator(
+                minHeight: 2,
+                color: Bk.brand,
+                backgroundColor: Bk.bgRaised2),
           if (_offerAutofill && !_atHome)
-            Material(
-              color: Bk.surface2,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-                child: Row(children: [
-                  const Icon(Icons.badge_outlined, size: 18, color: Bk.accent),
-                  const SizedBox(width: 10),
-                  const Expanded(
-                    child: Text('Fill your delivery details on this page?',
-                        style: TextStyle(fontSize: 13, color: Bk.text)),
-                  ),
-                  TextButton(
-                    onPressed: () => setState(() => _offerAutofill = false),
-                    child: const Text('Not now',
-                        style: TextStyle(color: Bk.faint)),
-                  ),
-                  FilledButton(
-                    style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 34),
-                        padding: const EdgeInsets.symmetric(horizontal: 14)),
-                    onPressed: () {
-                      setState(() => _offerAutofill = false);
-                      _autofill();
-                    },
-                    child: const Text('Fill'),
-                  ),
-                ]),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                  BkSpace.page, 0, BkSpace.page, BkSpace.sm),
+              child: BkNotice(
+                tone: BkTone.brand,
+                icon: Icons.badge_outlined,
+                message: 'Fill your saved delivery details on this page?',
+                actionLabel: 'Fill them in',
+                onAction: () {
+                  setState(() => _offerAutofill = false);
+                  _autofill();
+                },
+                onDismiss: () => setState(() => _offerAutofill = false),
               ),
             ),
           Expanded(
@@ -1156,29 +1279,15 @@ class _WebBrowserPlaceholder extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.public_off, size: 48, color: Bk.muted),
-            const SizedBox(height: 16),
-            const Text('The in-app dApp browser runs on the mobile/desktop app.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontWeight: FontWeight.w700)),
-            const SizedBox(height: 8),
-            const Text(
-                'On the web preview, open blockle.org in a new tab. The wallet, '
-                'swap and queue tabs work here.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Bk.muted)),
-            const SizedBox(height: 20),
-            FilledButton.icon(
-              onPressed: () => openExternal('https://blockle.org'),
-              icon: const Icon(Icons.open_in_new, size: 18),
-              label: const Text('Open blockle.org'),
-            ),
-          ],
+      child: SingleChildScrollView(
+        child: BkEmptyState(
+          icon: Icons.public_off_rounded,
+          headline: 'The dApp browser runs in the app',
+          body: 'Flutter web cannot host the in-app webview. Open blockle.org '
+              'in a new tab instead — the wallet, swap and queue tabs all work '
+              'here.',
+          actionLabel: 'Open blockle.org',
+          onAction: () => openExternal('https://blockle.org'),
         ),
       ),
     );
@@ -1312,75 +1421,223 @@ class _ApprovalSheetState extends State<_ApprovalSheet> {
     }
   }
 
+  /// What each request type actually permits, in plain words. A person has to
+  /// be able to read this faster than they can tap Approve.
+  List<({IconData icon, String title, String body})> _permissions(String type) =>
+      switch (type) {
+        'connect' => const [
+            (
+              icon: Icons.visibility_outlined,
+              title: 'See your BLOCK address',
+              body: 'Your public address and its on-chain history.',
+            ),
+            (
+              icon: Icons.draw_outlined,
+              title: 'Ask you to sign things',
+              body: 'It can REQUEST signatures and transactions. Each one '
+                  'still needs your approval here.',
+            ),
+            (
+              icon: Icons.block_outlined,
+              title: 'It cannot move funds on its own',
+              body: 'No permission granted here spends anything.',
+            ),
+          ],
+        'sign' => const [
+            (
+              icon: Icons.draw_outlined,
+              title: 'Sign this exact message',
+              body: 'Once. It is not a standing permission.',
+            ),
+            (
+              icon: Icons.block_outlined,
+              title: 'No funds move',
+              body: 'A signature alone cannot transfer anything.',
+            ),
+          ],
+        'deploy' => const [
+            (
+              icon: Icons.rocket_launch_outlined,
+              title: 'Publish a contract from your wallet',
+              body: 'The code below is written to the Blockle chain under your '
+                  'address.',
+            ),
+            (
+              icon: Icons.local_gas_station_outlined,
+              title: 'Spend a network fee',
+              body: 'Paid in BLOCK, and not refundable once broadcast.',
+            ),
+          ],
+        _ => const [],
+      };
+
   @override
   Widget build(BuildContext context) {
     final req = widget.req;
-    final locked = (req.type == 'sign' || req.type == 'deploy') && !widget.app.store.isUnlocked;
+    final locked =
+        (req.type == 'sign' || req.type == 'deploy') && !widget.app.store.isUnlocked;
     final title = switch (req.type) {
       'connect' => 'Connect to this site',
       'sign' => 'Signature request',
-      'deploy' => 'Deploy contract',
+      'deploy' => 'Deploy a contract',
       _ => 'Request',
     };
-    return Padding(
-      padding: EdgeInsets.only(
-          left: 20, right: 20, top: 20, bottom: MediaQuery.of(context).viewInsets.bottom + 20),
+    final host = Uri.tryParse(req.origin)?.host ?? req.origin;
+    final perms = _permissions(req.type);
+
+    return BkSheet(
+      title: title,
+      subtitle: host,
+      // Deliberate order: Approve on top, the SAFE option bottom-most where
+      // the thumb rests. Nothing here is pre-selected.
+      actions: Column(
+        children: [
+          BkButton.primary(
+            label: switch (req.type) {
+              'connect' => 'Approve connection',
+              'sign' => 'Sign this message',
+              'deploy' => 'Deploy the contract',
+              _ => 'Approve',
+            },
+            loading: _busy,
+            onPressed: _busy ? null : _approve,
+          ),
+          BkSpace.gapSm,
+          BkButton.secondary(
+            label: 'Reject',
+            onPressed:
+                _busy ? null : () => Navigator.pop(context, ApprovalResult(false)),
+          ),
+        ],
+      ),
       child: Column(
-        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-          const SizedBox(height: 6),
-          Text(req.origin, style: kMono.copyWith(color: Bk.muted, fontSize: 12)),
-          const SizedBox(height: 14),
-          if (req.type == 'connect')
-            const Text('This site is requesting your BLOCK address and permission to interact with your wallet.',
-                style: TextStyle(color: Bk.muted)),
-          if (req.type == 'sign') ...[
-            const Text('Message to sign:', style: TextStyle(color: Bk.muted, fontSize: 12)),
-            const SizedBox(height: 4),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(color: Bk.surface2, borderRadius: BorderRadius.circular(10)),
-              child: Text(req.message ?? '', style: kMono.copyWith(fontSize: 12)),
+          BkCard(
+            tone: BkCardTone.sunken,
+            padding: const EdgeInsets.all(BkSpace.md),
+            child: Row(
+              children: [
+                Icon(
+                  req.origin.startsWith('https://')
+                      ? Icons.lock_outline_rounded
+                      : Icons.lock_open_rounded,
+                  size: 16,
+                  color: req.origin.startsWith('https://')
+                      ? Bk.statusGood
+                      : Bk.statusWarn,
+                ),
+                BkSpace.hSm,
+                Expanded(
+                    child: SelectableText(req.origin, style: BkType.mono)),
+              ],
+            ),
+          ),
+          if (perms.isNotEmpty) ...[
+            const BkSectionHeader(
+              title: 'What you are allowing',
+              padding: EdgeInsets.only(top: BkSpace.lg, bottom: BkSpace.sm),
+            ),
+            BkCard(
+              tone: BkCardTone.nested,
+              padding: const EdgeInsets.symmetric(vertical: BkSpace.xs),
+              child: Column(
+                children: [
+                  for (final p in perms) ...[
+                    if (p != perms.first) const BkDivider(indent: BkSpace.lg),
+                    Padding(
+                      padding: const EdgeInsets.all(BkSpace.md),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: BkSpace.xxs),
+                            child: Icon(p.icon,
+                                size: 18, color: Bk.textSecondary),
+                          ),
+                          BkSpace.hMd,
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(p.title, style: BkType.titleSm),
+                                const SizedBox(height: BkSpace.xxs),
+                                Text(p.body, style: BkType.bodySm),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ],
-          if (req.type == 'deploy')
-            Text('Bytecode: ${(req.code ?? '').length ~/ 2} bytes · gas ${req.gas}',
-                style: const TextStyle(color: Bk.muted, fontSize: 13)),
+          if (req.type == 'sign') ...[
+            const BkSectionHeader(
+              title: 'The message',
+              padding: EdgeInsets.only(top: BkSpace.lg, bottom: BkSpace.sm),
+            ),
+            BkCard(
+              tone: BkCardTone.sunken,
+              padding: const EdgeInsets.all(BkSpace.md),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 200),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    (req.message ?? '').isEmpty
+                        ? 'The site sent an empty message.'
+                        : req.message!,
+                    style: BkType.mono,
+                  ),
+                ),
+              ),
+            ),
+          ],
+          if (req.type == 'deploy') ...[
+            const BkSectionHeader(
+              title: 'The contract',
+              padding: EdgeInsets.only(top: BkSpace.lg, bottom: BkSpace.sm),
+            ),
+            BkCard(
+              child: Column(
+                children: [
+                  BkKeyValue(
+                    label: 'Contract size',
+                    text: '${(req.code ?? '').length ~/ 2} bytes',
+                  ),
+                  BkKeyValue(
+                    label: 'Fee budget',
+                    text: req.gas ?? '200000',
+                    hint: 'The most gas this deployment may use.',
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (locked) ...[
-            const SizedBox(height: 14),
-            TextField(
+            const BkSectionHeader(
+              title: 'Unlock to continue',
+              padding: EdgeInsets.only(top: BkSpace.lg, bottom: BkSpace.sm),
+            ),
+            BkField(
+              label: 'Wallet password',
               controller: _pw,
               obscureText: true,
-              decoration: const InputDecoration(labelText: 'Password to unlock'),
+              helper: 'Needed to sign. Your keys never leave this device.',
+              textInputAction: TextInputAction.done,
             ),
           ],
           if (_error != null) ...[
-            const SizedBox(height: 10),
-            Text(_error!, style: const TextStyle(color: Bk.bad)),
+            BkSpace.gapLg,
+            BkErrorBanner(
+              message: 'That request could not be approved',
+              fix: _error,
+              onDismiss: () => setState(() => _error = null),
+            ),
           ],
-          const SizedBox(height: 18),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: _busy ? null : () => Navigator.pop(context, ApprovalResult(false)),
-                  child: const Text('Reject'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: FilledButton(
-                  onPressed: _busy ? null : _approve,
-                  child: _busy
-                      ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Text('Approve'),
-                ),
-              ),
-            ],
-          ),
+          BkSpace.gapSm,
         ],
       ),
     );
@@ -1561,130 +1818,113 @@ class _DappHome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      color: Bk.bg,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 18, 16, 28),
-        children: [
-          Row(children: [
-            const Icon(Icons.verified_user, size: 18, color: Bk.accent),
-            const SizedBox(width: 8),
-            const Expanded(
-              child: Text('Trusted dApps',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: Bk.text)),
-            ),
-            IconButton(
-                tooltip: 'Refresh',
-                onPressed: onRefresh,
-                icon: const Icon(Icons.refresh, size: 18, color: Bk.muted)),
-          ]),
-          const SizedBox(height: 2),
-          const Text(
-            'A Blockle-vetted directory, ranked by in-app popularity. Every connection is '
-            'security-screened before it is allowed.',
-            style: TextStyle(fontSize: 12.5, color: Bk.muted, height: 1.4),
-          ),
-          const SizedBox(height: 16),
-          if (dapps.isEmpty && loading)
-            const Padding(
-              padding: EdgeInsets.only(top: 40),
-              child: Center(child: CircularProgressIndicator(color: Bk.accent)),
-            )
-          else if (dapps.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 30),
-              child: Column(children: [
-                const Icon(Icons.cloud_off, size: 36, color: Bk.muted),
-                const SizedBox(height: 10),
-                const Text('Could not load the dApp directory.',
-                    style: TextStyle(color: Bk.muted)),
-                const SizedBox(height: 12),
-                OutlinedButton.icon(
-                  onPressed: onRefresh,
-                  icon: const Icon(Icons.refresh, size: 16),
-                  label: const Text('Try again'),
+    return ColoredBox(
+      color: Bk.bgBase,
+      child: BkPullToRefresh(
+        onRefresh: () async => onRefresh(),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(
+              BkSpace.page, BkSpace.lg, BkSpace.page, BkSpace.xxl),
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Trusted dApps', style: BkType.title),
+                      SizedBox(height: BkSpace.xs),
+                      Text(
+                        'A Blockle-vetted list, ranked by how often people here '
+                        'open them. Every connection is security-screened '
+                        'before it is allowed.',
+                        style: BkType.bodySm,
+                      ),
+                    ],
+                  ),
                 ),
-              ]),
-            )
-          else
-            for (final d in dapps) ...[
-              _DappCard(dapp: d, onTap: () => onOpen(d)),
-              const SizedBox(height: 10),
-            ],
-        ],
+                BkIconButton(
+                  icon: Icons.refresh_rounded,
+                  tooltip: 'Refresh the directory',
+                  color: Bk.textSecondary,
+                  onPressed: onRefresh,
+                ),
+              ],
+            ),
+            BkSpace.gapLg,
+            if (dapps.isEmpty && loading)
+              const _DappHomeSkeleton()
+            else if (dapps.isEmpty)
+              BkErrorBanner(
+                message: "Couldn't load the trusted-dApp directory",
+                fix: 'Check your connection and try again — or type a site '
+                    'address into the bar above.',
+                onRetry: () async => onRefresh(),
+              )
+            else
+              BkTileGroup(
+                children: [
+                  for (final d in dapps)
+                    BkTile(
+                      title: d.name,
+                      subtitle: _subtitle(d),
+                      leading: _DappMark(name: d.name),
+                      chevron: true,
+                      onTap: () => onOpen(d),
+                    ),
+                ],
+              ),
+          ],
+        ),
       ),
     );
+  }
+
+  /// Host first (so the user can see WHERE a tile goes before tapping it),
+  /// then the chains it supports.
+  static String _subtitle(_Dapp d) {
+    final host = Uri.tryParse(d.url)?.host ?? d.url;
+    final chains =
+        d.chains.map(_DappMark.chainLabel).where((c) => c.isNotEmpty).toList();
+    return chains.isEmpty ? host : '$host  ·  ${chains.join(' · ')}';
   }
 }
 
-class _DappCard extends StatelessWidget {
-  const _DappCard({required this.dapp, required this.onTap});
-  final _Dapp dapp;
-  final VoidCallback onTap;
+/// The loading shape of the directory — rows, not a spinner.
+class _DappHomeSkeleton extends StatelessWidget {
+  const _DappHomeSkeleton();
 
   @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Bk.surface,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.all(13),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Bk.border),
-          ),
-          child: Row(children: [
-            Container(
-              width: 42,
-              height: 42,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: Bk.surface2,
-                borderRadius: BorderRadius.circular(11),
-              ),
-              child: Text(dapp.icon.isEmpty ? '🌐' : dapp.icon,
-                  style: const TextStyle(fontSize: 22)),
-            ),
-            const SizedBox(width: 13),
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(dapp.name,
-                    style: const TextStyle(
-                        fontSize: 15, fontWeight: FontWeight.w700, color: Bk.text)),
-                const SizedBox(height: 2),
-                Text(Uri.tryParse(dapp.url)?.host ?? dapp.url,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 11.5, color: Bk.muted)),
-                const SizedBox(height: 7),
-                Wrap(spacing: 6, runSpacing: 6, children: [
-                  for (final c in dapp.chains) _chainChip(c),
-                ]),
-              ]),
-            ),
-            const SizedBox(width: 8),
-            const Icon(Icons.chevron_right, size: 20, color: Bk.muted),
-          ]),
-        ),
-      ),
-    );
-  }
-
-  Widget _chainChip(String chain) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+  Widget build(BuildContext context) => DecoratedBox(
         decoration: BoxDecoration(
-          color: Bk.accent.withValues(alpha: 0.13),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Bk.accent.withValues(alpha: 0.3)),
+          color: Bk.bgRaised,
+          borderRadius: BkRadius.brLg,
+          border: Border.all(color: Bk.borderHair),
         ),
-        child: Text(_chainLabel(chain),
-            style: const TextStyle(fontSize: 10.5, color: Bk.accent2, fontWeight: FontWeight.w600)),
+        child: BkSkeleton.tiles(count: 5),
+      );
+}
+
+/// The leading mark for a directory row: the dApp's own initial, in the kit's
+/// standard icon container. The directory feed carries an emoji in `icon`,
+/// which this app never renders as iconography — a monogram is legible at
+/// 38pt, matches every other leading element, and cannot arrive broken.
+class _DappMark extends StatelessWidget {
+  const _DappMark({required this.name});
+  final String name;
+
+  @override
+  Widget build(BuildContext context) => BkIconBadge(
+        color: Bk.brand,
+        fill: Bk.brandWash,
+        custom: Text(
+          name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
+          style: BkType.titleSm.copyWith(color: Bk.brand),
+        ),
       );
 
-  static String _chainLabel(String c) {
+  static String chainLabel(String c) {
     switch (c.toLowerCase()) {
       case 'evm':
         return 'EVM';
@@ -1701,22 +1941,5 @@ class _DappCard extends StatelessWidget {
       default:
         return c.isEmpty ? c : '${c[0].toUpperCase()}${c.substring(1)}';
     }
-  }
-}
-
-/// A tiny icon+label row for the browser toolbar's overflow menu items.
-class _MenuRow extends StatelessWidget {
-  const _MenuRow(this.icon, this.label);
-  final IconData icon;
-  final String label;
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Icon(icon, size: 18, color: Bk.muted),
-        const SizedBox(width: 12),
-        Text(label, style: const TextStyle(color: Bk.text)),
-      ],
-    );
   }
 }

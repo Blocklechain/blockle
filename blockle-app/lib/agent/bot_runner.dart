@@ -32,7 +32,7 @@ import 'notify.dart' show AgentNotifier, AgentNotification, formatUsd;
 import 'pnl.dart' show PnlHook;
 import 'policy.dart';
 import 'runner.dart' show dispatchValueMoving, DispatchOutcome;
-import 'scanner.dart' show AgentScanner, ScanIntent, ScanResult;
+import 'scanner.dart' show AgentScanner, ScanResult;
 import 'strategies.dart' show StrategyContext, Strategy, defaultStrategies;
 import 'tools.dart' show ToolRegistry;
 import '../multichain/venues.dart' show chooseRoute;
@@ -1783,7 +1783,7 @@ class BotRunner {
   Future<List<dynamic>> _scanUniverse(b.Bot bot) async {
     if (ctx.scanUniverse != null) {
       try {
-        return (await ctx.scanUniverse!(bot.config)) ?? const [];
+        return await ctx.scanUniverse!(bot.config);
       } catch (_) {
         return const [];
       }

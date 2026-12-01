@@ -84,32 +84,13 @@ class AppState extends ChangeNotifier {
   /// Index of the in-app Browser tab in HomeScreen's navigation.
   static const browserTabIndex = 3;
 
-  /// Index of the Exchange tab in HomeScreen's navigation.
-  static const exchangeTabIndex = 9;
-
-  /// A sub-section of the Exchange tab a deep link asked for, consumed once by
-  /// the exchange shell.
-  ///
-  /// The web exchange is deep-linkable by hash (`#/withdraw`,
-  /// `#/trade/RTM-USDT`) and losing that on the phone would mean no way to
-  /// hand someone a link to a market or to the withdrawal screen. The scheme
-  /// stays `blockle` with NO underscore — underscores are illegal in a
-  /// CFBundleURLScheme and cost two uploads to ITMS-90158 once already.
-  String? pendingExchangeSection;
-  String? pendingExchangeMarket;
-
-  /// Switch to the Exchange tab and open [section] (and optionally [market]).
-  void openExchange(String section, {String? market}) {
-    pendingExchangeSection = section;
-    pendingExchangeMarket = market;
-    tabIndex = exchangeTabIndex;
-    notifyListeners();
-  }
-
-  void consumedExchangeTarget() {
-    pendingExchangeSection = null;
-    pendingExchangeMarket = null;
-  }
+  // The Exchange deep-link state lived here (exchangeTabIndex == 9, plus
+  // pendingExchangeSection/Market and openExchange). It went when the custodial
+  // exchange was removed and `_pages` shrank to 9 entries: nothing called
+  // openExchange any more, but it still assigned tabIndex = 9, so the first
+  // caller to come along would have indexed past the end of the page list.
+  // Dead code that hardcodes an index into a list that has since shrunk is a
+  // crash with a fuse in it, so it is deleted rather than left to be found.
 
   /// Set when the browser was opened to complete a CHECKOUT, so the page
   /// can offer to fill the delivery details on arrival instead of making
