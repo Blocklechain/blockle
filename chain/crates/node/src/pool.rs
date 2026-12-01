@@ -406,7 +406,12 @@ fn createauxblock(
             .mine_to
             .ok_or("no default payout address — pass one or start the node with a wallet")?,
     };
+    // "kaspa" is accepted here but is deliberately NOT in FIXED_HEADER_ALGOS:
+    // that list means "80-byte parent header", and a Kaspa header is variable
+    // length (56 parent levels on mainnet). Consensus still gates the lane by
+    // height — a pool handing out work is not the chain accepting a block.
     let lane_ok = algo == "equihash"
+        || algo == "kaspa"
         || blockle_pow::parent::FIXED_HEADER_ALGOS.contains(&algo.as_str());
     if !lane_ok {
         return Err(format!("unknown parent algorithm {algo}"));

@@ -15,6 +15,15 @@ fn new_chain() -> (Chain, [u8; 32]) {
     (chain, addr)
 }
 
+/// Same, with caller-chosen params (used to move an activation height).
+fn new_chain_with(params: ChainParams) -> (Chain, [u8; 32]) {
+    let mut chain = Chain::new(params);
+    let addr = [7u8; 32];
+    let (genesis, _) = mine_block(&chain, addr, &[]).expect("genesis");
+    chain.connect_block(genesis).expect("genesis connects");
+    (chain, addr)
+}
+
 /// Build an unsolved BLOCK block on the given lane (no native solution).
 fn aux_candidate(chain: &Chain, addr: [u8; 32], lane: &str) -> Block {
     let (mut block, _) = build_template(chain, addr, &[]).expect("template");
@@ -231,4 +240,82 @@ fn merged_block_header_has_no_native_solution() {
     chain.connect_block(block).expect("merged block accepted");
     let h = &chain.blocks.last().unwrap().header;
     assert!(h.solution.is_empty() && h.nonce == [0u8; 32]);
+}
+
+// ---------------------------------------------------------------------------
+// Kaspa-native lane (parent_algo "kaspa"), activating at a height.
+
+/// A real Kaspa mainnet header in the canonical encoding, lifted from the
+/// golden vectors in `blockle-pow`. Its own PoW is genuine, so these tests
+/// exercise the real verification path rather than a stub.
+const KASPA_MAINNET_HEADER: &str = include_str!("kaspa_header.hex");
+
+fn kaspa_header_bytes() -> Vec<u8> {
+    let s = KASPA_MAINNET_HEADER.trim();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+#[test]
+fn kaspa_lane_is_refused_before_its_activation_height() {
+    // regtest activates at 0, so raise the gate to prove the gate itself works.
+    // This is the property that keeps the fork from splitting the chain early:
+    // a node running this rule must NOT accept a kaspa parent one block sooner
+    // than every other node will.
+    let params = ChainParams {
+        kaspa_aux_activation_height: 1_000_000,
+        ..ChainParams::regtest()
+    };
+    let (mut chain, addr) = new_chain_with(params);
+    let mut block = aux_candidate(&chain, addr, "native");
+    attach(&mut block, "kaspa", kaspa_header_bytes(), vec![]);
+    match chain.connect_block(block) {
+        Err(ChainError::BadAuxPow(m)) => {
+            assert!(
+                m.contains("not active"),
+                "expected the height gate to refuse it, got: {m}"
+            );
+        }
+        other => panic!("expected BadAuxPow(not active), got {other:?}"),
+    }
+}
+
+#[test]
+fn kaspa_lane_rejects_a_malformed_header_once_active() {
+    // Active (regtest gate is 0) but the header is not a Kaspa header: the
+    // strict parser must refuse rather than hash whatever it was handed.
+    let (mut chain, addr) = new_chain();
+    let mut block = aux_candidate(&chain, addr, "native");
+    attach(&mut block, "kaspa", vec![0u8; 80], vec![]);
+    match chain.connect_block(block) {
+        Err(ChainError::BadAuxPow(m)) => {
+            assert!(
+                m.contains("malformed kaspa"),
+                "expected a parse refusal, got: {m}"
+            );
+        }
+        other => panic!("expected BadAuxPow(malformed), got {other:?}"),
+    }
+}
+
+#[test]
+fn kaspa_lane_shares_the_kheavyhash_lane_so_the_lane_count_is_unchanged() {
+    // Adding an eleventh lane would multiply target_spacing for EVERY lane
+    // (lanes().len() feeds all three LWMA paths) and so would retarget the whole
+    // chain the moment nodes upgraded — before the activation height. Sharing
+    // the kheavyhash lane keeps that from happening, and this test is what stops
+    // someone "tidying up" by giving kaspa its own lane later.
+    let (chain, addr) = new_chain();
+    let before = chain.lanes().len();
+    let mut block = aux_candidate(&chain, addr, "native");
+    attach(&mut block, "kaspa", kaspa_header_bytes(), vec![]);
+    assert_eq!(
+        Chain::lane_of(&block),
+        "kheavyhash",
+        "the kaspa lane must map onto kheavyhash"
+    );
+    assert_eq!(before, chain.lanes().len(), "lane count must not change");
+    assert_eq!(before, 10, "ten lanes: native + 8 fixed-header + equihash");
 }

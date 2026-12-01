@@ -10,6 +10,7 @@
 
 pub mod difficulty;
 pub mod equihash;
+pub mod kaspa;
 
 pub use primitive_types::U256;
 
