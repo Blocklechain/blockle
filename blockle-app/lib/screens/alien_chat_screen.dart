@@ -38,11 +38,17 @@ class _Msg {
   final List<String> actions;
 }
 
+// Tag -> (button label, HomeScreen._pages index). These indices are a SECOND
+// copy of the navigation order, so they have to move whenever that list does:
+// removing Liquidity (6) shifted Blockshot 7->6, and this map still said 7 —
+// which would have opened Alien when asked for Blockshot, and Blockshot when
+// asked for Liquidity. A wrong index here fails silently, landing the user on
+// a plausible-looking wrong page, so it is worth re-checking against
+// HomeScreen._pages any time that list changes.
 const _kActions = {
   'open_bots': ('Open Bots', 2),
-  'open_blockshot': ('Open Blockshot', 7),
+  'open_blockshot': ('Open Blockshot', 6),
   'open_drip': ('Open the Drip', -1), // via settings route; handled specially
-  'open_liquidity': ('Open Liquidity', 6),
   'open_portfolio': ('Open Portfolio', 5),
   'open_wallet': ('Open Wallet', 0),
 };
@@ -57,7 +63,7 @@ Prices of BLOCK and BLOCK-20 tokens are quoted in BLOCK, never USD.
 
 When (and only when) an action genuinely helps, end your reply with one or two
 of these tags on their own line, nothing else on it:
-ACTION:open_bots  ACTION:open_blockshot  ACTION:open_drip  ACTION:open_liquidity
+ACTION:open_bots  ACTION:open_blockshot  ACTION:open_drip
 ACTION:open_portfolio  ACTION:open_wallet  ACTION:paper_dca
 (paper_dca starts a PAPER-money DCA bot — never real funds.)
 ''';

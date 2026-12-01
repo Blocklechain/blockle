@@ -11,7 +11,6 @@ import 'bots_screen.dart';
 import 'browser_tab.dart';
 import 'settings.dart';
 import 'wallet/wallet_screen.dart';
-import 'liquidity_screen.dart';
 import 'blockshot_screen.dart';
 import 'alien_chat_screen.dart';
 
@@ -50,9 +49,8 @@ class HomeScreen extends StatelessWidget {
     BrowserTab(), // 3
     SettingsScreen(), // 4
     WalletScreen(), // 5  (Portfolio)
-    LiquidityScreen(), // 6  (Blockle Liquidity)
-    BlockshotScreen(), // 7  (Blockshot — launch + trade BLOCK-20s)
-    AlienChatScreen(), // 8  (Blockle Alien chat — on-device/hosted AI)
+    BlockshotScreen(), // 6  (Blockshot — launch + trade BLOCK-20s)
+    AlienChatScreen(), // 7  (Blockle Alien chat — on-device/hosted AI)
   ];
 
   static const _dests = <_Dest>[
@@ -68,8 +66,6 @@ class HomeScreen extends StatelessWidget {
         'Wallets, security, backups, account'),
     _Dest(Icons.diamond_outlined, Icons.diamond, 'Portfolio',
         'Everything you hold, in one list'),
-    _Dest(Icons.water_drop_outlined, Icons.water_drop, 'Liquidity',
-        'Swap BLOCK against the treasury pools'),
     _Dest(Icons.rocket_launch_outlined, Icons.rocket_launch, 'Blockshot',
         'Launch and trade BLOCK-20 tokens'),
     _Dest(Icons.auto_awesome_outlined, Icons.auto_awesome, 'Alien',
@@ -77,10 +73,17 @@ class HomeScreen extends StatelessWidget {
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
-  /// appears exactly once, and all nine are always reachable here.
+  /// appears exactly once, and all eight are always reachable here.
+  ///
+  /// RENUMBERED when Liquidity was removed. Unlike Exchange and Cards — which
+  /// sat at the END of `_pages`, so deleting them left every other index
+  /// untouched — Liquidity was index 6 with Blockshot and Alien behind it, so
+  /// both shifted down one. Any index written here or in `_bottomPrimary` that
+  /// was 7 or 8 had to move with them; getting that wrong is how a menu entry
+  /// silently opens the wrong page, or an out-of-range index crashes the app.
   static const _groups = <_Group>[
-    _Group('Your money', [0, 5, 6]),
-    _Group('Trade & build', [2, 7, 8]),
+    _Group('Your money', [0, 5]),
+    _Group('Trade & build', [2, 6, 7]),
     _Group('Explore', [3, 1]),
     _Group('This app', [4]),
   ];

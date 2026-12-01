@@ -3062,15 +3062,10 @@ def build_tabs(block_wallet, datadir, bot_strategy=None, copy_bot=None) -> List:
     except Exception as e:  # pragma: no cover - optional feature
         import sys
         print(f"blockle-qt: Drip panel unavailable ({e})", file=sys.stderr)
-    # Blockle Liquidity (ADDITIVE): the shared server bonding-curve BLOCK<->coin
-    # swap (one price across every wallet), parity with the Flutter liquidity
-    # screen. Reads /account/api/liquidity.
-    try:
-        from .qtliquidity import build_liquidity_tab
-        tabs.append(build_liquidity_tab(ctrl))
-    except Exception as e:  # pragma: no cover - optional feature
-        import sys
-        print(f"blockle-qt: Liquidity panel unavailable ({e})", file=sys.stderr)
+    # Blockle Liquidity was a tab here (qtliquidity.build_liquidity_tab — the
+    # BLOCK<->coin treasury swap). Removed with the feature: the treasury is
+    # being emptied, so the panel would have quoted swaps against an empty pool.
+    # Tabs are appended rather than indexed, so dropping one shifts nothing.
     # Blockle Game Hub (ADDITIVE): the desktop crypto-native game store/library/
     # launcher ("the wallet focused around games") — browse a catalog, install and
     # launch native games, own your titles/items as NFTs; devs keep 90%. Engine in

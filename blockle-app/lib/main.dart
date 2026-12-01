@@ -95,8 +95,11 @@ void main() {
           create: (ctx) =>
               WalletController(ctx.read<MultichainController>(), appNavigatorKey)..init(),
         ),
-        // The Blockle Liquidity treasury (app-wide singleton) — fees flow in from
-        // the bot engine; the Liquidity screen reads + swaps against it.
+        // The Blockle Liquidity treasury (app-wide singleton). The Liquidity
+        // SCREEN is gone, but this service stays: it is where the bot engine
+        // books its 0.05% fees, and it supplies the one BLOCK price the bots and
+        // Developer Tools read. Deleting it would take the price feed and the
+        // fee ledger with it.
         ChangeNotifierProvider<LiquidityService>.value(value: LiquidityService.instance),
         // Developer mode gate (off by default) — Developer Tools + testnets.
         ChangeNotifierProvider<DevSettings>.value(value: DevSettings.instance),
