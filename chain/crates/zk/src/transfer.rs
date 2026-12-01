@@ -110,12 +110,27 @@ impl Air for TransferAir {
         assert_eq!(TRACE_WIDTH, trace_info.width());
         assert_eq!(TRACE_LEN, trace_info.length());
         let degrees = vec![
-            // state columns: Rescue round (deg 5, period-8 mask) + digest
-            // forwarding (deg 2, full-length mask)
-            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN, TRACE_LEN]),
-            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN, TRACE_LEN]),
-            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN, TRACE_LEN]),
-            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN, TRACE_LEN]),
+            // State columns carry TWO aggregated terms, and the declared degree
+            // is the MAX of them, not their combination:
+            //
+            //   * the Rescue round, degree 5 under the period-8 `round_flag`
+            //     → 5·255 + (256/8)·7 = 1499
+            //   * digest forwarding, degree 2 under the full-length `chain_mask`
+            //     → 2·255 + (256/256)·255 = 765
+            //
+            // So 1499 dominates and the declaration is the Rescue term alone.
+            // This used to read `with_cycles(5, vec![HASH_CYCLE_LEN, TRACE_LEN])`,
+            // which is neither term: it stacks the full-length mask ON TOP of the
+            // degree-5 round for 1754, over-declaring by exactly one TRACE_LEN
+            // cycle (255). Winterfell's debug-only `validate_transition_degrees`
+            // caught it as 1499-declared vs 1244-measured (both after dividing by
+            // the degree-255 transition divisor), which made every `prove_transfer`
+            // panic in any debug build while release — where the assertion is
+            // compiled out — was unaffected.
+            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN]),
+            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN]),
+            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN]),
+            TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN]),
             TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN]),
             TransitionConstraintDegree::with_cycles(5, vec![HASH_CYCLE_LEN]),
             // path-bit binarity
@@ -312,6 +327,28 @@ impl TransferProver {
                         // padding cycles: zero state (keeps capacity
                         // assertions and round constraints trivially valid)
                         state.fill(BaseElement::ZERO);
+                        // …except the path-bit column, which is held at ONE.
+                        //
+                        // WHY THIS IS NOT COSMETIC. `result[6] = is_binary(col6)`
+                        // is unmasked, so winterfell's debug degree check requires
+                        // col 6's trace polynomial to actually attain full degree:
+                        // the quotient is 2·deg(p) − 255, and the declared degree 2
+                        // only matches when deg(p) = 255. Spending leaf 0 makes
+                        // every path bit zero, so with zero padding the whole column
+                        // is the ZERO polynomial — `is_binary` is then structurally
+                        // zero, measures degree 0 against a declared 255, and every
+                        // debug build panics. Leaf 0 is not a corner case; it is the
+                        // first note anyone ever spends.
+                        //
+                        // ONE is safe here on every count: it is binary, so the
+                        // constraint still holds; `chain_mask` is zero for all
+                        // padding rows (it is set only at steps 23…135), so digest
+                        // forwarding never reads it; rescue only spans columns 0..6
+                        // (STATE_WIDTH = 6); and no assertion touches column 6. The
+                        // bit is already unconstrained on these rows — a prover
+                        // could put either value there — so fixing it to ONE
+                        // removes nothing a proof previously had to establish.
+                        state[6] = BaseElement::ONE;
                         return;
                     }
                 }
@@ -469,6 +506,56 @@ mod tests {
             nullifier: [random_felt(), random_felt()],
             value,
             blinding: random_felt(),
+        }
+    }
+
+    /// Every other test in this crate and in `shielded_integration` spends leaf
+    /// 0, which means two things had never been exercised: the `bit == 1` branch
+    /// of the trace builder (the right-sibling swap at a Merkle level), and any
+    /// path-bit column that is not identically zero.
+    ///
+    /// The second one is why `prove_transfer` panicked in every debug build.
+    /// Winterfell's degree check needs column 6's polynomial to attain full
+    /// degree, and an all-zero column cannot. So this walks a range of indices —
+    /// all-zero bits, all-ones bits, alternating, and a few in between — and
+    /// proves and verifies each. A declaration that only holds for some witnesses
+    /// fails here rather than on someone's node.
+    #[test]
+    fn transfer_proves_for_every_path_shape() {
+        let fee = 1_000u64;
+        // 16 leaves exercises the low 4 bits of the path; 0b0000 and 0b1111 are
+        // the degenerate ends, the rest mix left and right siblings.
+        let openings: Vec<NoteOpening> = (0..16).map(|i| opening(500_000 + i as u64)).collect();
+        let leaves: Vec<_> = openings
+            .iter()
+            .map(|o| commitment(o.nullifier, o.value, o.blinding))
+            .collect();
+        let tree = NoteTree::from_leaves(&leaves).unwrap();
+        let root = bytes_to_felts(&tree.root()).unwrap();
+        let sighash = bytes_to_felts_reduced(&[9u8; 32]);
+
+        for index in [0usize, 1, 2, 5, 10, 15] {
+            let old = &openings[index];
+            let spend = old.value - fee;
+            let new1 = opening(spend / 2);
+            let new2 = opening(spend - spend / 2);
+            let branch = tree.branch(index).unwrap();
+
+            let proof = prove_transfer(old, &new1, &new2, fee, branch, index, sighash)
+                .unwrap_or_else(|e| panic!("index {index}: prove failed: {e:?}"));
+            let c1 = bytes_to_felts(&commitment(new1.nullifier, new1.value, new1.blinding)).unwrap();
+            let c2 = bytes_to_felts(&commitment(new2.nullifier, new2.value, new2.blinding)).unwrap();
+            assert!(
+                verify_transfer(&proof, root, old.nullifier, c1, c2, fee, sighash),
+                "index {index}: a valid transfer failed to verify"
+            );
+            // And the proof is bound to its own leaf: the same proof must not
+            // verify against a different note's nullifier.
+            let other = openings[(index + 1) % 16].nullifier;
+            assert!(
+                !verify_transfer(&proof, root, other, c1, c2, fee, sighash),
+                "index {index}: proof verified under the wrong nullifier"
+            );
         }
     }
 
