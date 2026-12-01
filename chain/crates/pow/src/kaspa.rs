@@ -415,6 +415,86 @@ fn fold_coinbase_to_root(leaf: &[u8; 32], siblings: &[[u8; 32]]) -> [u8; 32] {
     acc
 }
 
+/// Tag that introduces a Blockle commitment inside a Kaspa coinbase payload.
+///
+/// WHY A TEXT TAG AND NOT THE NAMECOIN BLOB. Kaspa pools write coinbase extra
+/// data through `getBlockTemplate`'s `extraData`, which is declared `string` in
+/// rpc.proto — a protobuf3 string, so it MUST be valid UTF-8. The classic
+/// merged-mining commitment (`fabe6d6d` magic, 32-byte root, size, nonce) is raw
+/// binary and cannot survive that field at all. Hex is the only form that both
+/// fits the wire type and stays readable to a human reading a block explorer.
+///
+/// AND WHY ONLY 32 BYTES OF PAYLOAD. The budget is tight and fixed by Kaspa
+/// consensus: `max_coinbase_payload_len` is 204, of which 19 are the coinbase
+/// header (blue score 8 + subsidy 8 + script version 2 + script length 1), ~34
+/// are the payout script, and kaspad prepends its own version string. That
+/// leaves roughly 145 bytes of extra data, and a Kaspa miner merge-mining Zkas
+/// has already spent 68 of them on `ZKM1` + 64 hex. 68 bytes is what is left to
+/// us, so the commitment is one hash and nothing else — no aux merkle root, no
+/// tree size, no nonce. There is no room for a multi-chain commitment tree, so
+/// this lane commits the BLOCK header hash DIRECTLY.
+const COMMIT_TAG: &[u8] = b"BLK1";
+/// `BLK1` + 64 hex characters.
+const COMMIT_LEN: usize = 4 + 64;
+
+/// Find the BLOCK header hash committed in a Kaspa coinbase payload.
+///
+/// The tag may appear ANYWHERE in the payload and must appear EXACTLY ONCE.
+///
+/// Position is deliberately not fixed. A miner's payload already carries other
+/// chains' commitments (Zkas writes `ZKM1` + 64 hex) plus kaspad's version
+/// prefix, and demanding a fixed offset would make Blockle and Zkas mutually
+/// exclusive on the same hardware — which would defeat the point of the lane.
+///
+/// Exactly once, though, is a soundness requirement rather than a convenience.
+/// Two tags would let one proof name two different BLOCK headers and claim
+/// whichever one happened to win, so a second occurrence is a rejection, not a
+/// "first wins".
+pub fn find_block_commitment(payload: &[u8]) -> Option<[u8; 32]> {
+    // The payload reached us through a protobuf string, so anything that is not
+    // UTF-8 did not come from a conforming miner and is refused rather than
+    // scanned byte-wise.
+    let text = core::str::from_utf8(payload).ok()?;
+    let bytes = text.as_bytes();
+
+    let mut found: Option<usize> = None;
+    let mut i = 0usize;
+    while i + COMMIT_TAG.len() <= bytes.len() {
+        if &bytes[i..i + COMMIT_TAG.len()] == COMMIT_TAG {
+            if found.is_some() {
+                return None; // a second tag: ambiguous, reject
+            }
+            found = Some(i);
+            i += COMMIT_TAG.len();
+        } else {
+            i += 1;
+        }
+    }
+    let start = found?;
+    if start + COMMIT_LEN > bytes.len() {
+        return None; // tag present but the hash is truncated
+    }
+    let hex = &bytes[start + COMMIT_TAG.len()..start + COMMIT_LEN];
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(hex.chunks(2)) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        *o = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+/// Render a commitment for a pool to place in its Kaspa coinbase extra data.
+/// Lower-case hex; the verifier accepts either case.
+pub fn format_block_commitment(block_hash: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(COMMIT_LEN);
+    s.push_str("BLK1");
+    for b in block_hash {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 /// A Kaspa coinbase transaction, in the only encoding this chain accepts.
 ///
 /// Only coinbases are representable: there is no input list, because a Kaspa
@@ -666,6 +746,96 @@ mod tests {
         assert!(
             !coinbase_is_in_block(&h, &tampered, &[]),
             "a changed coinbase payload must not still verify"
+        );
+    }
+
+    // ---- the BLK1 payload commitment -------------------------------------
+
+    const H: [u8; 32] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10,
+    ];
+
+    #[test]
+    fn commitment_round_trips_and_is_68_ascii_bytes() {
+        let s = format_block_commitment(&H);
+        assert_eq!(s.len(), 68, "must be BLK1 + 64 hex");
+        assert!(s.is_ascii(), "must survive a protobuf3 string field");
+        assert_eq!(find_block_commitment(s.as_bytes()), Some(H));
+    }
+
+    #[test]
+    fn commitment_is_found_anywhere_and_coexists_with_zkas() {
+        // A real payload: kaspad's version prefix, then Zkas, then us. Position
+        // is not fixed precisely so both chains can share one coinbase.
+        let zkas = format!("ZKM1{}", "ab".repeat(32));
+        let ours = format_block_commitment(&H);
+        for p in [
+            format!("2.1.0/{zkas}{ours}"),
+            format!("2.1.0/{ours}{zkas}"),
+            format!("{ours}"),
+            format!("2.1.0/{zkas}{ours}trailing-notes"),
+        ] {
+            assert_eq!(
+                find_block_commitment(p.as_bytes()),
+                Some(H),
+                "should have found the commitment in {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_tag_is_rejected_not_first_wins() {
+        // Two commitments could name two different BLOCK headers and the prover
+        // would claim whichever won. Ambiguity must fail, not resolve.
+        let a = format_block_commitment(&H);
+        let mut other = H;
+        other[0] ^= 0xff;
+        let b = format_block_commitment(&other);
+        assert_eq!(find_block_commitment(format!("{a}{b}").as_bytes()), None);
+        assert_eq!(find_block_commitment(format!("{a}xx{a}").as_bytes()), None);
+    }
+
+    #[test]
+    fn commitment_rejects_non_utf8_truncated_and_non_hex() {
+        // Came through a protobuf3 string; non-UTF-8 is not from a conforming miner.
+        let mut raw = format_block_commitment(&H).into_bytes();
+        raw.insert(0, 0xff);
+        assert_eq!(find_block_commitment(&raw), None, "non-UTF-8 must be refused");
+
+        let s = format_block_commitment(&H);
+        assert_eq!(
+            find_block_commitment(&s.as_bytes()[..s.len() - 1]),
+            None,
+            "truncated hash must be refused"
+        );
+        let bad_hex = format!("BLK1{}", "zz".repeat(32));
+        assert_eq!(find_block_commitment(bad_hex.as_bytes()), None, "non-hex must be refused");
+        assert_eq!(find_block_commitment(b"no tag here"), None);
+    }
+
+    #[test]
+    fn commitment_accepts_either_hex_case() {
+        let lower = format_block_commitment(&H);
+        let upper = format!("BLK1{}", lower[4..].to_uppercase());
+        assert_eq!(find_block_commitment(upper.as_bytes()), Some(H));
+    }
+
+    #[test]
+    fn commitment_fits_the_real_kaspa_payload_budget() {
+        // Kaspa consensus: max_coinbase_payload_len = 204, minus 19 bytes of
+        // coinbase header and the payout script, minus kaspad's version prefix.
+        // Zkas has already taken 68. Ours must still fit in what is left.
+        const MAX_PAYLOAD: usize = 204;
+        const COINBASE_HEADER: usize = 19; // blue_score 8 + subsidy 8 + spk ver 2 + spk len 1
+        const SCRIPT: usize = 34; // standard pubkey script
+        let version_prefix = "2.1.0/".len();
+        let zkas = 68;
+        let budget = MAX_PAYLOAD - COINBASE_HEADER - SCRIPT - version_prefix - zkas;
+        assert!(
+            COMMIT_LEN <= budget,
+            "BLK1 commitment is {COMMIT_LEN} bytes but only {budget} remain after Zkas"
         );
     }
 

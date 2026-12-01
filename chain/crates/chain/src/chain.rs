@@ -743,26 +743,54 @@ impl Chain {
             return Err(ChainError::InsufficientWork);
         }
 
-        // Where the commitment blob lives differs by family. Kaspa has no
-        // coinbase script, so the same Namecoin-shaped blob (magic + root +
-        // size + nonce, chain id 16972) is placed in the coinbase PAYLOAD —
-        // which means an existing multi-coin pool keeps building the identical
-        // commitment it already builds for BLOCK and only changes where it is
-        // written.
-        let is_kaspa = ap.parent_algo == "kaspa";
-        let kaspa_cb = if is_kaspa {
-            Some(
-                kaspa::parse_coinbase(&ap.parent_coinbase)
-                    .ok_or_else(|| bad("malformed kaspa coinbase"))?,
-            )
-        } else {
-            None
-        };
-        let commitment_bytes: &[u8] = match &kaspa_cb {
-            Some(cb) => &cb.payload,
-            None => &ap.parent_coinbase,
-        };
-        let (root, size, cnonce) = auxpow::find_commitment(commitment_bytes)
+        // KASPA COMMITS THE HEADER HASH DIRECTLY, with no aux merkle tree.
+        //
+        // The Namecoin blob cannot be used here for two independent reasons.
+        // Kaspa pools write coinbase extra data through getBlockTemplate's
+        // `extraData`, declared `string` in rpc.proto — a protobuf3 string, so
+        // it must be valid UTF-8, and `fabe6d6d` + 32 raw bytes is not. And the
+        // budget forbids it anyway: Kaspa's `max_coinbase_payload_len` is 204,
+        // less 19 bytes of coinbase header and ~34 of payout script and kaspad's
+        // own version prefix, leaving ~145 — of which a miner already merge-
+        // mining Zkas has spent 68 on `ZKM1` + 64 hex. The classic commitment
+        // rendered as hex would need 88 characters. It does not fit.
+        //
+        // So the payload carries `BLK1` + 64 hex of THIS block's header hash,
+        // scanned anywhere in the payload and required to appear exactly once,
+        // and the aux tree is dropped. One Kaspa block therefore commits to one
+        // BLOCK block, which is all 32 bytes can express.
+        if ap.parent_algo == "kaspa" {
+            let kh = kaspa::parse_header(&ap.parent_header)
+                .ok_or_else(|| bad("malformed kaspa parent header"))?;
+            let cb = kaspa::parse_coinbase(&ap.parent_coinbase)
+                .ok_or_else(|| bad("malformed kaspa coinbase"))?;
+
+            // With no commitment tree there is no branch and no slot. Refusing
+            // non-empty values rather than ignoring them keeps a prover from
+            // attaching a tree path we would silently drop.
+            if !ap.chain_branch.is_empty() || ap.chain_index != 0 {
+                return Err(bad(
+                    "kaspa parents commit the header hash directly: chain_branch must be empty and chain_index 0",
+                ));
+            }
+
+            let committed = kaspa::find_block_commitment(&cb.payload).ok_or_else(|| {
+                bad("no BLK1 commitment in the kaspa coinbase payload, or it appears more than once")
+            })?;
+            if committed != header.hash() {
+                return Err(bad("kaspa coinbase commits a different block header"));
+            }
+
+            // And the coinbase carrying that commitment must really be this
+            // Kaspa block's first transaction — otherwise the commitment is
+            // just bytes the prover made up.
+            if !kaspa::coinbase_is_in_block(&kh, &cb, &ap.coinbase_branch) {
+                return Err(bad("kaspa coinbase not proven in parent block"));
+            }
+            return Ok(());
+        }
+
+        let (root, size, cnonce) = auxpow::find_commitment(&ap.parent_coinbase)
             .ok_or_else(|| bad("no merged-mining commitment in parent coinbase"))?;
         if !size.is_power_of_two() || ap.chain_branch.len() as u32 != size.trailing_zeros() {
             return Err(bad("commitment tree size/branch mismatch"));
@@ -781,28 +809,6 @@ impl Chain {
         root_rev.reverse();
         if folded != root && folded != root_rev {
             return Err(bad("header hash does not fold to committed root"));
-        }
-
-        if let Some(cb) = &kaspa_cb {
-            // Kaspa's tree is blake2b-256 keyed "MerkleBranchHash" over
-            // TransactionHash leaves (which commit signature scripts and mass —
-            // NOT TransactionID, the value explorers show). The coinbase is
-            // transaction 0, so folding is always-left; `coinbase_is_in_block`
-            // enforces that rather than taking an index, so a proof cannot
-            // substitute some other transaction of the block.
-            //
-            // Kaspa has two transaction-hash rules either side of its Crescendo
-            // fork. We deliberately do not try to detect which era a parent is
-            // from: the leaf is computed under one rule and must fold to the
-            // root the header already published, so a rule we do not implement
-            // simply fails to verify. The lane fails CLOSED on a future Kaspa
-            // change instead of guessing and risking a split.
-            let kh = kaspa::parse_header(&ap.parent_header)
-                .ok_or_else(|| bad("malformed kaspa parent header"))?;
-            if !kaspa::coinbase_is_in_block(&kh, cb, &ap.coinbase_branch) {
-                return Err(bad("kaspa coinbase not proven in parent block"));
-            }
-            return Ok(());
         }
 
         let txid = sha256d(&ap.parent_coinbase);
