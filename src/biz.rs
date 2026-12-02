@@ -859,10 +859,26 @@ fn route(
             Some(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
             None => jerr("503 Service Unavailable", "chain snapshot not configured"),
         },
+        // Index of every feed, so an aggregator can discover the pools
+        // without being told each name by hand.
+        "/api/mps" | "/api/mps/" => {
+            let names = pool_feed_names();
+            let list: Vec<Value> = names
+                .iter()
+                .map(|n| {
+                    json!({
+                        "name": n,
+                        "url": format!("https://{}/api/mps/{}", site_domain(), n),
+                    })
+                })
+                .collect();
+            let body = json!({"pools": list, "count": list.len()});
+            ("200 OK", "application/json", body.to_string().into_bytes())
+        }
         p if p.starts_with("/api/mps/") => {
             let name = &p["/api/mps/".len()..];
             match pool_stats(name) {
-                Some(v) => ("200 OK", "application/json", v.to_string().into_bytes()),
+                Some(v) => ("200 OK", "application/json", mps_public(v).to_string().into_bytes()),
                 None => jerr("404 Not Found", "no such pool stats feed"),
             }
         }
@@ -3416,6 +3432,40 @@ fn public_stratum(addr: &str) -> String {
         body.to_string()
     };
     format!("stratum+tcp://{hostport}")
+}
+
+/// Make a pool's own stats payload fit to publish.
+///
+/// Two things are wrong at the source and both matter to anyone ingesting
+/// this feed rather than reading it:
+///
+/// * `stratum` is the BIND address — pools listen on `0.0.0.0`, and a miner
+///   handed `0.0.0.0:3355` by an aggregator has been given an endpoint that
+///   cannot be connected to. `public_stratum` already does this rewrite for
+///   the site's own pages; it was simply never applied to the raw feed.
+/// * `hashrate_est` arrives as `-0.0` on an idle pool, which is `0` for every
+///   purpose except how it prints — and "-0" in a listing looks like a fault.
+///
+/// Left as a view rather than fixed in each pool: this is the one place every
+/// feed passes through, including any served from a host we do not control.
+fn mps_public(v: Value) -> Value {
+    let mut v = v;
+    for key in ["stratum", "endpoint"] {
+        if let Some(raw) = v.get(key).and_then(|x| x.as_str()) {
+            if !raw.is_empty() {
+                let fixed = public_stratum(raw);
+                v[key] = json!(fixed);
+            }
+        }
+    }
+    for key in ["hashrate_est", "hashrate_sols_est", "pool_balance"] {
+        if let Some(n) = v.get(key).and_then(|x| x.as_f64()) {
+            if n == 0.0 {
+                v[key] = json!(0);
+            }
+        }
+    }
+    v
 }
 
 fn stat_endpoint(st: &Value) -> String {
