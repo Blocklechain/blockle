@@ -188,6 +188,35 @@ enum Cmd {
         #[command(subcommand)]
         cmd: IntelCmd,
     },
+    /// Exercise the Alienbeing LLC clawback authority (2-of-2, rate-limited).
+    ///
+    /// Needs THREE keys: both authority factors (to authorise) and the datadir
+    /// wallet (to pay the transaction fee — the authority addresses hold no
+    /// BLOCK). Secrets are read from FILES, never argv, because argv is visible
+    /// to every process on the host via `ps`.
+    Clawback {
+        /// Output to move, as <txid-hex>:<vout>. Repeatable.
+        #[arg(long = "outpoint", required = true)]
+        outpoints: Vec<String>,
+        /// Where the recovered coins go.
+        #[arg(long)]
+        dest: String,
+        /// Must be strictly greater than the last accepted nonce (see --dry-run).
+        #[arg(long)]
+        nonce: u64,
+        /// Directory holding factor-a.secret, factor-a.public, factor-b.secret,
+        /// factor-b.public (hex, one per line).
+        #[arg(long)]
+        keys: PathBuf,
+        #[arg(long, default_value_t = 50_000)]
+        gas: u64,
+        #[arg(long)]
+        node: Option<String>,
+        /// Build, authorise and validate against real chain state, then STOP
+        /// without submitting. Costs the same full chain load as a real run.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Move transparent funds into the shielded pool (creates a note).
     Shield {
         #[arg(long)]
@@ -615,6 +644,9 @@ fn main() -> Result<()> {
         Cmd::Validate => validate(&datadir, params),
         Cmd::Contract { cmd } => contract_cmd(&datadir, params, cmd),
         Cmd::Intel { cmd } => intel_cmd(&datadir, params, cmd),
+        Cmd::Clawback { outpoints, dest, nonce, keys, gas, node, dry_run } => {
+            clawback_cmd(&datadir, params, &outpoints, &dest, nonce, &keys, gas, node, dry_run)
+        }
         Cmd::Shield { amount, fee, node } => shield(&datadir, params, &amount, &fee, node),
         Cmd::Unshield { note, to, fee, node } => unshield(&datadir, params, note, to, &fee, node),
         Cmd::Zsend { note, amount, to, fee, node } => {
@@ -1339,6 +1371,153 @@ fn parse_weight_pairs(s: &str) -> Result<(Vec<u32>, Vec<u32>)> {
         ws.push(w.trim().parse::<u32>().map_err(|_| anyhow!("bad weight {w}"))?.min(1_000_000));
     }
     Ok((uids, ws))
+}
+
+/// Exercise the clawback authority.
+///
+/// Deliberately verbose and deliberately slow to commit. This moves other
+/// people's coins under a power the network accepted on the promise that it
+/// would be used narrowly, so every input is echoed back before anything is
+/// signed, and `--dry-run` validates against real chain state without
+/// submitting.
+///
+/// ONE CHAIN LOAD. `load_chain` replays and revalidates the whole chain —
+/// twelve-plus minutes at this height — so the nonce check, the cap check and
+/// the amount lookup all read the same loaded state. A dry run costs the same
+/// as a real run; that is the price of validating against reality rather than
+/// against an assumption.
+#[allow(clippy::too_many_arguments)]
+fn clawback_cmd(
+    datadir: &Path,
+    params: ChainParams,
+    outpoints: &[String],
+    dest: &str,
+    nonce: u64,
+    keys: &Path,
+    gas: u64,
+    node: Option<String>,
+    dry_run: bool,
+) -> Result<()> {
+    use blockle_chain::clawback;
+    use blockle_core::keys::{decode_address, encode_address, Keypair};
+    use blockle_core::transaction::{ContractAction, OutPoint};
+
+    // ---- keys ---------------------------------------------------------------
+    // Read from files so no secret ever appears in argv (visible host-wide via
+    // `ps`). Each file is hex on one line, as written by clawback-keygen.
+    let read_hex = |name: &str| -> Result<Vec<u8>> {
+        let p = keys.join(name);
+        let s = std::fs::read_to_string(&p)
+            .map_err(|e| anyhow!("cannot read {}: {e}", p.display()))?;
+        hex::decode(s.trim()).map_err(|e| anyhow!("{} is not hex: {e}", p.display()))
+    };
+    let authority = clawback::authority_from(&params.clawback_authority)
+        .map_err(|e| anyhow!("{e}"))?;
+
+    let mut factors: Vec<Keypair> = Vec::new();
+    for (i, label) in ["a", "b"].iter().enumerate() {
+        let sk = read_hex(&format!("factor-{label}.secret"))?;
+        let pk = read_hex(&format!("factor-{label}.public"))?;
+        let kp = Keypair::from_bytes(&sk, &pk)
+            .map_err(|e| anyhow!("factor {label}: key pair is not valid: {e:?}"))?;
+        // FAIL HERE, NOT AT CONSENSUS. The likely mistake is pasting the wrong
+        // key or swapping the two factors; saying so now beats building a
+        // transaction that the network rejects for reasons that read like a
+        // cryptographic failure.
+        if kp.address() != authority[i] {
+            return Err(anyhow!(
+                "factor {label} is not the authority for slot {i}.\n  \
+                 this key  : {}\n  expected  : {}\n\
+                 (if you pasted the factors the wrong way round, swap them)",
+                encode_address(&kp.address()),
+                encode_address(&authority[i]),
+            ));
+        }
+        factors.push(kp);
+    }
+
+    // ---- what is being moved ------------------------------------------------
+    let dest_addr = decode_address(dest).map_err(|e| anyhow!("bad --dest: {e:?}"))?;
+    let mut outs: Vec<OutPoint> = Vec::new();
+    for s in outpoints {
+        let (txid_hex, vout_s) = s
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow!("--outpoint must be <txid-hex>:<vout>, got {s:?}"))?;
+        let raw = hex::decode(txid_hex).map_err(|e| anyhow!("bad txid in {s:?}: {e}"))?;
+        let txid: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| anyhow!("txid in {s:?} is not 32 bytes"))?;
+        let vout: u32 = vout_s.parse().map_err(|_| anyhow!("bad vout in {s:?}"))?;
+        outs.push(OutPoint { txid, vout });
+    }
+
+    // ---- authorise ----------------------------------------------------------
+    let payload = clawback::signing_payload(&outs, &dest_addr, nonce);
+    let auth = clawback::ClawbackAuth {
+        outpoints: outs.clone(),
+        dest: dest_addr,
+        nonce,
+        pubkeys: [factors[0].public_bytes(), factors[1].public_bytes()],
+        sigs: [factors[0].sign(&payload), factors[1].sign(&payload)],
+    };
+
+    // ---- validate against REAL state, then submit ---------------------------
+    let kp = load_wallet(datadir)?;
+    eprintln!("loading the chain (replays every block; expect 12+ minutes)…");
+    let chain = storage::load_chain(datadir, params.clone())?;
+    let mut mempool = storage::load_mempool(datadir)?;
+    let height = chain.blocks.len() as u64;
+    let mtp = chain.median_time_past().max(0) as u64;
+
+    let amount_of = |o: &OutPoint| chain.utxos.get(o).map(|e| e.output.amount);
+    let total = clawback::validate(
+        &auth,
+        &chain.clawback,
+        &authority,
+        height,
+        params.clawback_activation_height,
+        mtp,
+        &amount_of,
+    )
+    .map_err(|e| anyhow!("refused: {e}"))?;
+
+    println!();
+    println!("CLAWBACK — authorised and validated against chain state");
+    println!("  height          : {height}  (activates {})", params.clawback_activation_height);
+    println!("  nonce           : {nonce}  (last accepted {})", chain.clawback.last_nonce);
+    println!("  outputs         : {}", auth.outpoints.len());
+    for o in &auth.outpoints {
+        let amt = amount_of(o).unwrap_or(0);
+        println!("    {}:{}  {}", hex::encode(o.txid), o.vout, format_amount(amt));
+    }
+    println!("  total           : {}", format_amount(total));
+    println!("  destination     : {}", encode_address(&dest_addr));
+    println!("  window used     : {} of {}",
+        format_amount(chain.clawback.spent_in_window(mtp)),
+        format_amount(clawback::MAX_PER_WINDOW));
+    println!("  window remaining: {}", format_amount(chain.clawback.remaining_in_window(mtp)));
+    println!("  fee payer       : {}", encode_address(&kp.address()));
+
+    if dry_run {
+        println!();
+        println!("DRY RUN — nothing was submitted. The authorisation above is valid;");
+        println!("re-run without --dry-run to broadcast it.");
+        return Ok(());
+    }
+
+    let fee = gas
+        .checked_mul(chain.params.gas_price)
+        .ok_or_else(|| anyhow!("gas overflow"))?;
+    let tx = build_funded_tx(&kp, &chain, &mempool, vec![], fee, Some(ContractAction::Clawback {
+        outpoints: auth.outpoints.clone(),
+        dest: auth.dest,
+        nonce: auth.nonce,
+        pubkeys: auth.pubkeys.clone(),
+        sigs: auth.sigs.clone(),
+    }), None)?;
+    println!();
+    println!("submitting…");
+    submit_tx(datadir, &chain, &mut mempool, tx, node).map(|_| ())
 }
 
 fn intel_cmd(datadir: &Path, params: ChainParams, cmd: IntelCmd) -> Result<()> {
