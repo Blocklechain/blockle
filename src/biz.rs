@@ -360,6 +360,15 @@ const DIRECT_POOLS: &[(&str, &str, u16)] = &[
     ("kheavyhash-pplns", "BLOCK · kHeavyHash PPLNS", 3367),
 ];
 
+const PARENT_COIN_POOLS: &[(&str, &str, &str, u16, u16)] = &[
+    // (coin, ticker, algorithm, solo port, PPLNS port)
+    ("Dogecoin",  "DOGE", "scrypt",  3355, 3375),
+    ("Dash",      "DASH", "x11",     3356, 3376),
+    ("Perbug",    "PERB", "sha256d", 3357, 3377),
+    ("Pepecoin",  "PEP",  "scrypt",  3359, 3379),
+    ("Dingocoin", "DINGO","scrypt",  3368, 3382),
+];
+
 /// Major ASIC ecosystems BLOCK merge-mines with: (chain, algorithm,
 /// hardware note). Status is configured at deploy time — never fabricated.
 const PARENT_ROSTER: &[(&str, &str, &str, &str)] = &[
@@ -3713,6 +3722,16 @@ username: block1…youraddress.rig1     password: x</code></pre>
 <h2>All pools by algorithm <span class="badge">live · click any pool for stats, miner lookup & connect guide</span></h2>
 {algo_sections}
 
+<h2>Parent-coin pools <span class="badge">paid in the parent coin · BLOCK merge-mined free</span></h2>
+<p class="sub">These mine a parent chain and merge-mine BLOCK on the same shares. You are paid in the
+parent coin; the BLOCK is extra, at no additional power. Authorize with <b>your payout address on
+that coin</b> as the stratum username. All 1% fee.</p>
+<table><tr><th>coin</th><th>algorithm</th><th>solo</th><th>PPLNS</th><th>you are paid in</th></tr>
+{parent_coin_rows}</table>
+<p class="sub">All ports are on <span class="mono">{domain}</span>, e.g.
+<span class="mono">stratum+tcp://{domain}:3355</span>. Solo pays the finder's address straight from
+the coinbase; PPLNS settles share-weighted once the coinbase matures.</p>
+
 <h2>Hardware</h2>
 <p class="sub">BLOCK's native lane is Equihash (200,9) — Zcash-class ASICs and GPU miners (EWBF/lolMiner-compatible stratum) connect directly today. Other ASIC families join by merge-mining through a parent pool (below). Miner-firmware byte-order quirks are still being shaken down against real hardware; if your ASIC rejects jobs, tell us on <a href="https://discord.gg/tx4MfyD9Vu">Discord</a>.</p>
 
@@ -3766,6 +3785,12 @@ curl -s http://{domain}:8445/ -d '{{"method":"submitauxblock","params":["…hash
 <p class="sub">Each algorithm is an independent difficulty lane, so a Scrypt parent competes only with Scrypt parents. Full validation rules are in the <a href="{github}">source</a> (<span class="mono">chain/crates/chain/src/chain.rs · check_aux_pow</span>).</p>"##,
         domain = domain,
         github = "https://github.com/blocklechain/blockle",
+        parent_coin_rows = PARENT_COIN_POOLS
+            .iter()
+            .map(|(coin, ticker, algo, solo, pplns)| format!(
+                "<tr><td><b>{coin}</b></td><td class=\"mono\">{algo}</td><td class=\"mono\">:{solo}</td><td class=\"mono\">:{pplns}</td><td class=\"mono\">{ticker} + BLOCK</td></tr>"
+            ))
+            .collect::<String>(),
         algo_sections = {
             // group every configured feed by its live algorithm
             let mut by_algo: Vec<(String, Vec<(String, Value)>)> = Vec::new();
