@@ -370,7 +370,7 @@ const PARENT_ROSTER: &[(&str, &str, &str, &str)] = &[
     ("Zcash-family (Hush)", "equihash", "Equihash 200,9 ASICs (Z15 class)", "parent node syncing · native BLOCK pools live :3333 / :3334"),
     ("Dash", "x11", "X11 ASICs", "parent node syncing on this server · direct pool live :3342"),
     ("DigiByte", "sha256d + scrypt", "multi-algo", "parent node syncing on this server"),
-    ("Kaspa-class", "kheavyhash", "kHeavyHash ASICs", "direct pool live :3347"),
+    ("Kaspa-class", "kheavyhash", "kHeavyHash ASICs", "direct pool live :3347 · real-Kaspa trio pool in preparation, see /mine/kaspa"),
     ("Alephium-class", "blake3", "Blake3 ASICs", "direct pool live :3345"),
     ("Nervos-class", "eaglesong", "Eaglesong ASICs", "direct pool live :3346"),
     ("Sia-class", "blake2b", "Blake2b ASICs", "direct pool live :3343"),
@@ -982,6 +982,7 @@ fn route(
             }
         }
         "/mine" => ("200 OK", "text/html; charset=utf-8", page_mine(&reg).into_bytes()),
+        "/mine/kaspa" => ("200 OK", "text/html; charset=utf-8", page_mine_kaspa().into_bytes()),
         p if p.starts_with("/mine/") => {
             let name = &p["/mine/".len()..];
             match pool_stats(name) {
@@ -3529,6 +3530,157 @@ username: {user_line}     password: {pass_line}
     page_shell(&format!("{shown} {name} pool"), body)
 }
 
+/// The Kaspa + ZKAS + BLOCK pool: one kHeavyHash share, three chains.
+///
+/// WRITTEN AROUND THE PAYOUT, because that is the part that is genuinely new.
+/// The other pools pay one coin to the address you authorised with. This one
+/// pays three coins to three different address formats, and a stratum username
+/// is a single string — a Kaspa address alone is ~69 characters, so three of
+/// them do not fit in any field, and plenty of ASIC firmware truncates long
+/// usernames without telling you.
+///
+/// Hence: mine with your Kaspa address and nothing else, and attach the other
+/// two whenever you like. Nothing is lost in the meantime, which is the one
+/// promise a miner actually needs before pointing hardware at a new pool.
+///
+/// STATUS IS NOT FABRICATED. The pool is not accepting connections yet — the
+/// BLOCK side needs v1.1.6's commitment fix, which activates at block 115,000,
+/// and the parent nodes are still syncing. The page says so at the top rather
+/// than publishing an endpoint that refuses TCP.
+fn page_mine_kaspa() -> String {
+    let domain = site_domain();
+    let body = format!(
+        r##"<h1>Kaspa + ZKAS + BLOCK <span class="badge">one share · three chains</span></h1>
+
+<div style="background:#17120a;border:1px solid #74491a;border-radius:12px;padding:14px 18px;margin:16px 0">
+  <b style="color:#ffd08a">Not open yet.</b>
+  <span style="color:#ddd5c6">The BLOCK side of this pool needs the coinbase-commitment fix in
+  <a href="https://github.com/Blocklechain/blockle/releases/tag/v1.1.6">v1.1.6</a>, which activates at
+  block <b>115,000</b> — see the <a href="/fork.html">upgrade notice</a>. The Kaspa and ZKAS nodes are
+  syncing. This page is here so you can set your payouts up in advance; the stratum endpoint will be
+  published on this page when it accepts connections.</span>
+</div>
+
+<p class="lede">kHeavyHash ASICs mine Kaspa. ZKAS and BLOCK both accept a Kaspa block as proof of
+work, so the same share can win on all three at once — no extra power, no second rig, no splitting
+your hashrate. You are paid in <b>KAS</b>, <b>ZKAS</b> and <b>BLOCK</b>.</p>
+
+<h2>Where each coin goes</h2>
+<table>
+<tr><th>coin</th><th>address looks like</th><th>how you give it to us</th></tr>
+<tr><td><b>KAS</b></td><td class="mono">kaspa1…</td><td>your stratum <b>username</b> — nothing else to do</td></tr>
+<tr><td><b>BLOCK</b></td><td class="mono">block1…</td><td>your stratum <b>password</b>, or bind it below</td></tr>
+<tr><td><b>ZKAS</b></td><td class="mono">zkas1…</td><td>bind it below</td></tr>
+</table>
+<p class="sub"><b>Nothing is lost while an address is missing.</b> Unclaimed ZKAS and BLOCK accrue
+against your Kaspa address and are paid in full the moment you attach one. There is no expiry and no
+minimum to start.</p>
+
+<h2>The fastest way in <span class="badge">two of three coins, zero setup</span></h2>
+<pre><code>stratum+tcp://{domain}:PORT        (published when the pool opens)
+username: kaspa1…youraddress.rig1
+password: block1…youraddress</code></pre>
+<p class="sub">Your Kaspa address as the username, your BLOCK address as the password. Most firmware
+ignores the password field entirely, so this costs you nothing and gets two of the three payouts
+working on the first connection. Add ZKAS below whenever you want it.</p>
+
+<h2>Attaching ZKAS and BLOCK</h2>
+<p class="sub">Paste the addresses you want paid to, and we will give you a short bind code.</p>
+<div id="bindbox" style="background:#111118;border:1px solid #23232b;border-radius:14px;padding:18px 20px;margin:14px 0">
+  <label style="display:block;margin-bottom:10px">
+    <div style="color:#9aa3b4;font-size:13px;margin-bottom:4px">Your Kaspa address — the one you mine with</div>
+    <input id="kas" placeholder="kaspa1…" autocomplete="off" spellcheck="false"
+      style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid #2a3647;background:#0b0b14;color:#e8ebf2;font-family:ui-monospace,Menlo,monospace;font-size:13px">
+    <div class="chk" id="kaschk" style="font-size:12px;margin-top:4px;color:#5a6577">&nbsp;</div>
+  </label>
+  <label style="display:block;margin-bottom:10px">
+    <div style="color:#9aa3b4;font-size:13px;margin-bottom:4px">ZKAS payout address</div>
+    <input id="zkas" placeholder="zkas1…" autocomplete="off" spellcheck="false"
+      style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid #2a3647;background:#0b0b14;color:#e8ebf2;font-family:ui-monospace,Menlo,monospace;font-size:13px">
+    <div class="chk" id="zkaschk" style="font-size:12px;margin-top:4px;color:#5a6577">&nbsp;</div>
+  </label>
+  <label style="display:block;margin-bottom:14px">
+    <div style="color:#9aa3b4;font-size:13px;margin-bottom:4px">BLOCK payout address <span style="color:#5a6577">— skip if you put it in the password</span></div>
+    <input id="block" placeholder="block1…" autocomplete="off" spellcheck="false"
+      style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid #2a3647;background:#0b0b14;color:#e8ebf2;font-family:ui-monospace,Menlo,monospace;font-size:13px">
+    <div class="chk" id="blockchk" style="font-size:12px;margin-top:4px;color:#5a6577">&nbsp;</div>
+  </label>
+  <button id="bindbtn" disabled
+    style="background:#4d8bff;color:#071018;font-weight:700;padding:11px 20px;border:0;border-radius:9px;cursor:pointer;opacity:.45">
+    Get my bind code</button>
+  <div id="bindout" style="margin-top:14px"></div>
+</div>
+
+<h2>Why a bind code, and not just the address</h2>
+<p class="sub">Anyone can point a miner at anyone else's Kaspa address — that is how mining works, and
+it means the address on its own proves nothing about who should receive the ZKAS and the BLOCK. The
+bind code is set as your <b>worker name</b> for a single share. Only somebody who controls the
+hardware can do that, and controlling the hardware is exactly what earns the payout.</p>
+<pre><code># set your worker name to the code for one share, then change it back
+username: kaspa1…youraddress.BIND-7F3K9</code></pre>
+<p class="sub">One share is enough. The binding is permanent until you change it, and you can rebind
+at any time with a fresh code.</p>
+
+<h2>Fee and payouts</h2>
+<p class="sub"><b>1% on all three chains</b> — the same fee as every other Blockle pool, taken once,
+not once per chain. KAS and ZKAS are paid from the pool's coinbase on their own schedules; BLOCK is
+settled on-chain once the coinbase matures (100 blocks), and the ledger is public.</p>
+<p class="sub">A share that wins a Kaspa block will usually clear the ZKAS and BLOCK targets too, but
+not always, and the reverse happens as well — the three difficulties are independent. You are paid
+for what each share actually wins.</p>
+
+<p class="sub"><a href="/mine">← all pools</a> · <a href="https://github.com/Blocklechain/blockle/blob/main/docs/KASPA-MERGED-MINING.md">merge-mining spec</a></p>
+
+<script>
+(function(){{
+  // Prefix + length checks only. A full bech32 checksum would be better, and
+  // the server does verify properly before anything is bound — this is just
+  // the fast "you pasted the wrong chain's address" catch, which is the
+  // mistake that actually happens when three formats are on one screen.
+  var rules = {{
+    kas:   {{el:"kas",   chk:"kaschk",   pre:"kaspa1", min:60, label:"Kaspa"}},
+    zkas:  {{el:"zkas",  chk:"zkaschk",  pre:"zkas1",  min:20, label:"ZKAS", optional:true}},
+    block: {{el:"block", chk:"blockchk", pre:"block1", min:40, label:"BLOCK", optional:true}}
+  }};
+  function check(r){{
+    var v = document.getElementById(r.el).value.trim();
+    var c = document.getElementById(r.chk);
+    if(!v){{ c.textContent = r.optional ? "optional" : " "; c.style.color="#5a6577"; return r.optional; }}
+    if(v.indexOf(r.pre)!==0){{ c.textContent = "that is not a "+r.label+" address — it should start with "+r.pre; c.style.color="#ff8a8a"; return false; }}
+    if(v.length < r.min){{ c.textContent = "too short for a "+r.label+" address"; c.style.color="#ff8a8a"; return false; }}
+    c.textContent = r.label+" address looks right"; c.style.color="#6fd38a"; return true;
+  }}
+  function refresh(){{
+    var ok = check(rules.kas) & check(rules.zkas) & check(rules.block);
+    var anyChild = document.getElementById("zkas").value.trim() || document.getElementById("block").value.trim();
+    var b = document.getElementById("bindbtn");
+    var enable = !!(ok && document.getElementById("kas").value.trim() && anyChild);
+    b.disabled = !enable; b.style.opacity = enable ? "1" : ".45";
+  }}
+  ["kas","zkas","block"].forEach(function(id){{
+    document.getElementById(id).addEventListener("input", refresh);
+  }});
+  document.getElementById("bindbtn").addEventListener("click", function(){{
+    document.getElementById("bindout").innerHTML =
+      '<div style="background:#17120a;border:1px solid #74491a;border-radius:10px;padding:12px 14px;color:#ddd5c6">'+
+      'Binding opens with the pool. Your addresses are <b>not</b> stored yet — nothing has been sent anywhere. '+
+      'Come back when the endpoint is published on this page and this button will hand you a code.</div>';
+  }});
+  refresh();
+}})();
+</script>
+"##,
+        domain = domain,
+    );
+    page_shell_seo(
+        "Kaspa + ZKAS + BLOCK pool",
+        "Merge-mine Kaspa, ZKAS and BLOCK with one kHeavyHash share. 1% fee. Mine with your Kaspa address; attach ZKAS and BLOCK payouts any time — nothing is lost before you do.",
+        "/mine/kaspa",
+        "",
+        body,
+    )
+}
+
 fn page_mine(_reg: &Registry) -> String {
     let domain = site_domain();
     let body = format!(
@@ -3537,6 +3689,15 @@ fn page_mine(_reg: &Registry) -> String {
 <div style="background:linear-gradient(135deg,#1a2233,#141821);border:1px solid #2a3647;border-radius:14px;padding:16px 20px;margin:18px 0;display:flex;gap:16px;align-items:center;flex-wrap:wrap">
   <div style="flex:1 1 320px"><div style="font-weight:700;color:#e8ebf2;margin-bottom:3px">No miner of your own? Rent hashpower.</div><div style="color:#9aa3b4;font-size:14px">Rent rigs on MiningRigRentals and point them at a Blockle stratum below &mdash; mine BLOCK with zero hardware. <span style="color:#5a6577">(partner link)</span></div></div>
   <a href="https://www.miningrigrentals.com/register?ref=2700674" target="_blank" rel="sponsored noopener" style="background:#4d8bff;color:#071018;font-weight:700;padding:10px 18px;border-radius:9px;text-decoration:none;white-space:nowrap">Rent hashpower &rarr;</a>
+</div>
+
+<div style="background:linear-gradient(135deg,#101a2b,#0d1420);border:1px solid #2b4a6f;border-radius:14px;padding:16px 20px;margin:18px 0">
+  <div style="font-weight:800;color:#e8ebf2;font-size:17px;margin-bottom:4px">Kaspa + ZKAS + BLOCK &mdash; one kHeavyHash share, three coins</div>
+  <div style="color:#9aa3b4;font-size:14px;line-height:1.5">Mine with your <b style="color:#cfd6e4">Kaspa address</b> as the username and you are earning straight away.
+  Attach your ZKAS and BLOCK payout addresses whenever you like &mdash; <b style="color:#cfd6e4">nothing is lost before you do</b>.
+  1% fee, taken once, not once per chain.
+  <span style="color:#ffb84d">Opens at block 115,000 with v1.1.6.</span></div>
+  <a href="/mine/kaspa" style="display:inline-block;margin-top:11px;background:#4d8bff;color:#071018;font-weight:700;padding:9px 17px;border-radius:9px;text-decoration:none">Set up your three payouts &rarr;</a>
 </div>
 
 <h2>BLOCK · Solo <span class="badge">equihash 200,9 · reward straight to your coinbase</span></h2>
@@ -3828,14 +3989,14 @@ fn inject_upgrade_banner(html: Vec<u8>, path: &str) -> Vec<u8> {
     }
     let is_wallet = path == "/wallet" || path.starts_with("/wallet/");
     let msg = if is_wallet {
-        "<b>Blockle v1.0.0 — consensus upgrade at block 88&#8203;888.</b> \
+        "<b>Blockle v1.1.6 — consensus upgrade at block 115&#8203;000.</b> \
          Please <b>update your wallet</b> before then: wallets with an embedded node will \
          stop following the network otherwise. Back up your <code>wallet.json</code> \
          (Wallet &rsaquo; Backup / Export) first."
     } else {
-        "<b>Blockle v1.0.0 — consensus upgrade at block 88&#8203;888</b>\
-         <span id=\"blk-eta\"></span>. Adds the Alienbeing LLC recovery authority \
-         following a theft from the Liquidity treasury on 26 Nov. \
+        "<b>Blockle v1.1.6 — consensus upgrade at block 115&#8203;000</b>\
+         <span id=\"blk-eta\"></span>. Fixes the Kaspa coinbase commitment, which no real \
+         Kaspa block could satisfy, so the merged-mining lane could not produce a block. \
          <b>Node operators &amp; miners must upgrade before then</b> or you will fork off \
          the network."
     };
@@ -3843,16 +4004,16 @@ fn inject_upgrade_banner(html: Vec<u8>, path: &str) -> Vec<u8> {
         r#"<div id="blk-upg-bar" style="display:none;position:fixed;left:0;right:0;bottom:0;z-index:2147483000;background:#0b1220;color:#e7eefc;border-top:2px solid #f5a623;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 -6px 24px rgba(0,0,0,.35)">
 <div style="max-width:1080px;margin:0 auto;padding:11px 46px 11px 16px;display:flex;align-items:center;gap:10px">
 <span style="font-size:17px;flex:none">&#9888;&#65039;</span>
-<span style="flex:1">{msg} <a href="/v1" style="color:#8ec5ff;font-weight:600;white-space:nowrap">What changed &rsaquo;</a></span>
+<span style="flex:1">{msg} <a href="/fork.html" style="color:#8ec5ff;font-weight:600;white-space:nowrap">What changed &rsaquo;</a></span>
 </div>
-<button onclick="try{{localStorage.setItem('blk-v1-88888','1')}}catch(e){{}};document.getElementById('blk-upg-bar').style.display='none'" aria-label="Dismiss" style="position:absolute;top:50%;right:12px;transform:translateY(-50%);background:transparent;border:0;color:#9fb0cc;font-size:22px;cursor:pointer;line-height:1">&times;</button>
+<button onclick="try{{localStorage.setItem('blk-v116-115000','1')}}catch(e){{}};document.getElementById('blk-upg-bar').style.display='none'" aria-label="Dismiss" style="position:absolute;top:50%;right:12px;transform:translateY(-50%);background:transparent;border:0;color:#9fb0cc;font-size:22px;cursor:pointer;line-height:1">&times;</button>
 </div>
-<script>(function(){{var H=88888,bar=document.getElementById('blk-upg-bar');if(!bar)return;try{{if(localStorage.getItem('blk-v1-88888'))return;}}catch(e){{}}
+<script>(function(){{var H=115000,bar=document.getElementById('blk-upg-bar');if(!bar)return;try{{if(localStorage.getItem('blk-v116-115000'))return;}}catch(e){{}}
 bar.style.display='block';document.body.style.paddingBottom='64px';
 // Height from the explorer, and the bar HIDES once the fork is past so it
 // cannot rot into a notice nobody remembers to remove — the previous banner
 // sat dead in every page for 69,000 blocks because its height had long gone.
-fetch('/api/explorer/stats').then(function(r){{return r.json()}}).then(function(d){{if(!d)return;var h=d.height||0;if(h>=H){{bar.style.display='none';document.body.style.paddingBottom='';return}}var e=document.getElementById('blk-eta');if(e&&h>0){{var left=H-h,hrs=Math.round(left*16.4/3600);e.textContent=' — '+left.toLocaleString()+' blocks to go'+(hrs>0?' (~'+hrs+'h)':'')}}}}).catch(function(){{}});
+Promise.all([fetch('/api/explorer/stats').then(function(r){{return r.json()}}).catch(function(){{return null}}),fetch('/fork.json',{{cache:'no-store'}}).then(function(r){{return r.json()}}).catch(function(){{return null}})]).then(function(a){{var d=a[0],f=a[1];if(!d)return;var h=d.height||0;if(h>=H){{bar.style.display='none';document.body.style.paddingBottom='';return}}var e=document.getElementById('blk-eta');if(e&&h>0){{var left=H-h,secs=null;var up=f&&(f.upcoming||[]).filter(function(u){{return u.activation_height===H&&!u.active}})[0];if(up&&up.eta_seconds)secs=up.eta_seconds;else if(f&&f.blocks_per_second)secs=left/f.blocks_per_second;var hrs=secs?Math.round(secs/3600):0;e.textContent=' — '+left.toLocaleString()+' blocks to go'+(hrs>0?' (~'+hrs+'h)':'')}}}}).catch(function(){{}});
 }})();</script>
 "#,
         msg = msg
