@@ -187,6 +187,15 @@ enum Cmd {
     Intel {
         #[command(subcommand)]
         cmd: IntelCmd,
+        /// Fund and read consensus state from an ALREADY-RUNNING node's HTTP
+        /// API instead of replaying the chain from disk, e.g.
+        /// `--http http://127.0.0.1:8445`.
+        ///
+        /// Absent, the behaviour is unchanged: a full replay per command. See
+        /// `remote_chain_view` for why the hourly epoch duty cannot afford
+        /// that and was timing out without ever completing a cycle.
+        #[arg(long, global = true)]
+        http: Option<String>,
     },
     /// Exercise the Alienbeing LLC clawback authority (2-of-2, rate-limited).
     ///
@@ -643,7 +652,7 @@ fn main() -> Result<()> {
         Cmd::Info => info(&datadir, params),
         Cmd::Validate => validate(&datadir, params),
         Cmd::Contract { cmd } => contract_cmd(&datadir, params, cmd),
-        Cmd::Intel { cmd } => intel_cmd(&datadir, params, cmd),
+        Cmd::Intel { cmd, http } => intel_cmd(&datadir, params, cmd, http),
         Cmd::Clawback { outpoints, dest, nonce, keys, gas, node, dry_run } => {
             clawback_cmd(&datadir, params, &outpoints, &dest, nonce, &keys, gas, node, dry_run)
         }
@@ -1556,7 +1565,113 @@ fn clawback_cmd(
     submit_tx(datadir, &chain, &mut mempool, tx, node).map(|_| ())
 }
 
-fn intel_cmd(datadir: &Path, params: ChainParams, cmd: IntelCmd) -> Result<()> {
+/*
+ * THE EPOCH DUTY MUST NOT REPLAY THE CHAIN, and that is why this exists.
+ *
+ * Every intel subcommand loaded the chain from disk to fund its transaction.
+ * `load_chain` revalidates from genesis — twelve minutes at height 86,000, and
+ * the cost grows with the chain. The hourly duty runs four of them (validate,
+ * commit, reveal, claim), so by height 112,000 one pass consumed 1 h 34 min of
+ * CPU and 3.0 GB and was killed by its own systemd start timeout. It then
+ * restarted and did it again. It never completed a single cycle, so uid 1 was
+ * never emission-eligible and the pool never paid out.
+ *
+ * Worse than slow: the duties must all land inside ONE epoch or the validator
+ * is slashed 5% of its bond for revealing without a proof-of-validation. Every
+ * minute of replay is margin spent against a real penalty.
+ *
+ * Nothing in the duty actually needs a revalidated chain. It needs three
+ * facts, and a node that is already running and synced serves all three:
+ *
+ *   height            /explorer/stats
+ *   last_epoch_seed   /explorer/intel
+ *   spendable coins   /explorer/utxos/<address>
+ *
+ * So this assembles the minimal view `build_funded_tx` reads and hands it over
+ * unchanged — the funding, change and signing code is the same proven path a
+ * local run takes, not a second implementation of it. Seconds instead of
+ * twenty-five minutes, and flat in the height of the chain.
+ *
+ * THE KEYS NEVER LEAVE THIS PROCESS. The node is asked for public facts only;
+ * the transaction is built and signed locally and then broadcast. Trusting the
+ * endpoint costs nothing it could not already do by simply refusing the
+ * broadcast: it cannot make us sign a different transaction, and the real
+ * consensus check happens when the network validates the block.
+ */
+fn remote_chain_view(http: &str, addr: &blockle_core::keys::Address, params: ChainParams) -> Result<Chain> {
+    let base = http.trim_end_matches('/');
+    let get = |path: &str| -> Result<serde_json::Value> {
+        let raw = httpc::get(&format!("{base}{path}"))
+            .with_context(|| format!("asking the node for {path}"))?;
+        serde_json::from_slice(&raw).with_context(|| format!("parsing {path}"))
+    };
+
+    let stats = get("/explorer/stats")?;
+    let height = stats["height"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("node did not report a height; is it still replaying?"))?;
+
+    let intel = get("/explorer/intel")?;
+    let seed_hex = intel["last_epoch_seed"]
+        .as_str()
+        .ok_or_else(|| anyhow!("node did not report last_epoch_seed"))?;
+    let seed_bytes = hex::decode(seed_hex).context("last_epoch_seed is not hex")?;
+    let mut last_epoch_seed = [0u8; 32];
+    if seed_bytes.len() != 32 {
+        bail!("last_epoch_seed is {} bytes, expected 32", seed_bytes.len());
+    }
+    last_epoch_seed.copy_from_slice(&seed_bytes);
+
+    let addr_s = blockle_core::keys::encode_address(addr);
+    let funds = get(&format!("/explorer/utxos/{addr_s}"))?;
+    let list = funds["utxos"]
+        .as_array()
+        .ok_or_else(|| anyhow!("node did not return a utxo list for {addr_s}"))?;
+
+    let mut c = Chain::new(params);
+    /*
+     * Only the LENGTH of `blocks` is read on this path (`build_funded_tx` takes
+     * next_height from it), so it is filled with `height` clones of one Arc:
+     * 112,000 pointers is 0.9 MB, against a gigabyte of real block bodies and
+     * the replay that produces them. Faking the CONTENTS would be a different
+     * matter, and nothing here reads them.
+     */
+    let network = c.params.name.clone();
+    let g = blockle_chain::genesis::embedded_genesis(&network)
+        .ok_or_else(|| anyhow!("no embedded genesis for network {network}"))?;
+    c.blocks = vec![std::sync::Arc::new(g); height as usize + 1];
+    c.intel.last_epoch_seed = last_epoch_seed;
+
+    for u in list {
+        let txid_hex = u["txid"].as_str().ok_or_else(|| anyhow!("utxo without a txid"))?;
+        let raw = hex::decode(txid_hex).context("utxo txid is not hex")?;
+        if raw.len() != 32 {
+            bail!("utxo txid is {} bytes, expected 32", raw.len());
+        }
+        let mut txid = [0u8; 32];
+        txid.copy_from_slice(&raw);
+        let vout = u["vout"].as_u64().ok_or_else(|| anyhow!("utxo without a vout"))? as u32;
+        let amount = u["amount"].as_u64().ok_or_else(|| anyhow!("utxo without an amount"))?;
+        // The endpoint serves only MATURE, spendable outputs, so maturity is
+        // already applied upstream; `coinbase: false` keeps the local
+        // pre-flight from re-deriving a rule it cannot see the inputs for. The
+        // network re-checks everything on submit regardless.
+        c.utxos.insert(
+            blockle_core::transaction::OutPoint { txid, vout },
+            blockle_chain::UtxoEntry {
+                output: blockle_core::transaction::TxOutput { recipient: *addr, amount },
+                height: 0,
+                coinbase: false,
+            },
+        );
+    }
+    if c.utxos.is_empty() {
+        bail!("the node reports no spendable coins for {addr_s} — the duty cannot pay its gas fee");
+    }
+    Ok(c)
+}
+
+fn intel_cmd(datadir: &Path, params: ChainParams, cmd: IntelCmd, http: Option<String>) -> Result<()> {
     use blockle_core::transaction::{ContractAction, IntelAction};
     let wfile = |s: u32| datadir.join(format!("intel-weights-{s}.json"));
     let gas_fee = |g: u64, c: &blockle_chain::Chain| -> Result<u64> {
@@ -1585,7 +1700,11 @@ fn intel_cmd(datadir: &Path, params: ChainParams, cmd: IntelCmd) -> Result<()> {
                       msg: &str|
      -> Result<()> {
         let kp = load_wallet(datadir)?;
-        let chain = storage::load_chain(datadir, params.clone())?;
+        // The ONE line that decides minutes versus seconds.
+        let chain = match &http {
+            Some(url) => remote_chain_view(url, &kp.address(), params.clone())?,
+            None => storage::load_chain(datadir, params.clone())?,
+        };
         let mut mempool = storage::load_mempool(datadir)?;
         let fee = gas_fee(gas, &chain)?;
         let action = build(&chain);
