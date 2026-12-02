@@ -47,7 +47,24 @@ use crate::storage;
 pub const PROTOCOL_VERSION: u32 = 2;
 const MAX_MESSAGE_SIZE: u32 = 64 * 1024 * 1024;
 const MAX_HEADERS_PER_MSG: usize = 2000;
-const MAX_BLOCKS_PER_REQUEST: usize = 2000;
+/// Blocks asked for in one `GetBlocks`.
+///
+/// Was 2000. A batch is all-or-nothing — `handle_blocks` drops the whole thing
+/// if the reply is short or mismatched — so at 2000 a single timeout threw away
+/// twenty minutes of a serving peer's work and the requester started over, which
+/// is how a sync "makes no progress" while both ends look busy. 256 keeps the
+/// round trip short enough to finish, makes progress visible in the log, and
+/// costs a negligible number of extra round trips: a 110k-block sync is ~430
+/// requests.
+const MAX_BLOCKS_PER_REQUEST: usize = 256;
+
+/// How long a `GetBlocks` may be outstanding before the peer is asked again.
+///
+/// Without this the heartbeat re-sent the SAME request every few seconds while
+/// the first was still being served, so a slow peer was handed an ever-growing
+/// pile of duplicate work and the node looked stuck. Reported from the field,
+/// where a hand-patched node with exactly this gate removed the log spam.
+const SYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(90);
 const OUTBOUND_TARGET: usize = 8;
 /// After this many consecutive failed dials a LEARNED (gossiped) address is
 /// evicted from the known set; until then retries are spaced by an exponential
@@ -230,6 +247,12 @@ struct PeerHandle {
     /// dialable address from this + the advertised port rather than trusting
     /// the advertised host (which is typically a 0.0.0.0 bind).
     src: Option<std::net::IpAddr>,
+    /// Height this peer last announced. Used only to answer "how far behind am
+    /// I" — never for fork choice, which is total work and nothing else. A
+    /// peer can claim any height it likes, so the answer is a best guess
+    /// labelled as such, and the honest direction is to over-report being
+    /// behind rather than under-report it.
+    height: u64,
 }
 
 /// Outcome of a bounded (snapshot-based) reorg attempt. The three cases are
@@ -249,6 +272,9 @@ enum Replay {
 struct SyncState {
     start_height: u64,
     hashes: Vec<Hash32>,
+    /// When the request went out, so a stuck peer can be re-asked and a
+    /// healthy one is not asked twice. See [`SYNC_IN_FLIGHT_TIMEOUT`].
+    requested_at: Instant,
 }
 
 pub struct Node {
@@ -468,11 +494,35 @@ impl Node {
         }
 
         // Heartbeat + discovery loop.
+        let mut last_reported = u64::MAX;
         loop {
             thread::sleep(HEARTBEAT);
             self.broadcast(Message::GetTip, None);
             self.broadcast(Message::GetAddr, None);
             self.autoconnect();
+
+            // One line an operator can watch, because the previous answer to
+            // "is it stuck?" was silence. Printed only when the picture
+            // changes, so a synced node does not scroll its own log.
+            let (height, best, behind, synced) = self.sync_status();
+            if behind != last_reported {
+                last_reported = behind;
+                if synced {
+                    println!("[sync] at tip, height {height}, {} peer(s)", self.peer_count());
+                } else if best == 0 {
+                    println!(
+                        "[sync] height {height}, no peer has announced a tip yet \
+                         ({} peer(s)) — not mineable",
+                        self.peer_count()
+                    );
+                } else {
+                    println!(
+                        "[sync] height {height}, behind by {behind} (best peer {best}, \
+                         {} peer(s)) — not mineable",
+                        self.peer_count()
+                    );
+                }
+            }
         }
     }
 
@@ -657,7 +707,7 @@ impl Node {
         self.peers
             .lock()
             .unwrap()
-            .insert(peer_id, PeerHandle { sender: tx, listen: None, src: src_ip });
+            .insert(peer_id, PeerHandle { sender: tx, listen: None, src: src_ip, height: 0 });
         println!("[p2p] peer {peer_id} connected ({label})");
 
         let writer = thread::spawn(move || {
@@ -685,8 +735,13 @@ impl Node {
         }
 
         self.peers.lock().unwrap().remove(&peer_id);
-        self.syncs.lock().unwrap().remove(&peer_id);
-        println!("[p2p] peer {peer_id} disconnected ({label})");
+        // A sync in flight to a peer that just left would otherwise sit in the
+        // map until the timeout, blocking a re-request to anyone else.
+        let had_sync = self.syncs.lock().unwrap().remove(&peer_id).is_some();
+        println!(
+            "[p2p] peer {peer_id} disconnected ({label}){}",
+            if had_sync { " — had an unanswered GetBlocks in flight" } else { "" }
+        );
         let _ = writer.join();
     }
 
@@ -732,7 +787,14 @@ impl Node {
                 let (height, total_work, tip) = self.status();
                 self.send_to(peer_id, Message::Tip { height, total_work, tip });
             }
-            Message::Tip { total_work, .. } => self.maybe_sync(peer_id, &total_work),
+            Message::Tip { height, total_work, .. } => {
+                if let Some(h) = height {
+                    if let Some(peer) = self.peers.lock().unwrap().get_mut(&peer_id) {
+                        peer.height = peer.height.max(h);
+                    }
+                }
+                self.maybe_sync(peer_id, &total_work)
+            }
             Message::GetHeaders { locator } => self.serve_headers(peer_id, &locator),
             Message::Headers { start_height, headers } => {
                 self.handle_headers(peer_id, start_height, headers)
@@ -934,40 +996,90 @@ impl Node {
         if self.rejected_forks.lock().unwrap().0.contains(&fork_key) {
             return;
         }
+        // One request in flight per peer. The heartbeat re-announces every few
+        // seconds; without this gate each announcement re-sent the same hashes
+        // to a peer that was still assembling the previous answer.
+        {
+            let mut syncs = self.syncs.lock().unwrap();
+            if let Some(existing) = syncs.get(&peer_id) {
+                if existing.requested_at.elapsed() < SYNC_IN_FLIGHT_TIMEOUT {
+                    return;
+                }
+                println!(
+                    "[p2p] peer {peer_id} did not answer GetBlocks within {}s; re-requesting",
+                    SYNC_IN_FLIGHT_TIMEOUT.as_secs()
+                );
+            }
+            syncs.insert(
+                peer_id,
+                SyncState {
+                    start_height,
+                    hashes: hashes.clone(),
+                    requested_at: Instant::now(),
+                },
+            );
+        }
         println!(
-            "[p2p] peer {peer_id} may have a heavier chain ({} new headers from height {start_height}); fetching blocks",
+            "[sync] requesting {} blocks from height {start_height} from peer {peer_id}",
             hashes.len()
         );
-        self.syncs
-            .lock()
-            .unwrap()
-            .insert(peer_id, SyncState { start_height, hashes: hashes.clone() });
         self.send_to(peer_id, Message::GetBlocks { hashes });
     }
 
+    /// Where this node thinks it is relative to the network.
+    ///
+    /// `(height, best_peer_height, behind, synced)`. A node with no peers is
+    /// reported as NOT synced: it has no evidence either way, and for the
+    /// caller that matters — merge-mining software — "I cannot tell" and "I am
+    /// behind" must lead to the same decision, which is not to mine.
+    pub fn sync_status(&self) -> (u64, u64, u64, bool) {
+        // `Chain::height()` is None for an empty chain; for this purpose a node
+        // with no blocks is at height 0 and maximally behind.
+        let height = self.state.lock().unwrap().chain.height().unwrap_or(0);
+        let peers = self.peers.lock().unwrap();
+        let best = peers.values().map(|p| p.height).max();
+        drop(peers);
+        match best {
+            Some(best) if best > 0 => {
+                let behind = best.saturating_sub(height);
+                // One block of slack: a peer that just found a block is ahead
+                // for a few seconds and that is not "out of sync".
+                (height, best, behind, behind <= 1)
+            }
+            // No peer has told us anything yet.
+            _ => (height, 0, 0, false),
+        }
+    }
+
     fn serve_blocks(&self, peer_id: u64, hashes: &[Hash32]) {
-        // Answer in request order with a SINGLE pass over the chain. The old code
-        // did `blocks.iter().find()` per requested hash — O(height × batch) header
-        // re-hashes while holding the state lock, which took MINUTES at high
-        // heights, so the requesting peer timed out and the blocks "never arrived"
-        // (deep-sync stall past the early blocks). Map requested hash -> position,
-        // then scan once (O(n)) placing each match.
-        let want: std::collections::HashMap<Hash32, usize> = hashes
-            .iter()
-            .take(MAX_BLOCKS_PER_REQUEST)
-            .enumerate()
-            .map(|(i, h)| (*h, i))
-            .collect();
-        let mut found: Vec<Option<Block>> = vec![None; want.len()];
+        // O(batch), via the chain's hash index.
+        //
+        // This has been the sync bottleneck twice. First it was
+        // `blocks.iter().find()` PER requested hash — O(height × batch) header
+        // re-hashes under the state lock. That was replaced by a single pass,
+        // which is O(height): still a full re-hash of every header in the chain
+        // to answer a question about 256 blocks, and still under the lock. The
+        // cost therefore grew with the chain, which is exactly the reported
+        // curve — a fresh node ran at ~1,300 blocks/min to about height 56,000
+        // and then fell to 20-70 as serving each batch outran the requester's
+        // timeout.
+        //
+        // `Chain::block_by_hash` is a HashMap lookup, so the lock is now held
+        // for the length of the batch rather than the length of the chain.
+        let mut blocks: Vec<Block> = Vec::with_capacity(hashes.len().min(MAX_BLOCKS_PER_REQUEST));
         {
             let st = self.state.lock().unwrap();
-            for b in &st.chain.blocks {
-                if let Some(&i) = want.get(&b.header.hash()) {
-                    found[i] = Some((**b).clone());
+            for h in hashes.iter().take(MAX_BLOCKS_PER_REQUEST) {
+                // Answer in request order, and stop at the first hash we do not
+                // have: the requester treats a short reply as a mismatch and
+                // discards the batch, so there is nothing to gain by continuing
+                // past a gap.
+                match st.chain.block_by_hash(h) {
+                    Some(b) => blocks.push((**b).clone()),
+                    None => break,
                 }
             }
         }
-        let blocks: Vec<Block> = found.into_iter().flatten().collect();
         self.send_to(peer_id, Message::Blocks { blocks });
     }
 
@@ -1391,7 +1503,10 @@ impl Node {
         self.syncs
             .lock()
             .unwrap()
-            .insert(peer_id, SyncState { start_height, hashes });
+            .insert(
+                peer_id,
+                SyncState { start_height, hashes, requested_at: Instant::now() },
+            );
         self.handle_blocks(peer_id, blocks);
     }
 

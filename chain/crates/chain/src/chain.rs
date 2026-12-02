@@ -24,6 +24,8 @@ use crate::params::ChainParams;
 pub enum ChainError {
     #[error("bad previous-block hash")]
     BadPrevHash,
+    #[error("block at checkpoint height {height} is {got}, expected {want}")]
+    CheckpointMismatch { height: u64, got: String, want: String },
     #[error("bad difficulty bits (got {got:#010x}, expected {expected:#010x})")]
     BadBits { got: u32, expected: u32 },
     #[error("timestamp {0} not after median-time-past {1}")]
@@ -171,6 +173,21 @@ pub struct Chain {
     /// `tests/reorg_equivalence.rs` checks it height-by-height, lane-by-lane
     /// against the retained full-scan implementation over real mainnet blocks.
     lane_pos: HashMap<&'static str, Vec<u32>>,
+    /// Block header hash -> height. Derived, non-consensus.
+    ///
+    /// WHY THIS EXISTS: serving `GetBlocks` meant scanning `blocks` and calling
+    /// `header.hash()` on every one of them — per request, under the node's
+    /// state lock. That is O(height) re-hashing to answer a question about a
+    /// handful of blocks, and it is the reason a fresh node synced at ~1,300
+    /// blocks/min up to ~56k and then collapsed to 20-70: the serving side got
+    /// linearly slower as the chain grew, until the requester timed out and
+    /// the batch was thrown away. Reported by a node operator who had profiled
+    /// it to exactly this function.
+    ///
+    /// Same shape and the same rules as `lane_pos`: owned, so `Clone` carries
+    /// it; rebuilt by `from_blocks` through the same `connect_block` calls;
+    /// truncated with the chain on a reorg.
+    hash_pos: HashMap<Hash32, u32>,
 }
 
 pub fn now_unix() -> i64 {
@@ -199,6 +216,7 @@ impl Chain {
             clawback: crate::clawback::ClawbackState::default(),
             work_prefix: vec![U256::zero()],
             lane_pos: HashMap::new(),
+            hash_pos: HashMap::new(),
         }
     }
 
@@ -277,6 +295,39 @@ impl Chain {
 
     pub fn tip_hash(&self) -> Hash32 {
         self.blocks.last().map(|b| b.header.hash()).unwrap_or([0u8; 32])
+    }
+
+    /// Height of the block with this header hash, in O(1).
+    ///
+    /// The reason `hash_pos` exists: the alternative is re-hashing every header
+    /// in the chain, which is what made serving `GetBlocks` collapse as the
+    /// chain grew.
+    pub fn height_of(&self, hash: &Hash32) -> Option<u32> {
+        self.hash_pos.get(hash).copied()
+    }
+
+    /// The block with this header hash, in O(1).
+    pub fn block_by_hash(&self, hash: &Hash32) -> Option<&Arc<Block>> {
+        self.hash_pos.get(hash).and_then(|&i| self.blocks.get(i as usize))
+    }
+
+    /// Debug-only cross-check that the index still describes the chain. Walked
+    /// in full because an index that is wrong by one block is the kind of bug
+    /// that only shows up as a peer being served the wrong data.
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_hash_pos(&self) {
+        debug_assert_eq!(
+            self.hash_pos.len(),
+            self.blocks.len(),
+            "hash_pos has a different number of entries than the chain has blocks"
+        );
+        for (i, b) in self.blocks.iter().enumerate() {
+            debug_assert_eq!(
+                self.hash_pos.get(&b.header.hash()).copied(),
+                Some(i as u32),
+                "hash_pos disagrees with the chain at height {i}"
+            );
+        }
     }
 
     /// Total accumulated proof-of-work — the fork-choice metric. From
@@ -1218,6 +1269,20 @@ impl Chain {
         if header.prev_hash != self.tip_hash() {
             return Err(ChainError::BadPrevHash);
         }
+        // Checkpoints. Cheap (a few integer compares against a 5-element slice)
+        // and placed before any expensive validation, because the whole point
+        // is to kill a wrong branch at the first opportunity rather than after
+        // thousands of blocks of work. See `ChainParams::checkpoints`.
+        if let Some((_, want)) = self.params.checkpoints.iter().find(|(h, _)| *h == height) {
+            let got = header.hash();
+            if &got != want {
+                return Err(ChainError::CheckpointMismatch {
+                    height,
+                    got: hex::encode(got),
+                    want: hex::encode(want),
+                });
+            }
+        }
         // Networks with an embedded genesis accept exactly that block 0.
         if height == 0 {
             if let Some(genesis) = crate::genesis::embedded_genesis(&self.params.name) {
@@ -1437,6 +1502,7 @@ impl Chain {
         // all three must agree on `height`.
         let fork_work = self.block_fork_work(height, lane, block.header.bits);
         let prev_work = *self.work_prefix.last().expect("work_prefix is never empty");
+        self.hash_pos.insert(block.header.hash(), height as u32);
         self.blocks.push(block);
         self.work_prefix.push(prev_work.saturating_add(fork_work));
         self.lane_pos.entry(lane).or_default().push(height as u32);
@@ -1544,6 +1610,7 @@ impl Chain {
             clawback,
             work_prefix,
             lane_pos,
+            hash_pos,
         } = self;
 
         let mut acc: Vec<u8> = Vec::new();
@@ -1578,6 +1645,11 @@ impl Chain {
         for (lane, pos) in lanes {
             rec("lane", format!("{lane}:{}:{:?}", pos.len(), pos.last()).as_bytes());
         }
+        // `hash_pos` is a pure function of `blocks`, every one of which is
+        // already committed above by header hash. Its SIZE is recorded so a
+        // desynchronised index shows up as a fingerprint difference, but the
+        // contents would be a redundant second commitment to the same data.
+        rec("hashpos", &(hash_pos.len() as u64).to_le_bytes());
 
         // UTXO set.
         let mut u: Vec<(&OutPoint, &UtxoEntry)> = utxos.iter().collect();

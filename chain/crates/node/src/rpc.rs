@@ -117,6 +117,23 @@ fn call(node: &Arc<Node>, method: &str, params: &Value) -> Result<Value, RpcErr>
             let (chain, _) = node.snapshot();
             Ok(json!(chain.height().unwrap_or(0)))
         }
+        // Whether this node is at the tip, for anything that must not act on a
+        // stale chain — merge-mining software above all. A node that lags past
+        // the Kaspa activation height would hand out work for a chain the
+        // network has left behind, and the miner would never know.
+        //
+        // `synced` is false when there are no peers: no evidence is not the
+        // same as being current, and both should stop a miner.
+        "getsyncstatus" => {
+            let (height, best_peer_height, behind, synced) = node.sync_status();
+            Ok(json!({
+                "height": height,
+                "best_peer_height": best_peer_height,
+                "behind": behind,
+                "synced": synced,
+                "peers": node.peer_count(),
+            }))
+        }
         "getbestblockhash" => {
             let (chain, _) = node.snapshot();
             Ok(json!(chain.blocks.last().map(|b| display_hash(&b.header.hash())).unwrap_or_default()))

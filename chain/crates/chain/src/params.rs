@@ -102,6 +102,62 @@ pub struct ChainParams {
     /// the chain. Hence a height well ahead of the tip, same as the cross-algo
     /// and clawback rules.
     pub kaspa_aux_activation_height: u64,
+
+    /// Hard-coded (height, header hash) pairs that a chain MUST match.
+    ///
+    /// A syncing node has no way to tell a short side branch from the real
+    /// chain until it has enough work to compare — and in the meantime it will
+    /// happily build on whatever its one reachable peer served it. That is not
+    /// hypothetical here: an operator's node took a wrong branch around height
+    /// 58,000 and ended up with `e614c72c…` at 59,999 where the network has
+    /// `01e83287…`, then spent hours syncing a chain nobody else had.
+    ///
+    /// These are not a trust anchor for the chain's history — the work is. They
+    /// are a cheap, early contradiction: a block at a checkpoint height whose
+    /// hash differs is rejected at `connect_block`, so the bad branch dies at
+    /// the first checkpoint instead of after thousands of blocks.
+    ///
+    /// Consensus-affecting, and deliberately so. Every hash here was read from
+    /// the canonical chain with `getblockhash`; adding a wrong one would
+    /// partition the network at that height.
+    pub checkpoints: &'static [(u64, [u8; 32])],
+}
+
+/// Mainnet checkpoints, read from the canonical chain.
+///
+/// 53,000 and 88,888 are the cross-algo and clawback activation heights —
+/// the two places a node that missed an upgrade would diverge. 59,999 is the
+/// height an operator was actually forked at. 100,000 and 109,000 are recent
+/// enough to cut a long wrong branch short before it costs hours.
+pub const MAINNET_CHECKPOINTS: &[(u64, [u8; 32])] = &[
+    (53_000, hex_hash("05e457ff9e6abbde4e0f200287138e1f83f5553ec53944ed8230730d2c381dca")),
+    (59_999, hex_hash("01e83287b69ee47503fd541021341629f0268b05bec5c35c486bfe105b67096b")),
+    (88_888, hex_hash("b8026864c9c5a32a1d9c5cf597d67c2861eda582c5ea82e95cc2fa2fe3d3cafc")),
+    (100_000, hex_hash("753af168ecc2311c35d4ca92d6e259cb8024d26e72a6c551e318a5c93d198078")),
+    (109_000, hex_hash("7f18984784fdd3290648ea7c9ee64833c73488a6fd82523007746a82b8de479c")),
+];
+
+/// `const fn` hex decode, so the checkpoints above are readable as the hashes
+/// an explorer prints rather than as 32 decimal bytes nobody can check.
+const fn hex_hash(s: &str) -> [u8; 32] {
+    let b = s.as_bytes();
+    assert!(b.len() == 64, "a checkpoint hash is 64 hex characters");
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = (hex_val(b[i * 2]) << 4) | hex_val(b[i * 2 + 1]);
+        i += 1;
+    }
+    out
+}
+
+const fn hex_val(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => panic!("checkpoint hash has a non-hex character"),
+    }
 }
 
 impl ChainParams {
@@ -192,6 +248,7 @@ impl ChainParams {
             // nonce; Kaspa's is per job and wired into silicon), so this lane is
             // the only way that hashrate can secure BLOCK.
             kaspa_aux_activation_height: 111_111,
+            checkpoints: MAINNET_CHECKPOINTS,
         }
     }
 
@@ -217,6 +274,10 @@ impl ChainParams {
             // Active from genesis on regtest: the gate is a mainnet rollout
             // concern, and a test that cannot reach the lane cannot cover it.
             kaspa_aux_activation_height: 0,
+            // A regtest chain is mined fresh in every test, so a mainnet hash at
+            // height 53,000 would reject it. Tests that want the rule set their
+            // own.
+            checkpoints: &[],
             intel_alpha_bps: 0,
             intel_epoch_len: 4,
             // Unbonding active from genesis in regtest (gated only by the per-neuron
