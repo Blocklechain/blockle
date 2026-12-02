@@ -4064,16 +4064,16 @@ fn inject_upgrade_banner(html: Vec<u8>, path: &str) -> Vec<u8> {
     }
     let is_wallet = path == "/wallet" || path.starts_with("/wallet/");
     let msg = if is_wallet {
-        "<b>Blockle v1.1.6 — consensus upgrade at block 115&#8203;000.</b> \
+        "<b>Blockle v1.1.7 — consensus upgrade at block 115&#8203;000.</b> \
          Please <b>update your wallet</b> before then: wallets with an embedded node will \
          stop following the network otherwise. Back up your <code>wallet.json</code> \
          (Wallet &rsaquo; Backup / Export) first."
     } else {
-        "<b>Blockle v1.1.6 — consensus upgrade at block 115&#8203;000</b>\
-         <span id=\"blk-eta\"></span>. Fixes the Kaspa coinbase commitment, which no real \
-         Kaspa block could satisfy, so the merged-mining lane could not produce a block. \
-         <b>Node operators &amp; miners must upgrade before then</b> or you will fork off \
-         the network."
+        "<b>Blockle v1.1.7 — consensus upgrade at block 115&#8203;000</b>\
+         <span id=\"blk-eta\"></span>. Fixes emission running ~32x fast (one eased block \
+         was zeroing the whole chain's difficulty) and the Kaspa coinbase commitment. \
+         <b>v1.1.7 REPLACES v1.1.6 — if you upgraded earlier today, upgrade again</b> \
+         or you will fork off the network."
     };
     let banner = format!(
         r#"<div id="blk-upg-bar" style="display:none;position:fixed;left:0;right:0;bottom:0;z-index:2147483000;background:#0b1220;color:#e7eefc;border-top:2px solid #f5a623;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 -6px 24px rgba(0,0,0,.35)">
@@ -4081,9 +4081,9 @@ fn inject_upgrade_banner(html: Vec<u8>, path: &str) -> Vec<u8> {
 <span style="font-size:17px;flex:none">&#9888;&#65039;</span>
 <span style="flex:1">{msg} <a href="/fork.html" style="color:#8ec5ff;font-weight:600;white-space:nowrap">What changed &rsaquo;</a></span>
 </div>
-<button onclick="try{{localStorage.setItem('blk-v116-115000','1')}}catch(e){{}};document.getElementById('blk-upg-bar').style.display='none'" aria-label="Dismiss" style="position:absolute;top:50%;right:12px;transform:translateY(-50%);background:transparent;border:0;color:#9fb0cc;font-size:22px;cursor:pointer;line-height:1">&times;</button>
+<button onclick="try{{localStorage.setItem('blk-v117-115000','1')}}catch(e){{}};document.getElementById('blk-upg-bar').style.display='none'" aria-label="Dismiss" style="position:absolute;top:50%;right:12px;transform:translateY(-50%);background:transparent;border:0;color:#9fb0cc;font-size:22px;cursor:pointer;line-height:1">&times;</button>
 </div>
-<script>(function(){{var H=115000,bar=document.getElementById('blk-upg-bar');if(!bar)return;try{{if(localStorage.getItem('blk-v116-115000'))return;}}catch(e){{}}
+<script>(function(){{var H=115000,bar=document.getElementById('blk-upg-bar');if(!bar)return;try{{if(localStorage.getItem('blk-v117-115000'))return;}}catch(e){{}}
 bar.style.display='block';document.body.style.paddingBottom='64px';
 // Height from the explorer, and the bar HIDES once the fork is past so it
 // cannot rot into a notice nobody remembers to remove — the previous banner

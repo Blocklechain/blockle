@@ -10,7 +10,8 @@ use blockle_core::{auxpow, sha256d, AuxPow, Block, BlockHeader, ContractAction, 
 use blockle_pow::kaspa;
 use blockle_pow::parent;
 use blockle_pow::difficulty::{
-    block_work, energy_work, hash_meets_target, lwma_coupled_next_bits, lwma_next_bits,
+    block_work, energy_work, hash_meets_target, lwma_coupled_next_bits,
+    lwma_coupled_next_bits_median, lwma_next_bits,
 };
 use blockle_pow::{energy_coeff, max_energy_coeff, ENERGY_COEFF_SCALE};
 use blockle_pow::equihash;
@@ -579,6 +580,20 @@ impl Chain {
             .iter()
             .map(|b| (b.header.bits, b.header.time as i64, energy_coeff(Self::lane_of(b))))
             .collect();
+        // MEDIAN from the fix height: one decay-eased block saturating at
+        // pow_limit dragged the arithmetic mean up by eight orders of
+        // magnitude, which is what let the chain mine free. See
+        // `ChainParams::emission_fix_height`.
+        if self.blocks.len() as u64 >= self.params.emission_fix_height {
+            return lwma_coupled_next_bits_median(
+                self.params.target_spacing,
+                self.params.lwma_window,
+                self.params.pow_limit,
+                ENERGY_COEFF_SCALE,
+                &headers,
+                lane_coeff,
+            );
+        }
         lwma_coupled_next_bits(
             self.params.target_spacing,
             self.params.lwma_window,
@@ -597,6 +612,18 @@ impl Chain {
             .iter()
             .map(|b| (b.header.bits, b.header.time as i64, energy_coeff(Self::lane_of(b))))
             .collect();
+        // Same height gate as the bounded path, or this oracle reports a split
+        // that does not exist — which is worse than not having an oracle.
+        if self.blocks.len() as u64 >= self.params.emission_fix_height {
+            return lwma_coupled_next_bits_median(
+                self.params.target_spacing,
+                self.params.lwma_window,
+                self.params.pow_limit,
+                ENERGY_COEFF_SCALE,
+                &headers,
+                energy_coeff(lane),
+            );
+        }
         lwma_coupled_next_bits(
             self.params.target_spacing,
             self.params.lwma_window,
@@ -626,6 +653,16 @@ impl Chain {
     /// interval) so a quiet lane recovers in minutes instead of hours.
     fn decay_params(&self, height: u64) -> (u64, u64) {
         let s = self.params.target_spacing.max(1);
+        if height >= self.params.emission_fix_height {
+            // v3: v1's GRACE with v2's halflife. v2's grace of one whole-chain
+            // spacing is shorter than the interval a healthy lane has by
+            // construction — with ten lanes that is 6,000 s — so every lane sat
+            // permanently in decay and the chain ran ~5x fast even after the
+            // median base fixed the far larger poisoning problem. Measured:
+            // 123 s/block with v2's grace, 480 s with this one, against 600.
+            let per_lane = s * self.lanes().len() as u64;
+            return (2 * per_lane, (s / 5).max(1));
+        }
         if height >= self.params.decay_v2_height {
             // v2: grace of one block interval, difficulty halving every fifth
             // of an interval — a quiet lane recovers within an hour even from
