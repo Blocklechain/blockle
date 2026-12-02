@@ -24,7 +24,10 @@ use std::io::{BufRead, BufReader};
 
 use blockle_chain::{Chain, ChainParams};
 use blockle_core::Block;
-use blockle_pow::difficulty::{compact_to_target, decayed_next_bits, lwma_coupled_next_bits};
+use blockle_pow::difficulty::{
+    compact_to_target, decayed_next_bits, lwma_coupled_next_bits,
+    lwma_coupled_next_bits_median,
+};
 use blockle_pow::{energy_coeff, ENERGY_COEFF_SCALE};
 use blockle_chain::U256;
 
@@ -119,7 +122,7 @@ fn main() {
     }
 
     // ---- simulate ----------------------------------------------------------
-    let run = |coeff: &dyn Fn(&str) -> u64, grace_mul: u64, label: &str| {
+    let run = |coeff: &dyn Fn(&str) -> u64, grace_mul: u64, median: bool, label: &str| {
         // Seed with the real recent history so the LWMA window starts from
         // reality rather than from an invented steady state.
         let mut hist: Vec<(u32, i64, u64)> = tail
@@ -151,7 +154,8 @@ fn main() {
                 if hr <= 0.0 {
                     continue;
                 }
-                let base_bits = lwma_coupled_next_bits(
+                let f = if median { lwma_coupled_next_bits_median } else { lwma_coupled_next_bits };
+                let base_bits = f(
                     params.target_spacing,
                     params.lwma_window,
                     pow_limit,
@@ -204,7 +208,9 @@ fn main() {
     };
 
     // 1. THE CONTROL: today's parameters must reproduce today's chain.
-    let now = run(&|l: &str| energy_coeff(l), 1, "CONTROL — the coefficients now in consensus");
+    let now = run(&|l: &str| energy_coeff(l), 1, false, "CONTROL — mean base, the rule in consensus now");
+    let _ = run(&|l: &str| energy_coeff(l), 1, true,
+                "FIX — median base, same coefficients, nothing else changed");
     println!(
         "\n    control check: simulated {:.1} s vs observed {:.1} s  -> {}",
         now,
@@ -227,7 +233,8 @@ fn main() {
         let got = run(
             &|l: &str| *map.get(l).unwrap_or(&energy_coeff(l)),
             grace_mul,
-            &format!("CANDIDATE {cand_path} (grace = {grace_mul} x target_spacing)"),
+            true,
+            &format!("CANDIDATE {cand_path} (median base, grace = {grace_mul} x spacing)"),
         );
         println!(
             "\n    candidate gives {:.1} s/block; target {}. {}",

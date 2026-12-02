@@ -250,6 +250,69 @@ pub fn energy_work(bits: u32, coeff: u64, scale: u64) -> U256 {
 ///
 /// `headers` are `(bits, timestamp, coeff)` for the tip's most recent blocks,
 /// oldest first, interleaved across lanes in chain order.
+/// The coupled retarget, with the shared base taken as the MEDIAN of the
+/// window's normalised targets instead of their mean.
+///
+/// THE MEAN IS WHY THE CHAIN EMITS ~32x TOO FAST. A lane that has been quiet
+/// gets its next block eased by the quiet-lane decay — that is the decay doing
+/// its job — and that block then enters the SHARED window. Normalising it for a
+/// low-coefficient lane multiplies (sha256d by ~185), so an already-eased target
+/// saturates at `pow_limit`, and one saturated entry against seventeen ordinary
+/// ones drags the arithmetic mean up by eight orders of magnitude:
+///
+///   1 of 17 poisoned  ->  base 126,324,519x easier
+///   8 of 17 poisoned  ->  base 1,010,596,145x easier
+///
+/// Every lane then denormalises to `pow_limit` and the whole chain mines free
+/// until the window rolls over. sha256d alone, at ~0.9% of blocks and ~33 minute
+/// gaps, re-poisons it every hundred blocks or so, which is why the spacing sits
+/// flat at ~19 s and never converges no matter what the coefficients say.
+///
+/// A median cannot be moved by a minority: it holds equilibrium exactly up to 8
+/// of 17 and only follows the outliers once they are the majority — at which
+/// point the window really is mostly quiet lanes and easing is correct.
+///
+/// Kept as a separate function rather than a flag so the pre-fork rule stays
+/// byte-identical for the heights that were mined under it.
+pub fn lwma_coupled_next_bits_median(
+    spacing: u64,
+    window: usize,
+    pow_limit: U256,
+    scale: u64,
+    headers: &[(u32, i64, u64)],
+    lane_coeff: u64,
+) -> u32 {
+    if headers.len() < window + 1 {
+        return target_to_compact(pow_limit);
+    }
+    let recent = &headers[headers.len() - (window + 1)..];
+
+    let mut weighted_solvetime: u128 = 0;
+    let mut norms: Vec<U256> = Vec::with_capacity(window);
+    for i in 1..=window {
+        let solvetime = (recent[i].1 - recent[i - 1].1).clamp(1, (6 * spacing) as i64);
+        weighted_solvetime += solvetime as u128 * i as u128;
+        norms.push(normalize_target(
+            compact_to_target(recent[i].0).unwrap_or(pow_limit),
+            recent[i].2,
+            scale,
+            pow_limit,
+        ));
+    }
+    norms.sort();
+    let avg_base = norms[norms.len() / 2];
+
+    let denom = spacing as u128 * (window as u128 * (window as u128 + 1) / 2);
+    let mut next_base = (avg_base / U256::from(denom))
+        .checked_mul(U256::from(weighted_solvetime))
+        .unwrap_or(U256::MAX);
+    if next_base > pow_limit || next_base.is_zero() {
+        next_base = pow_limit;
+    }
+    let expected = denormalize_target(next_base, lane_coeff, scale, pow_limit);
+    target_to_compact(expected)
+}
+
 pub fn lwma_coupled_next_bits(
     spacing: u64,
     window: usize,
