@@ -54,6 +54,10 @@ fn the_index_agrees_with_the_scan_for_every_block() {
         );
     }
 
+    // Debug-only helper: it is #[cfg(debug_assertions)], and CI runs the tests
+    // in release. The assertions above already prove the equivalence this
+    // cross-check tests; this is the belt to their braces when it exists.
+    #[cfg(debug_assertions)]
     chain.debug_assert_hash_pos();
 }
 
@@ -93,6 +97,7 @@ fn rebuilding_from_blocks_rebuilds_the_index() {
     let blocks: Vec<_> = chain.blocks.iter().map(|b| (**b).clone()).collect();
 
     let rebuilt = Chain::from_blocks(ChainParams::regtest(), blocks).expect("rebuild");
+    #[cfg(debug_assertions)]
     rebuilt.debug_assert_hash_pos();
 
     for (height, block) in rebuilt.blocks.iter().enumerate() {
