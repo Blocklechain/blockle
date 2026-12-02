@@ -845,11 +845,23 @@ impl Node {
     /// headers from there.
     fn serve_headers(&self, peer_id: u64, locator: &[Hash32]) {
         let st = self.state.lock().unwrap();
-        let hashes: Vec<Hash32> = st.chain.blocks.iter().map(|b| b.header.hash()).collect();
+        // THE SAME BUG v1.1.4 FIXED IN `serve_blocks`, left behind here.
+        //
+        // This re-hashed every header in the chain and built a 110,000-entry
+        // Vec of them — 3.5 MB, allocated and thrown away — to locate at most
+        // a few dozen locator hashes, while holding the state lock. Every
+        // syncing peer sends GetHeaders, and the heartbeat re-sends it, so the
+        // cost landed on the serving node repeatedly and grew with the chain:
+        // the same "long silences that looked like a hang" the field report
+        // described, from the other half of the sync handshake.
+        //
+        // `height_of` is the index lookup. Equivalent because a valid chain
+        // cannot contain the same header hash twice, so "first position" and
+        // "the indexed height" are the same block.
         let mut start = 0usize;
         for lh in locator {
-            if let Some(i) = hashes.iter().position(|h| h == lh) {
-                start = i + 1;
+            if let Some(h) = st.chain.height_of(lh) {
+                start = h as usize + 1;
                 break;
             }
         }
