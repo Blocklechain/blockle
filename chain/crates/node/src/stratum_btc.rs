@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use blockle_chain::U256;
+use blockle_chain::{Chain, U256};
 use blockle_core::keys::{decode_address, encode_address, Address};
 use blockle_core::{auxpow, sha256d, AuxPow, Block};
 use blockle_pow::difficulty::compact_to_target;
@@ -347,7 +347,14 @@ fn build_direct_job(state: &DirectState, addr: Address) -> Option<DirectJob> {
     // Quiet-lane decay keys off the aux block's own timestamp; nbits (below)
     // must carry the same value, since check_aux_pow verifies the parent PoW
     // against this lane difficulty.
-    let bits = chain.next_bits_for_at(state.algo, block.header.time as i64);
+    // Through `lane_for_parent_algo`, as every bits computation must be: the
+    // algorithm a miner is served and the lane it retargets on are the same
+    // string for every algorithm served here, but relying on that is what
+    // broke the Kaspa lane in `createauxblock`.
+    let bits = chain.next_bits_for_at(
+        Chain::lane_for_parent_algo(state.algo),
+        block.header.time as i64,
+    );
     block.header.bits = bits;
     block.header.nonce = [0u8; 32];
     block.header.solution = vec![];

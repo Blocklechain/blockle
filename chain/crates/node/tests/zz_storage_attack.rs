@@ -89,3 +89,114 @@ fn an_interrupted_append_bricks_the_datadir_on_the_second_restart() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The healthy path must not rewrite or re-read the file.
+///
+/// `truncate_torn_tail` runs before EVERY append. It used to `fs::read` the
+/// whole block file to look at its last byte, which made the common case —
+/// a file that ends in a newline, i.e. every append of an uncorrupted
+/// datadir — cost one full file read. This asserts the early return leaves
+/// every pre-existing byte exactly as it was.
+#[test]
+fn a_healthy_append_leaves_every_existing_byte_untouched() {
+    let dir = datadir("healthy");
+    let (_, blocks) = two_blocks();
+    storage::save_chain(&dir, &blocks[..1]).expect("save genesis");
+
+    let before = std::fs::read(storage::blocks_path(&dir)).expect("read");
+    assert_eq!(before.last(), Some(&b'\n'), "save_chain terminates its lines");
+
+    storage::append_block(&dir, &blocks[1]).expect("append block 1");
+
+    let after = std::fs::read(storage::blocks_path(&dir)).expect("read");
+    assert_eq!(
+        &after[..before.len()],
+        &before[..],
+        "a healthy append must not disturb the bytes already on disk"
+    );
+    assert_eq!(
+        storage::load_blocks_or_empty(&dir).expect("load").len(),
+        2,
+        "both blocks should be readable back"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Appending must not cost a pass over the whole file.
+///
+/// THE FIELD REPORT THIS EXISTS FOR: "sync gets slower the closer you get to
+/// the tip." Each appended block re-read the entire block file, so syncing
+/// was O(n^2) in bytes - at height 110,000 that is a gigabyte re-read per
+/// block, and on a node with less RAM than the chain it was a gigabyte read
+/// back off the disk per block.
+///
+/// Measured as a RATIO, not against a wall-clock bound. A fixed bound is what
+/// a first attempt at this test used, and it passed with the fix reverted:
+/// 16 GB moves through a warm page cache on a fast SSD in a few seconds, so
+/// any bound loose enough not to flake was also loose enough to miss the bug.
+/// The same number of appends is timed against a small file and then against
+/// a file 64x larger. Per-append cost must not track file size, so the two
+/// must come out close; if the full read is back, the second phase is ~64x
+/// the first. The allowance below is generous and the test self-calibrates to
+/// whatever disk it runs on.
+#[test]
+fn appending_does_not_scale_with_the_size_of_the_block_file() {
+    let dir = datadir("scaling");
+    let (_, blocks) = two_blocks();
+    storage::save_chain(&dir, &blocks[..1]).expect("save genesis");
+
+    // Newline-terminated junk. `truncate_torn_tail` works on bytes and never
+    // parses, so this exercises exactly the path under test; the chain is not
+    // loaded again afterwards.
+    let pad = |mb: usize| {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(storage::blocks_path(&dir))
+            .expect("open");
+        let filler = vec![b'x'; 1024 * 1024 - 1];
+        for _ in 0..mb {
+            f.write_all(&filler).expect("pad");
+            f.write_all(b"\n").expect("pad newline");
+        }
+        f.sync_all().expect("sync");
+    };
+    let appends = |n: usize| {
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            storage::append_block(&dir, &blocks[1]).expect("append");
+        }
+        started.elapsed()
+    };
+
+    const N: usize = 128;
+
+    pad(1);
+    let small_len = std::fs::metadata(storage::blocks_path(&dir)).expect("stat").len();
+    appends(16); // warm the cache and the allocator; not measured
+    let small = appends(N);
+
+    pad(63);
+    let large_len = std::fs::metadata(storage::blocks_path(&dir)).expect("stat").len();
+    let large = appends(N);
+
+    println!(
+        "{N} appends: {small:?} against {small_len} bytes, {large:?} against {large_len} bytes \
+         ({}x the file)",
+        large_len / small_len
+    );
+    assert!(large_len / small_len >= 32, "phase two must be much larger");
+
+    // 8x the small-file time, plus a 250ms floor so a near-zero baseline on a
+    // fast machine cannot make this impossible to pass. A whole-file read per
+    // append would be ~64x here.
+    let allowed = small * 8 + std::time::Duration::from_millis(250);
+    assert!(
+        large < allowed,
+        "{N} appends took {large:?} against a {large_len}-byte file but only \
+         {small:?} against a {small_len}-byte file (budget {allowed:?}) - \
+         per-append cost is tracking file size, so the whole file is being \
+         read per append again and sync is O(n^2)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

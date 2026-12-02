@@ -420,7 +420,14 @@ fn createauxblock(
         .block_template_split(&[(address, 10_000)])
         .map_err(|e| e.to_string())?;
     let (chain, _) = node.snapshot();
-    block.header.bits = chain.next_bits_for_at(&algo, block.header.time as i64);
+    // THE LANE, NOT THE ALGORITHM NAME. They are the same string for nine of
+    // the ten lanes, and different for the one that matters: a `kaspa` parent
+    // retargets on `kheavyhash` (see `lane_for_parent_algo`). Passing "kaspa"
+    // here retargeted a lane that does not exist, so the work handed out
+    // carried bits `connect_block` was always going to refuse — the Kaspa lane
+    // could not mine a block at all.
+    let lane = Chain::lane_for_parent_algo(&algo);
+    block.header.bits = chain.next_bits_for_at(lane, block.header.time as i64);
     block.header.nonce = [0u8; 32];
     block.header.solution = vec![];
     let hash = display_hash(&block.header.hash());

@@ -1516,7 +1516,14 @@ impl Node {
         let hash = block.header.hash();
         let mut st = self.state.lock().unwrap();
 
-        if st.chain.blocks.iter().any(|b| b.header.hash() == hash) {
+        // O(1) through the hash index, NOT a scan. This ran on every block
+        // that arrived — gossip, the local miner, every stratum submission —
+        // and each scan re-hashed every header in the chain, which at height
+        // 110,000 is 110,000 ML-DSA-era header hashes while holding the state
+        // lock. That is the "submitblock takes longer the taller the chain
+        // gets" the field report measured, and it blocked the RPC thread and
+        // every peer alongside it.
+        if st.chain.height_of(&hash).is_some() {
             return false; // already have it
         }
         if block.header.prev_hash != st.chain.tip_hash() {

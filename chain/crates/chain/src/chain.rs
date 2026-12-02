@@ -445,39 +445,55 @@ impl Chain {
     pub fn lane_of(block: &Block) -> &'static str {
         match &block.aux_pow {
             None => "native",
-            Some(ap) => {
-                if ap.parent_algo == "equihash" {
-                    return "equihash";
-                }
-                // The Kaspa-native lane SHARES the `kheavyhash` lane rather than
-                // adding an eleventh one, for two reasons.
-                //
-                // It is the same hardware. `kheavyhash`'s energy coefficient
-                // (52,630 ≈ 1.7e-10 J/H) was measured on a Kaspa ASIC, so a
-                // Kaspa parent is already weighted correctly; a separate lane
-                // would need the identical number under a second name.
-                //
-                // And more importantly, adding a lane is a difficulty change for
-                // EVERY lane: `lanes().len()` multiplies `target_spacing` in all
-                // three LWMA paths, so an eleventh lane would retarget the whole
-                // chain the moment nodes upgraded — BEFORE the activation height,
-                // splitting upgraded nodes from the rest. Sharing keeps the count
-                // at ten and confines this fork to what it is meant to be: a new
-                // kind of accepted proof, at one height.
-                //
-                // Nothing is displaced. `kheavyhash` has no miners and cannot
-                // have any — it reseeds its matrix every nonce and no silicon
-                // does that, which is the whole reason this adapter exists.
-                if ap.parent_algo == "kaspa" {
-                    return "kheavyhash";
-                }
-                parent::FIXED_HEADER_ALGOS
-                    .iter()
-                    .find(|a| **a == ap.parent_algo)
-                    .copied()
-                    .unwrap_or("unknown")
-            }
+            Some(ap) => Self::lane_for_parent_algo(&ap.parent_algo),
         }
+    }
+
+    /// The consensus lane a merged-mining parent algorithm retargets on.
+    ///
+    /// NOT ALWAYS THE ALGORITHM'S OWN NAME, which is the whole reason this is
+    /// a named function instead of a string passed around. `"kaspa"` shares
+    /// the `kheavyhash` lane (see below), so anything that needs a lane must
+    /// come through here rather than using the algo name it was handed.
+    ///
+    /// `createauxblock` did not, and set the template's bits from
+    /// `next_bits_for_at("kaspa", …)`. `"kaspa"` is not in `lanes()`, so that
+    /// retargeted an empty lane and handed miners work whose bits
+    /// `connect_block` — which goes through `lane_of` — would never accept:
+    /// `createauxblock "kaspa"` returned `1a3298fe` where the chain required
+    /// `1e112b70`, so every Kaspa share came back `BadBits` and the lane could
+    /// not produce a block at all. Reported from the field against v1.1.4.
+    pub fn lane_for_parent_algo(algo: &str) -> &'static str {
+        if algo == "equihash" {
+            return "equihash";
+        }
+        // The Kaspa-native lane SHARES the `kheavyhash` lane rather than
+        // adding an eleventh one, for two reasons.
+        //
+        // It is the same hardware. `kheavyhash`'s energy coefficient
+        // (52,630 ≈ 1.7e-10 J/H) was measured on a Kaspa ASIC, so a
+        // Kaspa parent is already weighted correctly; a separate lane
+        // would need the identical number under a second name.
+        //
+        // And more importantly, adding a lane is a difficulty change for
+        // EVERY lane: `lanes().len()` multiplies `target_spacing` in all
+        // three LWMA paths, so an eleventh lane would retarget the whole
+        // chain the moment nodes upgraded — BEFORE the activation height,
+        // splitting upgraded nodes from the rest. Sharing keeps the count
+        // at ten and confines this fork to what it is meant to be: a new
+        // kind of accepted proof, at one height.
+        //
+        // Nothing is displaced. `kheavyhash` has no miners and cannot
+        // have any — it reseeds its matrix every nonce and no silicon
+        // does that, which is the whole reason this adapter exists.
+        if algo == "kaspa" {
+            return "kheavyhash";
+        }
+        parent::FIXED_HEADER_ALGOS
+            .iter()
+            .find(|a| **a == algo)
+            .copied()
+            .unwrap_or("unknown")
     }
 
     /// All mining lanes this chain accepts: the native solver plus every
@@ -1278,8 +1294,12 @@ impl Chain {
             if &got != want {
                 return Err(ChainError::CheckpointMismatch {
                     height,
-                    got: hex::encode(got),
-                    want: hex::encode(want),
+                    // DISPLAY order on both sides: an operator compares these
+                    // against a block explorer, and printing internal bytes is
+                    // how the v1.1.4 byte-order bug stayed confusing for as
+                    // long as it did.
+                    got: blockle_core::display_hash(&got),
+                    want: blockle_core::display_hash(want),
                 });
             }
         }

@@ -124,6 +124,16 @@ pub fn append_block(datadir: &Path, block: &Block) -> Result<()> {
 /// that actually bricks the datadir. A missing or empty file is fine and does
 /// nothing; the offset index is trimmed to match so it cannot point into the
 /// region that was cut.
+///
+/// This runs before EVERY append, so the common case — a file that ends in a
+/// newline, i.e. every append of a healthy datadir — must not read the file.
+/// It used to `fs::read` the whole thing, which made syncing O(n²) in bytes:
+/// at height 110,000 the file is over a gigabyte, so each of the last few
+/// thousand blocks re-read a gigabyte to look at one byte. A node with less
+/// RAM than the chain also paged that gigabyte in from disk every time, which
+/// is what the field report described as "sync gets slower the closer you
+/// get". Seeking to the last byte is O(1); the full read only happens on the
+/// torn tail, which is once per crash.
 fn truncate_torn_tail(datadir: &Path) -> Result<()> {
     let path = blocks_path(datadir);
     let len = match fs::metadata(&path) {
@@ -133,6 +143,17 @@ fn truncate_torn_tail(datadir: &Path) -> Result<()> {
     if len == 0 {
         return Ok(());
     }
+    {
+        let mut f = File::open(&path)?;
+        f.seek(SeekFrom::Start(len - 1))?;
+        let mut last = [0u8; 1];
+        f.read_exact(&mut last)?;
+        if last[0] == b'\n' {
+            return Ok(());
+        }
+    }
+    // Slow path, reached only after an interrupted write: the tail is torn, so
+    // the file has to be scanned back to the last complete record.
     let raw = fs::read(&path)?;
     if raw.last() == Some(&b'\n') {
         return Ok(());

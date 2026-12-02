@@ -137,15 +137,36 @@ pub const MAINNET_CHECKPOINTS: &[(u64, [u8; 32])] = &[
     (109_000, hex_hash("7f18984784fdd3290648ea7c9ee64833c73488a6fd82523007746a82b8de479c")),
 ];
 
-/// `const fn` hex decode, so the checkpoints above are readable as the hashes
-/// an explorer prints rather than as 32 decimal bytes nobody can check.
+/// `const fn` hex decode of a DISPLAY-order hash into INTERNAL byte order.
+///
+/// The checkpoints above are written the way `getblockhash` and the explorer
+/// print them, because that is the only form anyone can check against a block
+/// explorer. That form is REVERSED — `display_hash` reverses before hex, the
+/// Bitcoin convention that makes low-target hashes show their leading zeros —
+/// while `header.hash()` returns the internal order. So this writes the bytes
+/// back to front.
+///
+/// v1.1.4 shipped without that reversal and every node rejected the real chain
+/// at the first checkpoint, including from our own bootstrap file. The test
+/// that was supposed to prevent exactly this compared `hex::encode(hash)`
+/// against the same display string it had decoded, so it was consistent with
+/// the bug and proved nothing. `checkpoint_decoding_round_trips_a_real_block`
+/// now pins it against the embedded genesis, which is a real header the binary
+/// already carries.
+/// `hex_hash` exposed for the regression test that pins its byte order.
+#[doc(hidden)]
+pub const fn hex_hash_for_test(s: &str) -> [u8; 32] {
+    hex_hash(s)
+}
+
 const fn hex_hash(s: &str) -> [u8; 32] {
     let b = s.as_bytes();
     assert!(b.len() == 64, "a checkpoint hash is 64 hex characters");
     let mut out = [0u8; 32];
     let mut i = 0;
     while i < 32 {
-        out[i] = (hex_val(b[i * 2]) << 4) | hex_val(b[i * 2 + 1]);
+        // 31 - i: display order is the reverse of internal order.
+        out[31 - i] = (hex_val(b[i * 2]) << 4) | hex_val(b[i * 2 + 1]);
         i += 1;
     }
     out
