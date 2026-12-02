@@ -7,8 +7,10 @@
 //! These tests follow that exact sequence one step further than the comment
 //! does: drop the partial line, then append the next block, then restart again.
 
-use blockle_chain::{mine_block, Chain, ChainParams};
+use blockle_chain::{build_template, mine_block, Chain, ChainParams};
+use blockle_core::{auxpow, sha256d, AuxPow, Block};
 use blockle_node::storage;
+use blockle_pow::difficulty::{compact_to_target, hash_meets_target};
 
 fn datadir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
@@ -32,6 +34,61 @@ fn two_blocks() -> (ChainParams, Vec<blockle_core::Block>) {
         out.push(b);
     }
     (params, out)
+}
+
+/// Seconds between blocks on one lane: `target_spacing x lanes()`. Holding to
+/// this cadence pins difficulty at `pow_limit`, which is what makes a long test
+/// chain affordable — see the module comment in `reorg.rs`.
+const LANE_SPACING: i64 = 10;
+
+/// A LINKED chain of `len` merge-mined blocks past genesis.
+///
+/// `appending_does_not_scale_with_the_size_of_the_block_file` used to append
+/// one block over and over, which measured the right thing but was never a
+/// chain — and `append_block` now refuses a block that does not link to the
+/// last line, because writing one bricks the datadir on the next restart. So
+/// the benchmark needs real successors. Merge-mined on `sha256d` at a fixed
+/// cadence: ~16 hashes a block rather than a native equihash solve.
+fn linked_chain(len: usize) -> Vec<Block> {
+    let mut chain = Chain::new(ChainParams::regtest());
+    let addr = [7u8; 32];
+    let (genesis, _) = mine_block(&chain, addr, &[]).expect("genesis");
+    let t0 = genesis.header.time as i64;
+    chain.connect_block(genesis.clone()).expect("genesis connects");
+    let mut out = vec![genesis];
+    for i in 1..=len {
+        let time = t0 + i as i64 * LANE_SPACING;
+        let (mut block, _) = build_template(&chain, addr, &[]).expect("template");
+        block.header.time = time as u32;
+        block.header.bits = chain.next_bits_for_at("sha256d", time);
+        block.header.nonce = [0u8; 32];
+        block.header.solution = vec![];
+
+        let mut cb = b"blockle storage scaling parent coinbase ".to_vec();
+        cb.extend(auxpow::mm_commitment(&block.header.hash(), 1, 0));
+        let bits = block.header.bits;
+        let limit = compact_to_target(bits).expect("valid bits");
+        let mut parent = vec![0u8; 80];
+        parent[0] = 4;
+        parent[36..68].copy_from_slice(&sha256d(&cb));
+        for n in 0u32.. {
+            parent[76..80].copy_from_slice(&n.to_le_bytes());
+            if hash_meets_target(&sha256d(&parent), bits, limit) {
+                break;
+            }
+        }
+        block.aux_pow = Some(AuxPow {
+            parent_algo: "sha256d".into(),
+            parent_header: parent,
+            parent_coinbase: cb,
+            coinbase_branch: vec![],
+            chain_branch: vec![],
+            chain_index: 0,
+        });
+        chain.connect_block(block.clone()).expect("aux block connects");
+        out.push(block);
+    }
+    out
 }
 
 #[test]
@@ -142,8 +199,10 @@ fn a_healthy_append_leaves_every_existing_byte_untouched() {
 #[test]
 fn appending_does_not_scale_with_the_size_of_the_block_file() {
     let dir = datadir("scaling");
-    let (_, blocks) = two_blocks();
+    // 16 warm-up + 128 + 128 measured appends, all of which must LINK.
+    let blocks = linked_chain(16 + 128 + 128);
     storage::save_chain(&dir, &blocks[..1]).expect("save genesis");
+    let mut next = 1usize;
 
     // Newline-terminated junk. `truncate_torn_tail` works on bytes and never
     // parses, so this exercises exactly the path under test; the chain is not
@@ -161,10 +220,11 @@ fn appending_does_not_scale_with_the_size_of_the_block_file() {
         }
         f.sync_all().expect("sync");
     };
-    let appends = |n: usize| {
+    let mut appends = |n: usize| {
         let started = std::time::Instant::now();
         for _ in 0..n {
-            storage::append_block(&dir, &blocks[1]).expect("append");
+            storage::append_block(&dir, &blocks[next]).expect("append");
+            next += 1;
         }
         started.elapsed()
     };

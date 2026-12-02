@@ -1127,7 +1127,9 @@ impl Node {
                     println!("[p2p] peer {peer_id} block failed validation during sync: {e}");
                     break; // keep what connected; the next heartbeat fetches the rest
                 }
-                let _ = storage::append_block(&self.config.datadir, &b);
+                if let Err(e) = storage::append_block(&self.config.datadir, &b) {
+                    println!("[storage] {e}");
+                }
                 // Snapshot INSIDE the loop, not once per batch: batches are up
                 // to 2000 blocks, so snapshotting per batch would leave gaps of
                 // 2000 and a "bounded" reorg would still replay 2000 blocks.
@@ -1419,13 +1421,37 @@ impl Node {
             if bounded { "bounded" } else { "from-genesis" },
             tail.len()
         );
-        drop(st);
-        // Memory first, disk second — a crash in between leaves a valid but
-        // lighter chain on disk, which re-syncs. Rewriting only the tail
-        // replaces a 954 MB whole-file rewrite that ran under the lock.
+        /*
+         * THE REORG'S DISK WRITE HAPPENS UNDER THE STATE LOCK, and must.
+         *
+         * This used to `drop(st)` first, reasoning that memory-before-disk is
+         * the safe order because a crash in between leaves a valid-but-lighter
+         * chain that re-syncs. That is true for a CRASH and false for a
+         * CONCURRENT APPEND, which is what actually happens:
+         *
+         *   1. the reorg adopts the new chain in memory and releases the lock
+         *   2. another thread connects the next block and `append_block`s it
+         *      onto the file — which still carries the OLD tail
+         *   3. `rewrite_tail` truncates back to the fork point and writes the
+         *      new tail, silently discarding the block from step 2
+         *   4. the block after THAT appends normally, and its prev_hash now
+         *      names a block that is in no line of the file
+         *
+         * The file is no longer a chain. Nothing notices while the node runs,
+         * because the chain it serves is the one in memory — it surfaces on the
+         * next restart as `stored chain failed validation: bad previous-block
+         * hash`, and the node will not start. An operator reported 14 such gaps
+         * in a single restart, one per reorg taken under load.
+         *
+         * Every other `append_block` call site already holds this lock, so
+         * writing here closes the window completely. The cost is holding it
+         * across a small tail write; the whole-file rewrite this replaced is
+         * what made that unaffordable, and it is gone.
+         */
         if let Err(e) = storage::rewrite_tail(&self.config.datadir, start, anchor, &tail) {
             println!("[storage] could not rewrite blocks.jsonl after the reorg: {e}");
         }
+        drop(st);
         self.broadcast(Message::Tip { height, total_work, tip }, None);
     }
 
@@ -1570,7 +1596,9 @@ impl Node {
                  * `a_node_that_grows_by_gossip_loses_the_snapshot_horizon`.
                  */
                 Self::record_snapshot(&mut st);
-                let _ = storage::append_block(&self.config.datadir, &block);
+                if let Err(e) = storage::append_block(&self.config.datadir, &block) {
+                    println!("[storage] {e}");
+                }
                 self.prune_mempool(&mut st);
                 self.tip_version.fetch_add(1, Ordering::SeqCst);
                 println!(

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use blockle_chain::{Chain, ChainParams};
-use blockle_core::hash::Hash32;
+use blockle_core::hash::{display_hash, Hash32};
 use blockle_core::{Block, Transaction};
 
 pub fn blocks_path(datadir: &Path) -> PathBuf {
@@ -104,6 +104,31 @@ pub fn append_block(datadir: &Path, block: &Block) -> Result<()> {
      * Covered by `an_interrupted_append_bricks_the_datadir_on_the_second_restart`.
      */
     truncate_torn_tail(datadir)?;
+    /*
+     * REFUSE TO APPEND A BLOCK THAT DOES NOT LINK to the last line on disk.
+     *
+     * A write that leaves blocks.jsonl un-chained bricks the next restart, and
+     * the writer is the only place that still knows enough to tell. Refusing
+     * is strictly better than writing: the file stays a valid shorter chain,
+     * so the node starts and the heartbeat re-fetches the tail. Writing the
+     * gap costs the operator a dead datadir and a manual repair.
+     *
+     * O(1) — the last line's offset is the last index entry. With no index
+     * (an upgrade from a build that never wrote one) the check is skipped
+     * rather than paid for with a full-file scan: this is a cheap guard
+     * against a logic bug, and `repair_unlinked_tail` is the guarantee.
+     */
+    if let Some(last) = last_block_hash(datadir) {
+        if block.header.prev_hash != last {
+            bail!(
+                "refusing to append block {} — its parent {} is not the last block on disk ({}). \
+                 blocks.jsonl is left as a valid shorter chain and will re-sync.",
+                display_hash(&block.header.hash()),
+                display_hash(&block.header.prev_hash),
+                display_hash(&last)
+            );
+        }
+    }
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -445,6 +470,100 @@ pub fn rewrite_tail(
     idx.extend_from_slice(&offsets);
     write_offsets(datadir, &idx)?;
     Ok(())
+}
+
+/// The hash of the last block on disk, from the index alone — O(1).
+///
+/// `None` means "cannot tell cheaply": no file, no index, an index that
+/// disagrees with the file, or an unparseable line. Callers treat that as
+/// "skip the check", never as "the file is empty".
+fn last_block_hash(datadir: &Path) -> Option<Hash32> {
+    let path = blocks_path(datadir);
+    let idx_len = fs::metadata(blocks_index_path(datadir)).ok()?.len();
+    let entries = (idx_len / 8) as usize;
+    let start = indexed_offset(datadir, entries.checked_sub(1)?)?;
+    let mut f = File::open(&path).ok()?;
+    if start >= f.metadata().ok()?.len() {
+        return None; // index ahead of the file — not our problem to fix here
+    }
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut r = BufReader::new(f);
+    let mut line = String::new();
+    read_line_limited(&mut r, &mut line).ok()?;
+    let block: Block = serde_json::from_str(line.trim_end()).ok()?;
+    Some(block.header.hash())
+}
+
+/// What a repair did, for the operator-facing log line.
+pub struct TailRepair {
+    /// Blocks kept — the height the node will restart at.
+    pub kept: usize,
+    /// Height of the first block that did not link to its predecessor.
+    pub cut_at_height: usize,
+    pub bytes_dropped: u64,
+}
+
+/// Cut `blocks.jsonl` at the first line that does not link to its predecessor.
+///
+/// This exists because a node that refuses to start is a worse failure than a
+/// node that re-syncs a few blocks. A reorg bug (see the ordering note in
+/// `p2p::Node::adopt_chain`) could leave the file with a block whose parent is
+/// in no line of it; `Chain::from_blocks` then fails the whole load with
+/// `bad previous-block hash` and the datadir needs manual surgery — recompute
+/// every header hash, find the gap, truncate. There is no reason an operator
+/// should do by hand what the node can do on its own, and no data is lost: the
+/// blocks after a gap are unreachable from genesis, so they were never part of
+/// a chain this node could serve.
+///
+/// Deliberately NOT called from `load_blocks`. A loader that rewrites the file
+/// it was asked to read is its own trap — the same reasoning that put the
+/// torn-tail truncation in the writer. Startup calls this explicitly, and only
+/// after a load has already failed, so the happy path pays nothing.
+pub fn repair_unlinked_tail(datadir: &Path) -> Result<Option<TailRepair>> {
+    let path = blocks_path(datadir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let total = fs::metadata(&path)?.len();
+    let mut r = BufReader::new(File::open(&path)?);
+    let mut line = String::new();
+    let mut good_end: u64 = 0;
+    let mut prev: Option<Hash32> = None;
+    let mut kept: usize = 0;
+
+    loop {
+        line.clear();
+        let n = read_line_limited(&mut r, &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let Ok(block) = serde_json::from_str::<Block>(line.trim_end()) else {
+            break; // unparseable: cut here too, same remedy
+        };
+        if let Some(p) = prev {
+            if block.header.prev_hash != p {
+                break;
+            }
+        }
+        prev = Some(block.header.hash());
+        good_end += n as u64;
+        kept += 1;
+    }
+
+    if good_end == total {
+        return Ok(None); // the file is a chain; the load failed for some other reason
+    }
+
+    let f = OpenOptions::new().write(true).open(&path)?;
+    f.set_len(good_end)?;
+    f.sync_all()?;
+    // The index must not outlive the bytes it describes.
+    truncate_offsets(datadir, kept)?;
+    Ok(Some(TailRepair {
+        kept,
+        cut_at_height: kept,
+        bytes_dropped: total - good_end,
+    }))
 }
 
 fn read_offsets_prefix(datadir: &Path, keep: usize) -> Option<Vec<u64>> {

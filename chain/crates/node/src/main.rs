@@ -8,7 +8,7 @@ use std::thread;
 use std::sync::OnceLock;
 use std::collections::HashMap;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
@@ -869,12 +869,48 @@ fn start(
     // SEEDED FROM THE STARTUP REPLAY, not from a second pass: the reorg ring
     // must be warm before the first headers message arrives, or a node that
     // boots already at the tip rebuilds from genesis for every shallow fork.
-    let (chain, reorg_prefixes) = storage::load_chain_with_prefixes(
+    let (chain, reorg_prefixes) = match storage::load_chain_with_prefixes(
         datadir,
         params.clone(),
         p2p::SNAP_INTERVAL,
         p2p::SNAP_RING,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(first) => {
+            // The stored chain did not validate. Before giving up, check for the
+            // one shape that is both self-inflicted and trivially repairable: a
+            // tail that does not link, which an older build could leave behind
+            // after a reorg. Cutting at the gap costs a few minutes of re-sync;
+            // refusing to start costs the operator their evening.
+            match storage::repair_unlinked_tail(datadir) {
+                Ok(Some(r)) => {
+                    println!(
+                        "[storage] blocks.jsonl was not a chain — block {} does not link to its \
+                         parent. Cut at height {} ({} bytes dropped); the missing tail will \
+                         re-sync from peers.",
+                        r.cut_at_height, r.kept, r.bytes_dropped
+                    );
+                    storage::load_chain_with_prefixes(
+                        datadir,
+                        params.clone(),
+                        p2p::SNAP_INTERVAL,
+                        p2p::SNAP_RING,
+                    )
+                    .with_context(|| {
+                        format!("stored chain still invalid after repairing the tail ({first})")
+                    })?
+                }
+                // The file IS a chain, so the failure is something else entirely
+                // (a consensus rule, a corrupt record). Report the original error
+                // rather than inventing a repair for it.
+                Ok(None) => return Err(first),
+                Err(e) => {
+                    println!("[storage] could not inspect blocks.jsonl for an unlinked tail: {e}");
+                    return Err(first);
+                }
+            }
+        }
+    };
     let mempool = storage::load_mempool(datadir)?;
     match chain.height() {
         Some(h) => println!(
