@@ -450,12 +450,38 @@ const COMMIT_LEN: usize = 4 + 64;
 /// Two tags would let one proof name two different BLOCK headers and claim
 /// whichever one happened to win, so a second occurrence is a rejection, not a
 /// "first wins".
+/// The pre-112,000 rule, kept ONLY so a block below the fix height validates
+/// exactly as it did when it was mined.
+///
+/// In practice that set is empty — no Kaspa-parented block was ever accepted,
+/// because this is the function that made all of them impossible — but a
+/// consensus rule that changes at a height must still be able to answer for
+/// the heights below it.
+pub fn find_block_commitment_legacy_utf8(payload: &[u8]) -> Option<[u8; 32]> {
+    // THE BUG. The payload arrives inside a protobuf `string`, which led to the
+    // conclusion that the whole payload must be UTF-8. Only the trailing EXTRA
+    // DATA is that string; Kaspa builds the full payload around it as binary —
+    // blue score (8 bytes LE), subsidy (8), script version (2), script length
+    // (1), then the payout script, and a P2PK script's final byte is `0xAC`,
+    // which is not valid UTF-8 by itself. So this returned None for every real
+    // coinbase and the lane could not mine at all.
+    core::str::from_utf8(payload).ok()?;
+    find_block_commitment(payload)
+}
+
 pub fn find_block_commitment(payload: &[u8]) -> Option<[u8; 32]> {
-    // The payload reached us through a protobuf string, so anything that is not
-    // UTF-8 did not come from a conforming miner and is refused rather than
-    // scanned byte-wise.
-    let text = core::str::from_utf8(payload).ok()?;
-    let bytes = text.as_bytes();
+    // SEARCHED AS BYTES. The tag and the 64 hex characters after it are ASCII,
+    // so they are found the same way whatever surrounds them, and the binary
+    // coinbase header in front of the extra data is simply skipped over rather
+    // than disqualifying the payload.
+    //
+    // The "exactly once" rule still counts TAG occurrences, not well-formed
+    // commitments. A stray `BLK1` that is not followed by 64 hex names no
+    // block and could safely be ignored, but counting it keeps this rule
+    // identical to the one reviewed for soundness, and the cost of the
+    // conservative reading falls only on a miner who put the four bytes in
+    // their own payout script.
+    let bytes = payload;
 
     let mut found: Option<usize> = None;
     let mut i = 0usize;
@@ -797,13 +823,85 @@ mod tests {
         assert_eq!(find_block_commitment(format!("{a}xx{a}").as_bytes()), None);
     }
 
-    #[test]
-    fn commitment_rejects_non_utf8_truncated_and_non_hex() {
-        // Came through a protobuf3 string; non-UTF-8 is not from a conforming miner.
-        let mut raw = format_block_commitment(&H).into_bytes();
-        raw.insert(0, 0xff);
-        assert_eq!(find_block_commitment(&raw), None, "non-UTF-8 must be refused");
+    /// A payload shaped like one kaspad actually builds: binary coinbase
+    /// header, binary payout script, then the UTF-8 extra data.
+    ///
+    /// The layout is fixed by Kaspa consensus, so this is not a guess — blue
+    /// score (8 LE), subsidy (8 LE), script version (2 LE), script length (1),
+    /// the script, then the extra data.
+    fn realistic_payload(extra: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&111_137u64.to_le_bytes()); // blue score
+        v.extend_from_slice(&500_000_000u64.to_le_bytes()); // subsidy
+        v.extend_from_slice(&0u16.to_le_bytes()); // script version
+        let mut script = vec![0x20u8]; // P2PK: push 32
+        script.extend_from_slice(&[0x9f; 32]); // the payout pubkey
+        script.push(0xac); // OP_CHECKSIG — not valid UTF-8 on its own
+        v.push(script.len() as u8);
+        v.extend_from_slice(&script);
+        v.extend_from_slice(extra.as_bytes());
+        v
+    }
 
+    /// THE REGRESSION TEST. A real Kaspa coinbase payload must yield its
+    /// commitment.
+    ///
+    /// Every test here used to hand `find_block_commitment` an ASCII-only
+    /// payload, so the `from_utf8` over the whole thing never failed and the
+    /// suite stayed green while the lane could not mine a single block. One of
+    /// them went further and asserted the broken behaviour as a requirement.
+    /// The first genuine submissions, at heights 111,137 and 111,141, were both
+    /// refused with "no BLK1 commitment in the kaspa coinbase payload".
+    #[test]
+    fn commitment_is_found_in_a_real_binary_coinbase_payload() {
+        let payload = realistic_payload(&format!(
+            "kaspad-0.12.17/{}",
+            format_block_commitment(&H)
+        ));
+
+        assert!(
+            core::str::from_utf8(&payload).is_err(),
+            "the fixture must NOT be valid UTF-8, or it cannot show the bug"
+        );
+        assert_eq!(
+            find_block_commitment(&payload),
+            Some(H),
+            "a real coinbase payload is binary in front of the extra data, so \
+             the commitment has to be found in the bytes"
+        );
+
+        // And the rule in force below the fix height refuses it — which is
+        // exactly why the lane produced nothing.
+        assert_eq!(
+            find_block_commitment_legacy_utf8(&payload),
+            None,
+            "the pre-fix rule must still reject it, or the height gate is moot"
+        );
+    }
+
+    /// Alongside another chain's commitment, which is the whole reason the tag
+    /// is position-free — and still binary in front of both.
+    #[test]
+    fn commitment_coexists_with_zkas_in_a_binary_payload() {
+        let payload = realistic_payload(&format!(
+            "ZKM1{}{}",
+            "ab".repeat(32),
+            format_block_commitment(&H)
+        ));
+        assert_eq!(find_block_commitment(&payload), Some(H));
+    }
+
+    /// Two tags are still ambiguous when the payload is binary.
+    #[test]
+    fn two_tags_in_a_binary_payload_are_rejected() {
+        let one = format_block_commitment(&H);
+        let two = format_block_commitment(&[0x11u8; 32]);
+        let payload = realistic_payload(&format!("{one}{two}"));
+        assert_eq!(find_block_commitment(&payload), None);
+    }
+
+    #[test]
+    fn commitment_rejects_truncated_and_non_hex() {
         let s = format_block_commitment(&H);
         assert_eq!(
             find_block_commitment(&s.as_bytes()[..s.len() - 1]),

@@ -103,6 +103,29 @@ pub struct ChainParams {
     /// and clawback rules.
     pub kaspa_aux_activation_height: u64,
 
+    /// Height at which the Kaspa coinbase commitment is searched as BYTES
+    /// rather than requiring the whole payload to be valid UTF-8.
+    ///
+    /// THE LANE COULD NOT PRODUCE A BLOCK WITHOUT THIS. `find_block_commitment`
+    /// ran `from_utf8` over the entire coinbase payload and gave up if it
+    /// failed — but a real Kaspa coinbase payload opens with blue score (8
+    /// bytes LE), subsidy (8), script version (2), script length (1) and then
+    /// the payout script, and a P2PK script ends in `0xAC`, which is not valid
+    /// UTF-8 on its own. Only the trailing extra data is a protobuf string and
+    /// therefore guaranteed text; the bytes in front of it never are. So every
+    /// genuine submission was refused with "no BLK1 commitment in the kaspa
+    /// coinbase payload", which is what the first real ones at heights 111,137
+    /// and 111,141 hit.
+    ///
+    /// The unit tests did not catch it because they fed the function ASCII-only
+    /// payloads — and one of them asserted the broken behaviour outright.
+    ///
+    /// A RELAXATION, so it needs a flag day: it accepts proofs an unpatched
+    /// node rejects, and a Kaspa-parented block before everyone has upgraded
+    /// splits the chain. Nothing is rewritten below this height, because no
+    /// Kaspa-parented block has ever been accepted by any node.
+    pub kaspa_commitment_fix_height: u64,
+
     /// Hard-coded (height, header hash) pairs that a chain MUST match.
     ///
     /// A syncing node has no way to tell a short side branch from the real
@@ -269,6 +292,9 @@ impl ChainParams {
             // nonce; Kaspa's is per job and wired into silicon), so this lane is
             // the only way that hashrate can secure BLOCK.
             kaspa_aux_activation_height: 111_111,
+            // ~3,750 blocks ahead of the tip when 1.1.6 was cut (111,250),
+            // which is about a day at the rate the chain is actually running.
+            kaspa_commitment_fix_height: 115_000,
             checkpoints: MAINNET_CHECKPOINTS,
         }
     }
@@ -295,6 +321,7 @@ impl ChainParams {
             // Active from genesis on regtest: the gate is a mainnet rollout
             // concern, and a test that cannot reach the lane cannot cover it.
             kaspa_aux_activation_height: 0,
+            kaspa_commitment_fix_height: 0,
             // A regtest chain is mined fresh in every test, so a mainnet hash at
             // height 53,000 would reject it. Tests that want the rule set their
             // own.

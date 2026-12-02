@@ -841,7 +841,18 @@ impl Chain {
                 ));
             }
 
-            let committed = kaspa::find_block_commitment(&cb.payload).ok_or_else(|| {
+            // From `kaspa_commitment_fix_height`, the tag is searched as bytes.
+            // Before it, the whole payload had to be valid UTF-8 — which a real
+            // Kaspa coinbase payload never is, so no proof could pass. Kept as a
+            // height gate rather than an unconditional fix because it ACCEPTS
+            // what older nodes reject.
+            let height = self.blocks.len() as u64;
+            let committed = if height >= self.params.kaspa_commitment_fix_height {
+                kaspa::find_block_commitment(&cb.payload)
+            } else {
+                kaspa::find_block_commitment_legacy_utf8(&cb.payload)
+            }
+            .ok_or_else(|| {
                 bad("no BLK1 commitment in the kaspa coinbase payload, or it appears more than once")
             })?;
             if committed != header.hash() {
