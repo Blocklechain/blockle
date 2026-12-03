@@ -1,6 +1,14 @@
 // Curated, vetted trusted-dApp directory — the server-maintained seed that powers the in-app
-// browser homepage (#129). Only well-known, audited, non-custodial protocols are featured here so
-// the directory is a SAFE default pairing with the mandatory connect-time security screening (#127).
+// browser homepage (#129). Third-party entries are well-known, audited, non-custodial protocols
+// only, so the directory is a SAFE default pairing with the mandatory connect-time security
+// screening (#127).
+//
+// FIRST-PARTY ENTRIES ARE HELD TO THE SAME CUSTODY RULE, NOT THE SAME TRACK RECORD. A Blockle
+// property may be listed before it is old enough or large enough to be "well known" — but only if
+// it is non-custodial in the same sense the rest of this list is. It does not get a higher
+// `popularity` for being ours: ranking above an audited protocol on the strength of ownership is
+// how a curated directory becomes an advert, and the whole value of this list to a user is that
+// it is not one.
 //
 // Each entry:
 //   id         stable slug (the key the open-counter increments; the GET handler only accepts
@@ -26,6 +34,11 @@ export const CURATED_DAPPS = [
   { id: 'orca',        name: 'Orca',        url: 'https://www.orca.so',       chains: ['solana'],            icon: '🐋', popularity: 82 },
   { id: 'stonfi',      name: 'STON.fi',     url: 'https://app.ston.fi',       chains: ['ton'],               icon: '💎', popularity: 78 },
   { id: 'sunswap',     name: 'SunSwap',     url: 'https://sun.io',            chains: ['tron'],              icon: '☀️', popularity: 76 },
+  // First-party. Non-custodial on the same terms as the rest of this list: the upload fee and
+  // subscriptions go to a receive-only treasury, tips go wallet-to-wallet and never touch an
+  // address song.money controls, and a listener needs no wallet at all. Ranked below every
+  // audited protocol above it on purpose — see the note at the top of this file.
+  { id: 'songmoney',   name: 'song.money',  url: 'https://song.money',        chains: ['solana'],            icon: '🎧', popularity: 74 },
 ];
 
 // Fast lookup used by the /open handler to reject ids that aren't in the vetted set.
