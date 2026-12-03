@@ -2817,7 +2817,7 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <span class="spacer"></span>
 <a class="btn btn-ghost" href="https://exchange.blockle.org">Exchange</a>
 <a class="btn btn-ghost" id="nav-auth" href="/account/login">Sign in</a>
-<a class="btn btn-primary" href="/wallet">Open Web Wallet</a>
+<a class="btn btn-ghost" href="https://apps.apple.com/us/app/blockle-wallet/id6831456576">iOS app</a><a class="btn btn-primary" href="/wallet">Open Web Wallet</a>
 </div></header>
 <!-- BEGIN AADS AD UNIT 2458805 -->
 <div id="aads-home-top" class="aads" style="width: 100%;margin: 14px auto;position: relative; z-index: 99998;">
@@ -2833,7 +2833,8 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <p class="sub">A post-quantum multichain wallet, a non-custodial exchange, and pro trading bots with an AI that trades on your command &mdash; without ever holding your coins.</p>
 <div class="hero-cta">
 <a class="btn btn-primary" href="/wallet" style="padding:13px 20px;font-size:15px">Open the Web Wallet &rarr;</a>
-<a class="btn" href="#download" style="background:transparent;border:1px solid var(--line)">Get the apps</a>
+<a class="btn btn-appstore" href="https://apps.apple.com/us/app/blockle-wallet/id6831456576"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.4 12.9c0-2.3 1.9-3.4 2-3.5-1.1-1.6-2.8-1.8-3.4-1.8-1.4-.1-2.8.9-3.5.9s-1.8-.8-3-.8c-1.5 0-3 .9-3.8 2.3-1.6 2.8-.4 7 1.2 9.3.8 1.1 1.7 2.4 2.9 2.3 1.2 0 1.6-.8 3-.8s1.8.8 3 .7c1.2 0 2-1.1 2.8-2.2.9-1.3 1.2-2.5 1.2-2.6-.1 0-2.3-.9-2.1-3.5zM14.2 6c.6-.8 1.1-1.9 1-3-.9 0-2 .6-2.7 1.4-.6.7-1.1 1.8-.9 2.9 1 .1 2-.5 2.6-1.3z"/></svg><span class="asb"><span class="asb-s">Download on the</span><span class="asb-b">App Store</span></span></a>
+<a class="btn" href="#download" style="background:transparent;border:1px solid var(--line)">All platforms</a>
 <span class="pill" style="border-color:var(--accent);color:var(--accent)">New &middot; runs in your browser &middot; no install</span>
 </div>
 <form class="hero-auth" id="hero-signup" autocomplete="on">
@@ -2967,6 +2968,7 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <div class="shead"><h2>Get Blockle.</h2><p>Install on any device. Create a wallet in seconds, or import your seed. You hold the keys from the first second.</p></div>
 <div class="dl">
 <a class="dli" href="/wallet" style="border-color:var(--accent)"><span class="plat">Web &middot; instant</span><span class="meta">runs in your browser &middot; no install</span><span class="go">Open &rarr;</span></a>
+<a class="dli" href="https://apps.apple.com/us/app/blockle-wallet/id6831456576" style="border-color:var(--accent)"><span class="plat">iPhone &middot; iPad</span><span class="meta">App Store &middot; free</span><span class="go">Get &rarr;</span></a>
 <a class="dli" href="/releases/latest/download/BlockleWallet-android.apk"><span class="plat">Android</span><span class="meta">APK &middot; sideload</span><span class="go">Download &uarr;</span></a>
 <a class="dli" href="/releases/latest/download/BlockleWallet-extension.zip"><span class="plat">Browser</span><span class="meta">Chrome &middot; Edge &middot; Brave</span><span class="go">Download &uarr;</span></a>
 <a class="dli" href="/releases/latest/download/BlockleWallet-macos-arm64.zip"><span class="plat">macOS</span><span class="meta">Apple Silicon</span><span class="go">Download &uarr;</span></a>
@@ -2981,7 +2983,7 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <!-- END AADS AD UNIT 2458805 -->
 <footer><div class="wrap"><div class="foot">
 <div><a class="brand" href="/"><img class="mark" src="/logo-mark.png" alt="">Blockle</a><div class="reg">Operated by <a href="https://mblsportal.sos.mn.gov/Business/SearchDetails?filingGuid=18a41d23-5873-e911-9173-00155d01b32c">ALienbeing LLC</a>, a Minnesota LLC in good standing.</div><p class="legal">Blockle is self-custody software: you control your keys and funds, and are responsible for securing your seed phrase &mdash; lost keys cannot be recovered by anyone. Nothing here is investment advice; digital assets are volatile and can lose value.</p></div>
-<div class="fcol"><span class="h">Product</span><a href="/wallet">Wallet</a><a href="/copilot">Alien</a><a href="#download">Download</a><a href="https://exchange.blockle.org">Exchange</a><a href="/account/login">Sign in</a></div>
+<div class="fcol"><span class="h">Product</span><a href="/wallet">Wallet</a><a href="https://apps.apple.com/us/app/blockle-wallet/id6831456576">iOS app</a><a href="/copilot">Alien</a><a href="#download">Download</a><a href="https://exchange.blockle.org">Exchange</a><a href="/account/login">Sign in</a></div>
 <div class="fcol"><span class="h">Network</span><a href="/explorer">Explorer</a><a href="/dex">DEX</a><a href="/bridge">Bridge</a><a href="/faucet">Faucet</a><a href="/markets">Markets</a><a href="/network">Mining</a><a href="/pools">Pool directory</a></div>
 <div class="fcol"><span class="h">More</span><a href="/tokenomics">Tokenomics</a><a href="/roadmap">Roadmap</a><a href="/stats">Network stats</a><a href="/guide">Guide</a><a href="/status">Status</a><a href="https://github.com/blocklechain/blockle">GitHub</a><a href="https://discord.gg/tx4MfyD9Vu">Discord</a></div>
 </div></div></footer>
