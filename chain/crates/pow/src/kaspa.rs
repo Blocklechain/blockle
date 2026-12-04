@@ -205,11 +205,27 @@ impl KaspaHeader {
     /// (`Uint256::from_le_bytes`), and reading it big-endian silently inverts
     /// the difficulty comparison.
     pub fn pow_hash(&self) -> [u8; 32] {
-        let pre = self.pre_pow_hash();
-        let matrix = Matrix::generate(&pre);
-        let first = pow_cshake(&pre, self.timestamp, self.nonce);
-        matrix.heavy_hash(&first)
+        pow_from_pre(&self.pre_pow_hash(), self.timestamp, self.nonce)
     }
+}
+
+/// kHeavyHash from the three values a MINER actually holds.
+///
+/// A stratum job carries `pre_pow_hash` (as four little-endian u64 words) and a
+/// timestamp; the miner supplies the nonce. It never sees a header. So this is
+/// the real shape of the function, and `pow_hash` is the convenience wrapper —
+/// not the other way round.
+///
+/// Exposing it matters for more than tidiness: without it, anything verifying
+/// the wire format has to rebuild a `KaspaHeader` to reach the hash, which
+/// means it can only compare the header against itself. With it, a client can
+/// be written from the wire bytes alone — which is the only way to catch a word
+/// order or endianness mistake, the failure where the miner hashes happily,
+/// reports a sane hashrate, and never finds anything.
+pub fn pow_from_pre(pre: &[u8; 32], timestamp: u64, nonce: u64) -> [u8; 32] {
+    let matrix = Matrix::generate(pre);
+    let first = pow_cshake(pre, timestamp, nonce);
+    matrix.heavy_hash(&first)
 }
 
 /// cSHAKE256(N = "", S = "ProofOfWorkHash") over the 80-byte work order:
