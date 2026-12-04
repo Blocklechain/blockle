@@ -40,6 +40,8 @@ import { dirname, join } from "node:path";
 
 import { format } from "./amount";
 import { ASSETS, custodyIds } from "./assets";
+import { BlockAddressPool } from "./blockaddresspool";
+import type { AddressPool } from "./blockchain";
 import { pinAndVerify } from "./ipv4";
 import { Ledger } from "./ledger";
 import { Status, formatReport, reconcile, type HoldingsSource } from "./reconcile";
@@ -162,6 +164,41 @@ export async function runOnce(
 	ledger: Ledger,
 	cfg: JobConfig,
 	log: (s: string) => void = console.log,
+	/*
+	 * BLOCK'S ADDRESS POOL, READ-ONLY — AND WITHOUT IT THIS JOB CANNOT VERIFY
+	 * THE ONE ASSET THE VENUE ACTUALLY HOLDS.
+	 *
+	 * BLOCK has no wallet on the node and no fixed custody address; the adapter
+	 * learns which addresses are the venue's by being told. `nodeAdapters`
+	 * accepts a `blockPool` and its doc comment claimed that omitting it — "as
+	 * in the reconciler, which only reads" — still left BLOCK "able to report
+	 * balances and unable to issue addresses".
+	 *
+	 * That is wrong, and it is the bug. The pool supplies BOTH the address list
+	 * to sum over AND the ability to issue. Drop it and there is no list, so
+	 * every pass reported:
+	 *
+	 *   [UNAVAILABLE] BLOCK: no BLOCK custody addresses are configured, so
+	 *   there is no balance to report.
+	 *
+	 * On 2026-12-04 that was every single pass, against 7.09012345 BLOCK of
+	 * real customer liability — the only asset with a non-zero balance was the
+	 * only one reconciliation could not check, while the job exited non-zero
+	 * and looked like a transient custody outage.
+	 *
+	 * THIS IS THE THIRD TIME this argument has been dropped. `nodeAdapters`
+	 * once took a `blockPool` and used it for nothing; then the deposit watcher
+	 * omitted it and a real 2.1 BLOCK deposit sat confirmed on-chain,
+	 * uncredited, while the watcher logged a clean pass. Its source comment
+	 * predicted this one: "the same bug as `nodeAdapters` dropping the pool
+	 * argument, one process over."
+	 *
+	 * So it is a REQUIRED parameter of the holdings path now rather than an
+	 * optional courtesy, and `take` is severed exactly as the watcher severs
+	 * it: this job has no business issuing an address, and the capability it
+	 * genuinely needs (enumerate) is not the one it must not have (issue).
+	 */
+	blockPool?: AddressPool,
 ): Promise<JobResult> {
 	/*
 	 * WHICH SOURCE OF TRUTH, chosen explicitly where it is set.
@@ -178,9 +215,9 @@ export async function runOnce(
 	 * So RECONCILE_SOURCE selects it, and when unset the old derivation stands.
 	 */
 	const source: HoldingsSource =
-		cfg.source === "bitgo" ? bitgoAndNodes(log)
+		cfg.source === "bitgo" ? bitgoAndNodes(log, blockPool)
 		: cfg.source === "declared" ? testnetTreasury(cfg.testnetTreasuryFile)
-		: cfg.mainnetEnabled ? bitgoAndNodes(log)
+		: cfg.mainnetEnabled ? bitgoAndNodes(log, blockPool)
 		: testnetTreasury(cfg.testnetTreasuryFile);
 	// ANY source that is not the declared file is a real custodian — including
 	// the composite, whose name now lists both. Comparing against "bitgo"
@@ -250,11 +287,27 @@ export async function runOnce(
  * custodyrouting.ts; an asset with no custodian is reported UNKNOWN, never
  * zero.
  */
-function bitgoAndNodes(log: (s: string) => void): HoldingsSource {
+function bitgoAndNodes(
+	log: (s: string) => void,
+	blockPool?: AddressPool,
+): HoldingsSource {
 	// eslint-disable-next-line @typescript-eslint/no-var-requires
 	const routing = require("./custodyrouting") as typeof import("./custodyrouting");
+	if (blockPool === undefined) {
+		/*
+		 * SAID OUT LOUD rather than silently degraded. Reaching here means
+		 * BLOCK will report UNAVAILABLE for want of an address list, which is
+		 * indistinguishable in the report from a custody outage. A caller that
+		 * has a database handle has no excuse for omitting it.
+		 */
+		log(
+			"  note: no BLOCK address pool was supplied, so BLOCK holdings " +
+				"cannot be read (this is a wiring bug, not a custody outage)",
+		);
+	}
 	const nodes = routing.nodeAdapters({
 		env: process.env,
+		...(blockPool === undefined ? {} : { blockPool }),
 		onSkip: (symbol, why) => {
 			// Logged, not silent: "this coin has no node" is the normal state of
 			// a planned listing, and it is also exactly what a misconfiguration
@@ -359,6 +412,28 @@ export async function main(): Promise<void> {
 		return held !== 0n || ledger.liabilities(a) !== 0n;
 	});
 
+	/*
+	 * THE POOL, READ-ONLY, FROM THE HANDLE WE ALREADY HAVE.
+	 *
+	 * `db` is opened `readonly: true` above, so `take` could not write even if
+	 * it were reachable — but it is severed anyway, for the same reason the
+	 * deposit watcher severs it: the component deciding whether the venue is
+	 * solvent must not also be able to hand out the addresses it is counting.
+	 * Two independent barriers, one at the handle and one at the interface.
+	 */
+	const pool = new BlockAddressPool(db);
+	const readOnlyPool: AddressPool = {
+		allAddresses: () => pool.allAddresses(),
+		issuedAddresses: () => pool.issuedAddresses(),
+		status: () => pool.status(),
+		take: () => {
+			throw new Error(
+				"the reconciler must not issue addresses: it judges solvency, " +
+					"and issuing is the API's job",
+			);
+		},
+	};
+
 	const res = await runOnce(ledger, {
 		haltFile: process.env.HALT_FILE ?? "/run/blockle/exchange-halts.json",
 		assets,
@@ -366,7 +441,7 @@ export async function main(): Promise<void> {
 		testnetTreasuryFile:
 			process.env.TESTNET_TREASURY ?? "/etc/blockle/testnet-treasury.json",
 		...(sourceFromEnv() === undefined ? {} : { source: sourceFromEnv()! }),
-	});
+	}, console.log, readOnlyPool);
 
 	/*
 	 * HEARTBEAT FIRST, BEFORE THE EXIT CODE.
