@@ -449,6 +449,11 @@ struct Stats {
     refresh_failures: u64,
     /// Blocks submitted and accepted, per chain name.
     blocks: HashMap<String, u64>,
+    /// How many rejections have been logged in detail, so a rejecting ASIC
+    /// cannot fill the journal.
+    reject_logs: u32,
+    /// Same cap, for the raw-params log at the submit site.
+    submit_logs: u32,
     /// The most recent accepted blocks, newest first, CAPPED at FOUND_CAP.
     ///
     /// Bounded because this lives in a process that is expected to run for
@@ -460,6 +465,11 @@ struct Stats {
 /// How many recent finds to keep. Enough to fill a page section; small enough
 /// that the mutex is never held long while it is serialised.
 const FOUND_CAP: usize = 25;
+
+/// Detailed reject lines to emit per process lifetime. Twelve is enough to see
+/// whether the ratio is constant — which tells a convention mismatch apart from
+/// a miner that is simply unlucky.
+const REJECT_LOG_CAP: u32 = 12;
 
 impl Stats {
     /// Record a find, newest first, dropping the oldest past `FOUND_CAP`.
@@ -1086,6 +1096,30 @@ impl Pool {
                     let reply = match self.handle_submit(job_id, nonce_raw, &worker) {
                         Ok(()) => json!({ "id": req_id, "result": true, "error": null }),
                         Err((code, text)) => {
+                            /*
+                             * THE SUBMIT AS IT ARRIVED, for the first few
+                             * rejections only.
+                             *
+                             * This reads params[1] and params[2] and nothing
+                             * else, so a miner rolling its own timestamp in
+                             * params[3] is silently ignored and every share it
+                             * sends then hashes to something the pool did not
+                             * expect — the exact symptom of 111 rejections with
+                             * no further detail. Whether that is happening is
+                             * decided by looking at what the miner actually
+                             * sent, so it is printed rather than assumed.
+                             */
+                            let mut sh = self.shared.lock().unwrap();
+                            if sh.stats.submit_logs < REJECT_LOG_CAP {
+                                sh.stats.submit_logs += 1;
+                                let n = params.as_array().map(|a| a.len()).unwrap_or(0);
+                                println!(
+                                    "[triopool] reject detail {}/{}: {} param(s) = {} \
+                                     (only [1]=job and [2]=nonce are read)",
+                                    sh.stats.submit_logs, REJECT_LOG_CAP, n, params
+                                );
+                            }
+                            drop(sh);
                             json!({ "id": req_id, "result": false, "error": [code, text, null] })
                         }
                     };
@@ -1146,7 +1180,44 @@ impl Pool {
         // `hash_beats_target` — `hash_meets_target` derives its target from
         // `bits`, and a zero `bits` rejects every hash.
         if !trio::hash_beats_target(&pow, job.share_target) {
-            self.shared.lock().unwrap().stats.rejected += 1;
+            /*
+             * DIAGNOSTIC, ADDED AFTER A REAL ASIC WAS REJECTED 111/111.
+             *
+             * A pool that answers "low difficulty share" and logs nothing
+             * cannot be debugged from the outside: the miner believes it met
+             * the difficulty the pool advertised, the pool disagrees, and
+             * neither says by how much. The RATIO is the whole diagnosis —
+             * a clean power of two points at a nonce or header-word byte
+             * order, and a factor like 1e9 or 2^32 points at the two sides
+             * using different difficulty conventions, which is the common
+             * failure between a kaspa-stratum ASIC and a bespoke pool.
+             *
+             * Logged for the first few only. A rejecting ASIC produces these
+             * at hundreds per second, and filling the journal is its own
+             * outage.
+             */
+            let mut sh = self.shared.lock().unwrap();
+            sh.stats.rejected += 1;
+            if sh.stats.reject_logs < REJECT_LOG_CAP {
+                sh.stats.reject_logs += 1;
+                let achieved = trio::target_to_difficulty(U256::from_little_endian(&pow));
+                let asked = trio::target_to_difficulty(job.share_target);
+                let ratio = if achieved > 0.0 { asked / achieved } else { f64::INFINITY };
+                println!(
+                    "[triopool] reject {}/{} job {} lane {}: achieved difficulty {:.6}, \
+                     pool asked {:.6} (asked/achieved = {:.3e}). nonce {:#018x} ts {}",
+                    sh.stats.reject_logs,
+                    REJECT_LOG_CAP,
+                    job.id,
+                    job.key.lane,
+                    achieved,
+                    asked,
+                    ratio,
+                    nonce,
+                    job.timestamp
+                );
+            }
+            drop(sh);
             return Err((23, "low difficulty share".into()));
         }
         self.shared.lock().unwrap().stats.shares += 1;
