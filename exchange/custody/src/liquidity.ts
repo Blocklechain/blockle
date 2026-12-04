@@ -360,6 +360,8 @@ export interface PublicLiquidity {
 		available: string;
 		open: boolean;
 		note?: string;
+		/** Present and true only when the chain can take a deposit but not pay one out. */
+		depositOnly?: boolean;
 	}[];
 	readonly maxSingleWithdrawal: string;
 	readonly updatedAt: string;
@@ -379,6 +381,17 @@ export function publish(
 			available: format(n.available, liq.decimals),
 			open: n.open,
 			...(n.closedReason !== undefined ? { note: n.closedReason } : {}),
+			/*
+			 * DEPOSITS OPEN WHILE WITHDRAWALS ARE CLOSED is a state the client
+			 * cannot infer from `open` — which governs paying OUT — so it has
+			 * to travel. Without it the deposit screen can only guess, and the
+			 * safe guess ("closed means closed") hides the one action a
+			 * customer can actually take on an unfunded asset.
+			 *
+			 * Emitted only when true, so the shape every existing client parses
+			 * is unchanged for every asset that is simply open or simply shut.
+			 */
+			...(n.depositOnly ? { depositOnly: true } : {}),
 		})),
 		maxSingleWithdrawal: format(liq.maxSingleWithdrawal, liq.decimals),
 		updatedAt: new Date(now()).toISOString(),

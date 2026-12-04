@@ -1571,6 +1571,14 @@ export function start(): void {
 
 	const commitments = db !== undefined ? commitmentsFrom(db) : { committedByNetwork: () => new Map<string, bigint>() };
 
+	/*
+	 * The deposit rail for the UNAUTHENTICATED read path, off the read-only
+	 * handle. Same evidence as the authenticated one, same cache; separate
+	 * object only because it reads through a different (read-only) connection,
+	 * which is the whole point of that handle existing.
+	 */
+	const publicRail = railFromEvidence(evidenceFromDb(db));
+
 	// THE VENUE NEEDS A SEPARATE, WRITABLE HANDLE.
 	//
 	// The public read path above is deliberately read-only so a bug there
@@ -2577,7 +2585,20 @@ export function start(): void {
 					const halts = haltsFrom();
 					json(res, 200, {
 						assets: LISTED.filter((a) => ASSETS[a] !== undefined).map((a) =>
-							publish(assetLiquidity(ledger!, a, commitments, halts), fmt),
+							/*
+							 * THE RAIL BELONGS HERE TOO. This is the unauthenticated
+							 * route — the one a prospective customer reads before
+							 * they have an account — so it is the FIRST place that
+							 * should say "deposits are open" rather than the last.
+							 * It was built before the rail existed and defaulted to
+							 * NO_DEPOSITS, which made every unfunded asset read
+							 * "not available yet" on the public page while the
+							 * authenticated view said deposits were open.
+							 */
+							publish(
+								assetLiquidity(ledger!, a, commitments, halts, publicRail),
+								fmt,
+							),
 						),
 					});
 					return;
