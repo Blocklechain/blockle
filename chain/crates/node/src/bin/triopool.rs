@@ -1,56 +1,56 @@
-//! `blockle-triopool` — merge-mining stratum pool for one parent lane.
+//! `blockle-triopool` — ONE stratum endpoint, three coins.
 //!
 //! ──────────────────────────────────────────────────────────────────────────────
-//! ONE PROCESS IS ONE LANE
+//! HOW THREE COINS COME OUT OF ONE PORT
 //! ──────────────────────────────────────────────────────────────────────────────
-//! A lane is (one Kaspa-family parent) + (BLOCK). Run it twice for the trio:
+//! A solved kHeavyHash header belongs to exactly ONE parent chain: the proof
+//! covers `pre_pow_hash`, which commits to the parent set and the merkle root,
+//! and those differ between Kaspa and ZKas. So no single share can win both.
+//!
+//! But stratum never needs to know that. A miner is handed a `pre_pow_hash` and
+//! a timestamp, grinds a nonce, and submits it against a job id. It does not
+//! know or care which chain the job came from — the POOL knows, because the job
+//! id resolves to a job that carries its parent. One endpoint can therefore
+//! serve both parents transparently, alternating jobs, with no protocol
+//! extension and nothing special asked of the miner's firmware.
+//!
+//! That gives the arrangement its real shape, which is better than a 1/3 split:
 //!
 //! ```text
-//!   --parent-ws 127.0.0.1:18110 --parent-prefix kaspa --listen 0.0.0.0:3350
-//!   --parent-ws 127.0.0.1:18210 --parent-prefix zkas  --listen 0.0.0.0:3351
+//!   BLOCK   100% of your hashrate — merge-mined on EVERY job, either parent
+//!   KAS      50% — alternating jobs
+//!   ZKAS     50% — alternating jobs
 //! ```
 //!
-//! Separate processes rather than threads in one, because a lane is
-//! independently failable: a ZKas resync must not stop KAS mining, and systemd
-//! restarting one must not drop the other's miners.
+//! BLOCK is not competing with the parents for hashrate. It rides along on both
+//! of them, because BLOCK accepts a Kaspa-FAMILY block as its proof of work and
+//! `check_auxpow`'s kaspa arm binds to no particular network.
 //!
-//! One solved header cannot win both parents — the PoW covers `pre_pow_hash`,
-//! which commits to the parent set and the merkle root, and those differ per
-//! chain. Each lane's share is worth its own parent plus BLOCK. See
-//! `blockle_node::trio` for the reasoning.
+//! A miner that names only one parent gets all its work on that parent, plus
+//! BLOCK.
+//!
+//! ──────────────────────────────────────────────────────────────────────────────
+//! THE USERNAME IS THE CONFIGURATION
+//! ──────────────────────────────────────────────────────────────────────────────
+//!     kaspa:<kaspa address>block:<block address>zkas:<zkas address>
+//!
+//! Every segment is prefix-tagged, so ORDER DOES NOT MATTER and no separator is
+//! required — which is what makes this safe in a field plenty of ASIC firmware
+//! mangles. `+` between segments and a trailing `.worker` are both accepted and
+//! ignored. Supply only the chains you want paid.
 //!
 //! ──────────────────────────────────────────────────────────────────────────────
 //! THREE THRESHOLDS, ONE HASH
 //! ──────────────────────────────────────────────────────────────────────────────
-//! Every submitted nonce is checked against three targets, and they are not
-//! interchangeable:
-//!
 //!   SHARE   what the miner was told to beat. Accounting and hashrate only.
-//!   PARENT  the Kaspa/ZKas header's own bits -> submit the parent block.
-//!   BLOCK   the aux work's bits -> submit the auxpow.
+//!   PARENT  that job's parent bits -> submit the Kaspa/ZKas block.
+//!   BLOCK   the aux work's bits    -> submit the auxpow.
 //!
 //! The share target MUST be the easiest of the three. A miner only reports
 //! hashes that beat the share target, so a share target harder than BLOCK's
 //! would silently discard BLOCK blocks the hardware actually found — a pool
-//! that mines correctly and loses money, with no error anywhere. The share
-//! target is therefore derived by shifting the EASIER of the two real targets
-//! further easy, never by picking a number.
-//!
-//! ──────────────────────────────────────────────────────────────────────────────
-//! WHAT IS AND IS NOT VERIFIED
-//! ──────────────────────────────────────────────────────────────────────────────
-//! Verified: the whole path from template to accepted share to submission, by
-//! `--probe` against the live nodes and by a stratum client that really grinds
-//! kHeavyHash (`tests/zz_trio_stratum.rs`).
-//!
-//! NOT verified: wire compatibility with specific ASIC firmware. The protocol
-//! implemented here is the de-facto kaspa-stratum one (`mining.subscribe`,
-//! `mining.authorize`, `mining.set_extranonce`, `mining.set_difficulty`,
-//! `mining.notify` with the pre-pow as four little-endian u64 words,
-//! `mining.submit`). Whether bzminer/lolMiner/IceRiver accept it can only be
-//! established by one of them connecting, which is why `/info` reports share
-//! and block counters: the first real miner is an experiment, and it should be
-//! possible to see whether its shares are landing.
+//! that mines correctly and earns nothing, with no error anywhere. It is
+//! therefore DERIVED from the easier of the two real targets, never configured.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -62,22 +62,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blockle_node::trio;
 use blockle_node::{httpc, wsc::WsClient};
-use blockle_pow::difficulty::{compact_to_target, hash_meets_target};
+use blockle_pow::difficulty::compact_to_target;
 use blockle_pow::kaspa::{KaspaCoinbase, KaspaHeader};
 use blockle_pow::U256;
 use serde_json::{json, Value};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How many past jobs stay submittable. A share arriving against the job
-/// before last is normal (network latency plus the miner's own pipeline);
-/// Kaspa moves at 10 blocks per second, so a few seconds is many jobs.
-const JOB_HISTORY: usize = 64;
+/// How many past jobs stay submittable, across every parent and every miner.
+/// A share arriving against the job before last is normal — network latency
+/// plus the miner's own pipeline — and Kaspa moves at 10 blocks per second.
+const JOB_HISTORY: usize = 256;
+
+/// A parent chain this pool can mine.
+#[derive(Clone)]
+struct Parent {
+    /// Address prefix, which is also the lane name: `kaspa` or `zkas`.
+    prefix: String,
+    /// JSON wRPC endpoint of that chain's node.
+    ws: String,
+    /// Where the parent block pays in POOL mode, and the address `--probe`
+    /// uses. In solo mode the miner names its own.
+    payout: String,
+}
 
 struct Config {
-    parent_ws: String,
-    parent_prefix: String,
-    parent_payout: String,
+    parents: Vec<Parent>,
     block_http: String,
     block_payout: String,
     listen: Option<String>,
@@ -88,42 +98,46 @@ struct Config {
     probe: bool,
 }
 
+impl Config {
+    fn parent(&self, prefix: &str) -> Option<&Parent> {
+        self.parents.iter().find(|p| p.prefix == prefix)
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
-        "blockle-triopool — merge-mine BLOCK against a Kaspa-family parent
+        "blockle-triopool — one endpoint, three coins (KAS + ZKAS + BLOCK)
 
 REQUIRED
-  --parent-payout <addr>   kaspa:/zkas: address the parent block pays
-  --block-payout <addr>    block1... address the BLOCK block pays
+  --parent <prefix>=<ws>,<payout>   repeatable, once per parent chain
+       e.g. --parent kaspa=127.0.0.1:18110,kaspa:qq…
+            --parent zkas=127.0.0.1:18210,zkas:qq…
+  --block-payout <block1…>          BLOCK payout (pool mode, and the solo
+                                    fallback when a miner omits block:)
 
 OPTIONS
-  --parent-ws <host:port>  parent node JSON wRPC       [127.0.0.1:18110]
-  --parent-prefix <p>      kaspa | zkas                [kaspa]
-  --block-http <host:port> BLOCK node --aux-http       [127.0.0.1:8445]
-  --listen <host:port>     stratum listener            [off]
-  --info <host:port>       HTTP status endpoint        [off]
-  --poll <secs>            job refresh interval        [5]
-  --share-shift <bits>     share target easier by 2^n  [16]
-  --solo                   pay the MINER, not the pool
-  --probe                  build one job, report, exit
+  --block-http <host:port>  BLOCK node --aux-http       [127.0.0.1:8445]
+  --listen <host:port>      stratum listener            [off]
+  --info <host:port>        HTTP status endpoint        [off]
+  --poll <secs>             job refresh interval        [5]
+  --share-shift <bits>      share target easier by 2^n  [16]
+  --solo                    pay the MINER, not the pool
+  --probe                   check every parent, report, exit
 
-SOLO MODE
-  The stratum username IS the payout address, and the parent coinbase pays it
-  directly — the pool never holds the reward and could not take a cut.
+STRATUM USERNAME
+  kaspa:<kaspa address>block:<block address>zkas:<zkas address>
 
-      <parentAddr>[+<blockAddr>][.<worker>]
-
-  e.g.  kaspa:qq...abc+block1y7...xyz.rig1
-  With no +blockAddr, BLOCK rewards go to --block-payout."
+  Prefix-tagged, so order does not matter and no separator is needed. `+`
+  between segments and a trailing `.worker` are accepted and ignored. Supply
+  only the chains you want paid: with both parents you alternate between them,
+  and BLOCK rides on every job either way."
     );
     std::process::exit(2);
 }
 
 fn parse_args() -> Config {
     let mut c = Config {
-        parent_ws: "127.0.0.1:18110".into(),
-        parent_prefix: "kaspa".into(),
-        parent_payout: String::new(),
+        parents: Vec::new(),
         block_http: "127.0.0.1:8445".into(),
         block_payout: String::new(),
         listen: None,
@@ -150,9 +164,37 @@ fn parse_args() -> Config {
     while i < args.len() {
         let mut took_value = true;
         match args[i].as_str() {
-            "--parent-ws" => c.parent_ws = value(i),
-            "--parent-prefix" => c.parent_prefix = value(i),
-            "--parent-payout" => c.parent_payout = value(i),
+            "--parent" => {
+                let spec = value(i);
+                // `prefix=ws,payout`. Split on the FIRST '=' then the FIRST
+                // ',': a ws contains ':' and an address contains ':', so
+                // neither can separate them — but neither contains ','.
+                let (prefix, rest) = match spec.split_once('=') {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("--parent wants <prefix>=<ws>,<payout>, got {spec:?}");
+                        usage()
+                    }
+                };
+                let (ws, payout) = match rest.split_once(',') {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("--parent {prefix} is missing its ,<payout> address");
+                        usage()
+                    }
+                };
+                if !payout.starts_with(&format!("{prefix}:")) {
+                    eprintln!(
+                        "--parent {prefix} payout {payout:?} does not carry the {prefix}: prefix"
+                    );
+                    std::process::exit(2);
+                }
+                c.parents.push(Parent {
+                    prefix: prefix.to_string(),
+                    ws: ws.to_string(),
+                    payout: payout.to_string(),
+                });
+            }
             "--block-http" => c.block_http = value(i),
             "--block-payout" => c.block_payout = value(i),
             "--listen" => c.listen = Some(value(i)),
@@ -175,18 +217,13 @@ fn parse_args() -> Config {
         }
         i += if took_value { 2 } else { 1 };
     }
-    if c.parent_payout.is_empty() || c.block_payout.is_empty() {
-        eprintln!("--parent-payout and --block-payout are required");
+    if c.parents.is_empty() {
+        eprintln!("at least one --parent is required");
         usage();
     }
-    // Catch the swap early: the prefix is in both the address and the flag, and
-    // mining a whole job to the wrong chain's address is a silent loss.
-    if !c.parent_payout.starts_with(&format!("{}:", c.parent_prefix)) {
-        eprintln!(
-            "--parent-payout {} does not carry the {}: prefix",
-            c.parent_payout, c.parent_prefix
-        );
-        std::process::exit(2);
+    if !c.block_payout.starts_with("block1") {
+        eprintln!("--block-payout must be a block1… address");
+        usage();
     }
     if c.share_shift > 200 {
         eprintln!("--share-shift {} is absurd", c.share_shift);
@@ -195,17 +232,125 @@ fn parse_args() -> Config {
     c
 }
 
+// ── the username ─────────────────────────────────────────────────────────────
+
+/// Addresses a miner named, by chain.
+#[derive(Default, Debug, Clone)]
+struct Payouts {
+    /// prefix -> parent address, e.g. "kaspa" -> "kaspa:qq…"
+    parents: HashMap<String, String>,
+    block: Option<String>,
+    worker: Option<String>,
+}
+
+/// Every tag this parser recognises, and whether the tag itself belongs to the
+/// address it introduces.
+///
+/// `kaspa:` and `zkas:` ARE the start of their addresses, so the tag is kept.
+/// `block:` is a pure label in front of a `block1…` address, so it is dropped.
+/// `block1` is accepted bare too, because that is what the earlier `+` format
+/// used and miners already have it configured.
+const TAGS: &[(&str, bool)] = &[
+    ("kaspa:", true),
+    ("zkas:", true),
+    ("block:", false),
+    ("block1", true),
+];
+
+/// Pull the addresses out of a stratum username.
+///
+/// WHY TAG-SCANNING RATHER THAN SPLITTING ON A SEPARATOR. A Kaspa address is 67
+/// characters and contains a colon; three of them in one field is ~200
+/// characters, and ASIC firmware is notorious for truncating long usernames and
+/// eating punctuation. Scanning for known tags lets the segments appear in ANY
+/// ORDER, with or without separators, and means a mangled separator cannot
+/// silently reassign an address to the wrong chain. Whatever survives is
+/// understood; whatever does not is reported rather than guessed at.
+fn parse_payouts(user: &str) -> Payouts {
+    let mut out = Payouts::default();
+
+    // A worker suffix is conventional in every mining client. No address
+    // contains '.', so the first one ends the address section.
+    let (addrs, worker) = match user.split_once('.') {
+        Some((a, w)) => (a, Some(w.to_string())),
+        None => (user, None),
+    };
+    out.worker = worker.filter(|w| !w.is_empty());
+
+    // `+` was the earlier separator and costs nothing to keep accepting.
+    let flat: String = addrs.chars().filter(|c| *c != '+').collect();
+    let lower = flat.to_lowercase();
+
+    // Locate every tag occurrence, then slice between them.
+    let mut marks: Vec<(usize, &str, bool)> = Vec::new();
+    for (tag, keep) in TAGS {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(tag) {
+            let at = from + rel;
+            marks.push((at, tag, *keep));
+            from = at + tag.len();
+        }
+    }
+    marks.sort_by_key(|m| m.0);
+
+    for (n, (at, tag, keep)) in marks.iter().enumerate() {
+        let end = marks.get(n + 1).map(|m| m.0).unwrap_or(flat.len());
+        if *at >= end {
+            continue;
+        }
+        let segment = if *keep { &flat[*at..end] } else { &flat[at + tag.len()..end] };
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        match *tag {
+            "kaspa:" => {
+                out.parents.insert("kaspa".into(), segment.to_string());
+            }
+            "zkas:" => {
+                out.parents.insert("zkas".into(), segment.to_string());
+            }
+            // Both BLOCK spellings land here; the `block:` form has already had
+            // its label stripped, so each is a bare address.
+            _ => {
+                if segment.to_lowercase().starts_with("block1") {
+                    out.block = Some(segment.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Is this a plausibly-shaped Kaspa-family address?
+///
+/// Shape only. The parent node validates the checksum authoritatively when it
+/// builds the template, and a second CashAddr implementation here would be one
+/// more thing to keep correct. What this DOES catch is the common disaster — a
+/// username that is a worker name rather than an address, which in solo mode
+/// would otherwise mine to nothing.
+fn looks_like_address(addr: &str, prefix: &str) -> bool {
+    let want = format!("{prefix}:");
+    if !addr.starts_with(&want) {
+        return false;
+    }
+    let body = &addr[want.len()..];
+    body.len() >= 50
+        && body.len() <= 120
+        && body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
 // ── RPC ──────────────────────────────────────────────────────────────────────
 
-/// One JSON wRPC round trip to a kaspad.
+/// One JSON wRPC round trip to a Kaspa-family node.
 ///
 /// A fresh connection per call: kaspad holds a subscription-capable session on
 /// each socket, and a long-lived one would have to multiplex notifications
 /// against responses. A template fetch every few seconds does not justify that.
-fn parent_rpc(cfg: &Config, method: &str, params: Value) -> Result<Value, String> {
-    let mut ws = WsClient::connect(&cfg.parent_ws, RPC_TIMEOUT)?;
-    ws.send_text(&json!({ "id": 1, "method": method, "params": params }).to_string())?;
-    let raw = ws.recv_text()?;
+fn parent_rpc(ws: &str, method: &str, params: Value) -> Result<Value, String> {
+    let mut sock = WsClient::connect(ws, RPC_TIMEOUT)?;
+    sock.send_text(&json!({ "id": 1, "method": method, "params": params }).to_string())?;
+    let raw = sock.recv_text()?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| format!("{method}: bad JSON: {e}"))?;
     // kaspad carries the result under "params", NOT "result".
     if let Some(e) = v.get("error") {
@@ -235,36 +380,40 @@ fn block_rpc(cfg: &Config, method: &str, params: Value) -> Result<Value, String>
 
 // ── jobs ─────────────────────────────────────────────────────────────────────
 
-/// Who a job pays. In pool mode there is one of these; in solo mode there is
-/// one per connected miner, because the payout address is baked into the
-/// template the parent node builds and cannot be changed afterwards.
+/// What a job pays, and on which parent.
+///
+/// The lane is part of the key because one miner mining both parents needs two
+/// distinct streams of work: the payout address is baked into the template the
+/// parent node builds and cannot be edited afterwards.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct JobKey {
-    parent: String,
-    block: String,
+    lane: String,
+    parent_addr: String,
+    block_addr: String,
 }
 
 struct Job {
     key: JobKey,
+    /// That parent's wRPC endpoint, carried so a submission cannot look up the
+    /// wrong chain.
+    ws: String,
     id: u64,
-    /// The template EXACTLY as kaspad returned it. `submitBlock` sends this
-    /// back with only the nonce patched, so there is no path where our own
-    /// re-serialisation differs from what the node expects.
+    /// The template EXACTLY as the node returned it, rebuilt coinbase-only.
+    /// `submitBlock` sends this back with only the nonce patched, so there is
+    /// no path where our re-serialisation differs from what the node expects.
     template: Value,
     header: KaspaHeader,
     coinbase: KaspaCoinbase,
-    /// Siblings from the coinbase up to the parent's hash_merkle_root.
-    /// Always empty: the parent is rebuilt coinbase-only.
-    coinbase_branch: Vec<[u8; 32]>,
-    /// Mempool transactions dropped when rebuilding. Reported, never hidden.
-    dropped_txs: usize,
     block_hash_hex: String,
     block_bits: u32,
     parent_bits: u32,
     share_target: U256,
     /// The timestamp handed to the miner. Validation uses this value, not the
-    /// clock: the miner is grinding the nonce over a fixed header.
+    /// clock: the miner is grinding a nonce over a fixed header.
     timestamp: u64,
+    /// Mempool transactions dropped by the coinbase-only rebuild. Reported,
+    /// never hidden.
+    dropped_txs: usize,
 }
 
 #[derive(Default)]
@@ -272,20 +421,18 @@ struct Stats {
     shares: u64,
     stale: u64,
     rejected: u64,
-    parent_blocks: u64,
-    block_blocks: u64,
     refresh_failures: u64,
+    /// Blocks submitted and accepted, per chain name.
+    blocks: HashMap<String, u64>,
 }
 
 struct Shared {
-    /// The newest job for each payout key. One entry in pool mode; one per
-    /// connected miner in solo mode.
+    /// Newest job per key.
     current: HashMap<JobKey, Arc<Job>>,
-    /// Recent jobs across all keys, for looking up a submission. A share
-    /// against the job before last is normal, so this cannot be just `current`.
+    /// Recent jobs across every key, for resolving a submission.
     history: VecDeque<Arc<Job>>,
-    /// How many clients need work for each key. A key with no clients stops
-    /// being refreshed, so a disconnected solo miner costs nothing.
+    /// How many clients need each key. A key nobody is mining stops being
+    /// refreshed, so a disconnected miner costs nothing.
     wanted: HashMap<JobKey, usize>,
     stats: Stats,
     clients: u64,
@@ -312,8 +459,8 @@ fn share_target(parent: U256, block: U256, shift: u32) -> U256 {
     let easier = if parent > block { parent } else { block };
     // Saturate instead of letting `<<` drop the high bits: a shift too large
     // means "accept everything", which is harmless and self-correcting, where
-    // silently shifting bits out the top would mean "accept nothing" — a pool
-    // that rejects every share and reports no error.
+    // shifting bits out the top would mean "accept nothing" — a pool that
+    // rejects every share and reports no error.
     if easier.is_zero() || shift > easier.leading_zeros() {
         U256::MAX
     } else {
@@ -323,44 +470,14 @@ fn share_target(parent: U256, block: U256, shift: u32) -> U256 {
 
 /// Ask BLOCK for aux work, ask the parent for a template committing to it, and
 /// validate the result the way consensus will.
-/// Split a stratum username into the addresses it names.
-///
-/// `<parentAddr>[+<blockAddr>][.<worker>]`. The worker suffix is conventional
-/// in every mining client and is discarded; the `+` form is how a solo miner
-/// says where its BLOCK rewards should go.
-///
-/// Shape is checked, not the checksum: the parent node validates the address
-/// authoritatively when it builds the template, and duplicating a CashAddr
-/// checksum here would be a second implementation to keep correct. What this
-/// DOES catch is the common disaster — a username that is a worker name rather
-/// than an address, which in solo mode would otherwise mine to nothing.
-fn addresses_from_username(user: &str, cfg: &Config) -> Result<JobKey, String> {
-    let head = user.split('.').next().unwrap_or("").trim();
-    let (parent, block) = match head.split_once('+') {
-        Some((p, b)) => (p.trim(), b.trim()),
-        None => (head, cfg.block_payout.as_str()),
-    };
-    let want = format!("{}:", cfg.parent_prefix);
-    if !parent.starts_with(&want) {
-        return Err(format!(
-            "solo mode needs your {want}… address as the stratum username, got {head:?}"
-        ));
-    }
-    // A version-0 Schnorr address is 61 data characters after the prefix.
-    let body = &parent[want.len()..];
-    if body.len() < 50 || !body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
-        return Err(format!("{parent:?} is not a well-formed {want}address"));
-    }
-    if !block.starts_with("block1") {
-        return Err(format!("{block:?} is not a block1… address"));
-    }
-    Ok(JobKey { parent: parent.to_string(), block: block.to_string() })
-}
-
 fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
+    let parent = cfg
+        .parent(&key.lane)
+        .ok_or_else(|| format!("no --parent configured for {}", key.lane))?;
+
     // Algo "kaspa", NOT "kheavyhash": the latter is a different, synthetic
     // 80-byte-parent lane whose work no Kaspa header can ever satisfy.
-    let aux = block_rpc(cfg, "createauxblock", json!([key.block, "kaspa"]))?;
+    let aux = block_rpc(cfg, "createauxblock", json!([key.block_addr, "kaspa"]))?;
     let block_hash_hex = aux
         .get("hash")
         .and_then(|v| v.as_str())
@@ -381,13 +498,16 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
     // "request deserialization error", with no hint which field is at fault.
     let tag: Vec<u8> = trio::commitment_for_hash(&block_hash).into_bytes();
     let template = parent_rpc(
-        cfg,
+        &parent.ws,
         "getBlockTemplate",
-        json!({ "payAddress": key.parent, "extraData": tag }),
+        json!({ "payAddress": key.parent_addr, "extraData": tag }),
     )?;
 
     if template.get("isSynced").and_then(|v| v.as_bool()) == Some(false) {
-        return Err("parent node is NOT synced; its templates would be orphans".into());
+        return Err(format!(
+            "{} node is NOT synced; its templates would be orphans",
+            key.lane
+        ));
     }
 
     let header_json = template
@@ -409,49 +529,43 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
      *
      * BLOCK's proof needs the merkle branch from the coinbase up to the
      * parent's `hash_merkle_root`, which means hashing every sibling
-     * transaction. That turned out to be a reverse-engineering problem with no
-     * answer on this box: Kaspa 2.x's TransactionHash reproduces correctly for
-     * version-0 transactions, and NOT for the version-1 ones that appear on
-     * non-native subnetworks (`97b1…`, `computeBudget: 10`, a non-empty
-     * payload). A search over 192 plausible conventions — field order,
-     * computeBudget position and width, mass rule, covenant byte, payload as
-     * raw bytes or as a hash, gas and subnetwork omitted — reproduced the live
-     * root for none of them.
+     * transaction. That is a reverse-engineering problem with no answer on this
+     * box: Kaspa 2.x's TransactionHash reproduces correctly for version-0
+     * transactions and NOT for the version-1 ones on non-native subnetworks
+     * (`97b1…`, `computeBudget: 10`, a non-empty payload). A search over 192
+     * plausible conventions reproduced the live root for none of them.
      *
      * Shipping a hasher that is right for most transactions and wrong for some
-     * is the worst option: the pool would mine happily and the proof would be
-     * refused only after a block was found.
+     * is the worst option: the pool mines happily and the proof is refused only
+     * after a block is found.
      *
      * So the mempool is dropped and the parent block is rebuilt with the
-     * coinbase alone. The merkle tree becomes one leaf, the root IS the
-     * coinbase hash, and the branch is empty — no sibling ever needs hashing,
-     * for any transaction version, now or later.
+     * coinbase alone. One leaf, the root IS the coinbase hash, the branch is
+     * empty — no sibling ever needs hashing, for any transaction version.
      *
-     * THE COST is the fees of the dropped transactions. On Kaspa that is small
-     * and arguably zero for the mining block: every coinbase output in a live
+     * THE COST is the dropped transactions' fees. On Kaspa that is small and
+     * arguably zero for the mining block: every coinbase output in a live
      * template carries the identical per-blue-block subsidy, which is what a
-     * fee-independent coinbase looks like. The STRUCTURE is verified rather
-     * than assumed — `--probe` submits the rebuilt block with a deliberately
-     * bad nonce and requires kaspad to object to the proof of work and to
-     * nothing else.
+     * fee-independent coinbase looks like. `--probe` verifies the STRUCTURE
+     * against the live node rather than assuming it.
      */
     let mut header = header;
     header.hash_merkle_root = coinbase.tx_hash();
     let mut template = template;
-    template["block"]["transactions"] = serde_json::json!([txs[0].clone()]);
-    template["block"]["header"]["hashMerkleRoot"] =
-        serde_json::json!(hex::encode(header.hash_merkle_root));
-    let coinbase_branch: Vec<[u8; 32]> = Vec::new();
+    template["block"]["transactions"] = json!([txs[0].clone()]);
+    template["block"]["header"]["hashMerkleRoot"] = json!(hex::encode(header.hash_merkle_root));
 
     match blockle_pow::kaspa::find_block_commitment(&coinbase.payload) {
         Some(got) if got == block_hash => {}
         Some(_) => return Err("template commits a different BLOCK header".into()),
         None => {
-            return Err("no BLK1 commitment in the template coinbase — extraData did not survive".into())
+            return Err(
+                "no BLK1 commitment in the template coinbase — extraData did not survive".into(),
+            )
         }
     }
-    if !blockle_pow::kaspa::coinbase_is_in_block(&header, &coinbase, &coinbase_branch) {
-        return Err("coinbase does not fold to the template's hash_merkle_root".into());
+    if !blockle_pow::kaspa::coinbase_is_in_block(&header, &coinbase, &[]) {
+        return Err("coinbase does not fold to the rebuilt hash_merkle_root".into());
     }
     if blockle_pow::kaspa::parse_header(&header.encode()).is_none() {
         return Err("re-serialised parent header is not canonical".into());
@@ -465,24 +579,24 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
 
     Ok(Job {
         key: key.clone(),
+        ws: parent.ws.clone(),
         id: JOB_SEQ.fetch_add(1, Ordering::Relaxed),
         timestamp: header.timestamp,
         share_target: share_target(parent_target, block_target, cfg.share_shift),
         template,
         header,
         coinbase,
-        coinbase_branch,
-        dropped_txs,
         block_hash_hex,
         block_bits,
         parent_bits,
+        dropped_txs,
     })
 }
 
 // ── submission ───────────────────────────────────────────────────────────────
 
-/// Submit the parent block: the original template with the winning nonce.
-fn submit_parent(cfg: &Config, job: &Job, nonce: u64) -> Result<(), String> {
+/// Submit the parent block: the rebuilt template with the winning nonce.
+fn submit_parent(job: &Job, nonce: u64) -> Result<(), String> {
     let mut block = job
         .template
         .get("block")
@@ -491,32 +605,24 @@ fn submit_parent(cfg: &Config, job: &Job, nonce: u64) -> Result<(), String> {
     block["header"]["nonce"] = json!(nonce);
     block["header"]["timestamp"] = json!(job.timestamp);
     let reply = parent_rpc(
-        cfg,
+        &job.ws,
         "submitBlock",
         json!({ "block": block, "allowNonDAABlocks": false }),
     )?;
-    // kaspad answers with a report rather than an error for soft rejections
-    // (`"reject-reason"`), so a 200 is not success on its own.
-    let report = reply
-        .get("report")
-        .and_then(|r| r.as_str().map(|s| s.to_string()).or_else(|| Some(r.to_string())))
-        .unwrap_or_default();
-    if report.to_lowercase().contains("success") || report.is_empty() {
-        Ok(())
+    // kaspad answers with a report rather than an error for soft rejections,
+    // so a reply is not success on its own.
+    let report = reply.get("report").map(|r| r.to_string()).unwrap_or_default();
+    if report.to_lowercase().contains("reject") {
+        Err(format!("{} rejected the block: {report}", job.key.lane))
     } else {
-        Err(format!("parent rejected the block: {report}"))
+        Ok(())
     }
 }
 
 /// Submit the BLOCK auxpow proving this parent did the work.
 fn submit_block(cfg: &Config, job: &Job, solved: &KaspaHeader) -> Result<(), String> {
-    let auxpow = trio::auxpow_json(&job.coinbase, &job.coinbase_branch, solved);
-    block_rpc(
-        cfg,
-        "submitauxblock",
-        json!([job.block_hash_hex, auxpow]),
-    )
-    .map(|_| ())
+    let auxpow = trio::auxpow_json(&job.coinbase, &[], solved);
+    block_rpc(cfg, "submitauxblock", json!([job.block_hash_hex, auxpow])).map(|_| ())
 }
 
 // ── stratum ──────────────────────────────────────────────────────────────────
@@ -536,15 +642,6 @@ fn pre_pow_words(header: &KaspaHeader) -> [u64; 4] {
     w
 }
 
-/// Difficulty as miners report it.
-///
-/// Delegates to `trio`, where the inverse lives beside it. They were separate
-/// once and disagreed: the pool divided in INTEGER arithmetic, advertised
-/// `f64::MIN_POSITIVE`, and the miner inverted that to "accept everything".
-fn target_to_difficulty(target: U256) -> f64 {
-    trio::target_to_difficulty(target)
-}
-
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -561,37 +658,28 @@ fn send_line(sock: &mut TcpStream, v: &Value) -> std::io::Result<()> {
 fn notify_for(job: &Job) -> Value {
     json!({
         "method": "mining.notify",
-        "params": [job.id.to_string(), pre_pow_words(job.header_ref()), job.timestamp],
+        "params": [job.id.to_string(), pre_pow_words(&job.header), job.timestamp],
     })
 }
 
-impl Job {
-    fn header_ref(&self) -> &KaspaHeader {
-        &self.header
-    }
-}
-
-/// Does kaspad accept the SHAPE of our rebuilt coinbase-only block?
+/// Does the parent accept the SHAPE of our rebuilt coinbase-only block?
 ///
-/// Everything is submitted with nonce 0, which cannot satisfy a mainnet target,
-/// so the only legitimate objection is the proof of work. The difficulty is
-/// that kaspad is not always forthcoming about WHY it refused: the ZKas build
-/// answers `"rejectDetail":"block has invalid proof-of-work"`, while Kaspa
-/// 2.1.0 answers a bare `{"reason":"blockInvalid","type":"reject"}`.
+/// Submitted with nonce 0, which cannot satisfy a mainnet target, so the only
+/// legitimate objection is the proof of work. The difficulty is that the node
+/// is not always forthcoming: the ZKas build answers
+/// `"rejectDetail":"block has invalid proof-of-work"` while Kaspa 2.1.0 answers
+/// a bare `{"reason":"blockInvalid","type":"reject"}`.
 ///
-/// So the test is DIFFERENTIAL. A block that is deliberately broken in a
-/// structural way — a corrupted merkle root — is submitted alongside the real
-/// rebuild. Three outcomes, and only one of them is a pass:
+/// So the test is DIFFERENTIAL — a block deliberately broken in a structural
+/// way is submitted alongside. Three outcomes, one of which is a pass:
 ///
-///   * the rebuild is refused for the PoW explicitly            -> pass
-///   * the rebuild's answer DIFFERS from the corrupt one's      -> pass
-///     (the corrupt block got further-or-sooner; ours did not)
-///   * both answers are identical and give no detail            -> CANNOT
-///     CONCLUDE, reported as such rather than counted as a pass
+///   * refused for the PoW explicitly               -> pass
+///   * our answer DIFFERS from the corrupt one's    -> pass
+///   * both identical and detail-free               -> INCONCLUSIVE, said so
 ///
-/// The third case is the honest one to get wrong in the safe direction: it does
-/// not claim the rebuild is valid, and it does not claim it is broken.
-fn structural_check(cfg: &Config, job: &Job) -> Result<String, String> {
+/// The third is the honest way to be wrong: it claims neither that the rebuild
+/// is valid nor that it is broken.
+fn structural_check(job: &Job) -> Result<String, String> {
     let base = job
         .template
         .get("block")
@@ -601,7 +689,7 @@ fn structural_check(cfg: &Config, job: &Job) -> Result<String, String> {
     let submit = |mut block: Value| -> String {
         block["header"]["nonce"] = json!(0u64);
         match parent_rpc(
-            cfg,
+            &job.ws,
             "submitBlock",
             json!({ "block": block, "allowNonDAABlocks": false }),
         ) {
@@ -614,21 +702,17 @@ fn structural_check(cfg: &Config, job: &Job) -> Result<String, String> {
     let lower = ours.to_lowercase();
 
     // Normalised so "proof-of-work", "proof of work" and "pow" all count. The
-    // hyphenated spelling is the one kaspad actually uses, and missing it made
-    // a passing check report "cannot conclude".
+    // hyphenated spelling is what the node actually uses.
     let flat = lower.replace(['-', '_'], " ");
     if flat.contains("proof of work") || flat.contains(" pow") || flat.starts_with("pow") {
         return Ok(format!("refused for the PoW explicitly: {ours}"));
     }
-
-    // An explicit structural complaint is a hard fail however it is spelled.
     for bad in ["merkle", "coinbase", "transaction", "payload", "subsidy"] {
         if lower.contains(bad) {
-            return Err(format!("kaspad objects to the STRUCTURE ({bad}): {ours}"));
+            return Err(format!("objects to the STRUCTURE ({bad}): {ours}"));
         }
     }
 
-    // No detail. Submit a knowingly-corrupt block and compare.
     let mut corrupt = base;
     let root = corrupt["header"]["hashMerkleRoot"]
         .as_str()
@@ -643,45 +727,86 @@ fn structural_check(cfg: &Config, job: &Job) -> Result<String, String> {
 
     if broken != ours {
         Ok(format!(
-            "no detail given, but a corrupted merkle root answers differently \
-             (ours: {ours} / corrupt: {broken})"
+            "no detail, but a corrupted merkle root answers differently: {ours}"
         ))
     } else {
-        // NOT an error. kaspad 2.1.0 simply does not say why it refused, and
-        // answers the same for a corrupted merkle root, so this experiment
-        // cannot separate the two. Reporting it as a failure would block a
-        // lane for a missing diagnostic rather than a real defect — and
-        // claiming a pass would be worse. The same rebuild IS confirmed on the
-        // ZKas lane, which is the same rusty-kaspa lineage, so the inference is
-        // strong; it is just not a proof, and says so.
-        Ok(format!("INCONCLUSIVE — kaspad gives no detail: {ours}"))
+        // NOT an error: a missing diagnostic, not a defect. Claiming a pass
+        // would be worse, and blocking the pool for it worse still.
+        Ok(format!("INCONCLUSIVE — no detail given: {ours}"))
     }
 }
 
-struct Lane {
+struct Pool {
     cfg: Config,
     shared: Mutex<Shared>,
     started: Instant,
 }
 
-impl Lane {
-    fn lane(&self) -> String {
-        self.cfg.parent_prefix.to_uppercase()
-    }
-
-    /// The single key every miner shares in pool mode.
-    fn pool_key(&self) -> JobKey {
-        JobKey {
-            parent: self.cfg.parent_payout.clone(),
-            block: self.cfg.block_payout.clone(),
+impl Pool {
+    /// The keys a miner with these payouts should be given work for.
+    ///
+    /// One per parent they named an address for. Both parents means they
+    /// alternate between them — and BLOCK, merge-mined on every job, gets all
+    /// of their hashrate either way.
+    fn keys_for(&self, p: &Payouts) -> Result<Vec<JobKey>, String> {
+        let block = p
+            .block
+            .clone()
+            .unwrap_or_else(|| self.cfg.block_payout.clone());
+        if !block.to_lowercase().starts_with("block1") {
+            return Err(format!("{block:?} is not a block1… address"));
         }
+
+        let mut keys = Vec::new();
+        for parent in &self.cfg.parents {
+            let Some(addr) = p.parents.get(&parent.prefix) else {
+                continue;
+            };
+            if !looks_like_address(addr, &parent.prefix) {
+                return Err(format!(
+                    "{addr:?} is not a well-formed {}: address",
+                    parent.prefix
+                ));
+            }
+            keys.push(JobKey {
+                lane: parent.prefix.clone(),
+                parent_addr: addr.clone(),
+                block_addr: block.clone(),
+            });
+        }
+        if keys.is_empty() {
+            let want: Vec<String> = self
+                .cfg
+                .parents
+                .iter()
+                .map(|p| format!("{}:…", p.prefix))
+                .collect();
+            return Err(format!(
+                "name at least one payout address in your username — {}",
+                want.join(" or ")
+            ));
+        }
+        Ok(keys)
     }
 
-    /// Register interest in a key, and build its first job immediately.
+    /// The keys used in pool mode: the configured address for every parent.
+    fn pool_keys(&self) -> Vec<JobKey> {
+        self.cfg
+            .parents
+            .iter()
+            .map(|p| JobKey {
+                lane: p.prefix.clone(),
+                parent_addr: p.payout.clone(),
+                block_addr: self.cfg.block_payout.clone(),
+            })
+            .collect()
+    }
+
+    /// Register interest in a key and build its first job immediately.
     ///
     /// Built here rather than on the next poll tick so a miner that has just
-    /// authorized is not left idle for up to `--poll` seconds. In solo mode
-    /// that is every single connection.
+    /// authorized is not idle for up to `--poll` seconds. In solo mode that is
+    /// every single connection.
     fn want(self: &Arc<Self>, key: &JobKey) {
         let fresh = {
             let mut sh = self.shared.lock().unwrap();
@@ -692,16 +817,14 @@ impl Lane {
             match build_job(&self.cfg, key) {
                 Ok(j) => self.shared.lock().unwrap().publish(Arc::new(j)),
                 Err(e) => eprintln!(
-                    "[triopool:{}] cannot build a first job for {}: {e}",
-                    self.lane(),
-                    key.parent
+                    "[triopool] cannot build a first {} job for {}: {e}",
+                    key.lane, key.parent_addr
                 ),
             }
         }
     }
 
-    /// Drop interest. The last client to leave takes the key's work with it, so
-    /// a solo miner that disconnects stops costing two RPCs every poll.
+    /// Drop interest. The last client to leave takes the key's work with it.
     fn unwant(self: &Arc<Self>, key: &JobKey) {
         let mut sh = self.shared.lock().unwrap();
         let gone = match sh.wanted.get_mut(key) {
@@ -719,11 +842,9 @@ impl Lane {
         }
     }
 
-    /// Handle one miner connection for its whole life.
     fn serve_client(self: &Arc<Self>, sock: TcpStream, peer: String, id: u64) {
-        let lane = self.lane();
-        // A short read timeout is what makes one thread per connection able to
-        // both answer the miner and push new jobs: the timeout is the tick.
+        // A short read timeout is what lets one thread per connection both
+        // answer the miner and push new jobs: the timeout is the tick.
         if sock.set_read_timeout(Some(Duration::from_millis(500))).is_err() {
             return;
         }
@@ -738,45 +859,55 @@ impl Lane {
             let mut sh = self.shared.lock().unwrap();
             sh.clients += 1;
         }
-        println!("[triopool:{lane}] miner {id} connected ({peer})");
+        println!("[triopool] miner {id} connected ({peer})");
 
-        let mut last_job_id = 0u64;
-        let mut worker = String::new();
-        // In pool mode every miner shares one key and gets work immediately.
-        // In solo mode the key is unknown until `mining.authorize` names the
-        // address, so there is nothing to mine until then.
-        let mut key: Option<JobKey> = if self.cfg.solo {
-            None
-        } else {
-            Some(self.pool_key())
-        };
-        if let Some(k) = &key {
+        // In pool mode every miner shares the configured keys. In solo mode
+        // they are unknown until `mining.authorize` names the addresses.
+        let mut keys: Vec<JobKey> = if self.cfg.solo { Vec::new() } else { self.pool_keys() };
+        for k in &keys {
             self.want(k);
         }
+        let mut sent: HashMap<JobKey, u64> = HashMap::new();
+        let mut rr = 0usize;
+        let mut worker = String::new();
         let mut line = String::new();
 
         loop {
-            // Push a new job for THIS miner's key the moment one exists.
-            let pending = match &key {
-                None => None,
-                Some(k) => {
+            /*
+             * ROUND-ROBIN, ONE KEY PER TICK.
+             *
+             * Checking a single key per 500 ms tick is what alternates the
+             * parents: each key is visited every (keys × 500 ms), and a notify
+             * goes out only when that key has work this client has not seen.
+             * Jobs change every `--poll`, so each parent gets a fresh job every
+             * few seconds and the hashrate divides evenly between them.
+             *
+             * Checking ALL keys every tick would instead send both parents'
+             * jobs back to back, and the miner would mine whichever arrived
+             * last — all hashrate on one parent, silently.
+             */
+            if !keys.is_empty() {
+                let key = keys[rr % keys.len()].clone();
+                rr = rr.wrapping_add(1);
+                let pending = {
                     let sh = self.shared.lock().unwrap();
-                    match sh.current.get(k) {
-                        Some(j) if j.id != last_job_id => {
-                            last_job_id = j.id;
-                            Some(j.clone())
-                        }
+                    match sh.current.get(&key) {
+                        Some(j) if sent.get(&key) != Some(&j.id) => Some(j.clone()),
                         _ => None,
                     }
-                }
-            };
-            if let Some(job) = pending {
-                let diff = target_to_difficulty(job.share_target);
-                if send_line(&mut out, &json!({ "method": "mining.set_difficulty", "params": [diff] }))
+                };
+                if let Some(job) = pending {
+                    sent.insert(key, job.id);
+                    let diff = trio::target_to_difficulty(job.share_target);
+                    if send_line(
+                        &mut out,
+                        &json!({ "method": "mining.set_difficulty", "params": [diff] }),
+                    )
                     .is_err()
-                    || send_line(&mut out, &notify_for(&job)).is_err()
-                {
-                    break;
+                        || send_line(&mut out, &notify_for(&job)).is_err()
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -825,11 +956,7 @@ impl Lane {
                     if !ok {
                         break;
                     }
-                    // Re-send work immediately rather than waiting for the
-                    // next refresh; an idle miner after subscribe looks broken.
-                    // In solo mode there is nothing to send until authorize
-                    // names an address, and the loop handles that.
-                    last_job_id = 0;
+                    sent.clear();
                 }
                 "mining.authorize" => {
                     worker = msg
@@ -839,44 +966,8 @@ impl Lane {
                         .unwrap_or("")
                         .to_string();
 
-                    if self.cfg.solo {
-                        match addresses_from_username(&worker, &self.cfg) {
-                            Ok(k) => {
-                                println!(
-                                    "[triopool:{lane}] miner {id} SOLO -> {} (+{})",
-                                    k.parent, k.block
-                                );
-                                self.want(&k);
-                                key = Some(k);
-                                last_job_id = 0;
-                                if send_line(
-                                    &mut out,
-                                    &json!({ "id": req_id, "result": true, "error": null }),
-                                )
-                                .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                /*
-                                 * REFUSED, with the reason, rather than
-                                 * accepted-and-ignored. A solo miner whose
-                                 * username is not an address would otherwise
-                                 * hash for hours and pay someone else — the
-                                 * one failure that must never be silent.
-                                 */
-                                println!("[triopool:{lane}] miner {id} REFUSED: {e}");
-                                let _ = send_line(
-                                    &mut out,
-                                    &json!({ "id": req_id, "result": false,
-                                             "error": [24, e, null] }),
-                                );
-                                break;
-                            }
-                        }
-                    } else {
-                        println!("[triopool:{lane}] miner {id} authorized as {worker:?}");
+                    if !self.cfg.solo {
+                        println!("[triopool] miner {id} authorized as {worker:?}");
                         if send_line(
                             &mut out,
                             &json!({ "id": req_id, "result": true, "error": null }),
@@ -885,11 +976,53 @@ impl Lane {
                         {
                             break;
                         }
-                        last_job_id = 0;
+                        sent.clear();
+                        continue;
+                    }
+
+                    let payouts = parse_payouts(&worker);
+                    match self.keys_for(&payouts) {
+                        Ok(k) => {
+                            let lanes: Vec<&str> = k.iter().map(|x| x.lane.as_str()).collect();
+                            println!(
+                                "[triopool] miner {id} SOLO on [{}] -> block {} (worker {:?})",
+                                lanes.join(", "),
+                                k[0].block_addr,
+                                payouts.worker.clone().unwrap_or_default()
+                            );
+                            for key in &k {
+                                self.want(key);
+                            }
+                            keys = k;
+                            sent.clear();
+                            if send_line(
+                                &mut out,
+                                &json!({ "id": req_id, "result": true, "error": null }),
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            /*
+                             * REFUSED, with the reason, rather than
+                             * accepted-and-ignored. A solo miner whose username
+                             * names no address would otherwise hash for hours
+                             * and pay someone else — the one failure that must
+                             * never be silent.
+                             */
+                            println!("[triopool] miner {id} REFUSED: {e}");
+                            let _ = send_line(
+                                &mut out,
+                                &json!({ "id": req_id, "result": false, "error": [24, e, null] }),
+                            );
+                            break;
+                        }
                     }
                 }
                 "mining.submit" => {
-                    if key.is_none() {
+                    if keys.is_empty() {
                         let _ = send_line(
                             &mut out,
                             &json!({ "id": req_id, "result": false,
@@ -923,14 +1056,14 @@ impl Lane {
             }
         }
 
-        if let Some(k) = &key {
+        for k in &keys {
             self.unwant(k);
         }
         {
             let mut sh = self.shared.lock().unwrap();
             sh.clients = sh.clients.saturating_sub(1);
         }
-        println!("[triopool:{lane}] miner {id} disconnected ({peer})");
+        println!("[triopool] miner {id} disconnected ({peer})");
     }
 
     /// Validate one submission and act on whatever it won.
@@ -940,18 +1073,12 @@ impl Lane {
         nonce_raw: &str,
         worker: &str,
     ) -> Result<(), (i32, String)> {
-        let lane = self.lane();
         let nonce = u64::from_str_radix(nonce_raw.trim().trim_start_matches("0x"), 16)
             .map_err(|_| (20, format!("unparseable nonce {nonce_raw:?}")))?;
 
         let job = {
             let mut sh = self.shared.lock().unwrap();
-            let found = sh
-                .history
-                .iter()
-                .find(|j| j.id.to_string() == job_id)
-                .cloned();
-            match found {
+            match sh.history.iter().find(|j| j.id.to_string() == job_id).cloned() {
                 Some(j) => j,
                 None => {
                     sh.stats.stale += 1;
@@ -965,91 +1092,93 @@ impl Lane {
         solved.timestamp = job.timestamp;
         let pow = solved.pow_hash();
 
-        // The share gate. Checked against the pool's own target, never against
-        // what the miner believes its difficulty to be — and through
-        // `hash_beats_target`, because `hash_meets_target` derives its target
-        // from `bits` and a zero `bits` rejects every hash.
+        // The share gate, against the pool's own target and through
+        // `hash_beats_target` — `hash_meets_target` derives its target from
+        // `bits`, and a zero `bits` rejects every hash.
         if !trio::hash_beats_target(&pow, job.share_target) {
-            let mut sh = self.shared.lock().unwrap();
-            sh.stats.rejected += 1;
+            self.shared.lock().unwrap().stats.rejected += 1;
             return Err((23, "low difficulty share".into()));
         }
-        {
-            let mut sh = self.shared.lock().unwrap();
-            sh.stats.shares += 1;
-        }
+        self.shared.lock().unwrap().stats.shares += 1;
 
-        // A share may be worth a block on either chain, or both, or neither.
-        // Each is attempted independently: a parent rejection must not stop
-        // the BLOCK submission, since they are different chains' opinions.
+        // A share may be worth a block on the parent, on BLOCK, on both, or on
+        // neither. Each is attempted independently: they are different chains'
+        // opinions, and a parent rejection must not swallow a BLOCK win.
+        let lane = job.key.lane.clone();
         if let Some(t) = compact_to_target(job.parent_bits) {
-            if hash_meets_target(&pow, job.parent_bits, t) {
+            if trio::hash_beats_target(&pow, t) {
                 println!(
-                    "[triopool:{lane}] *** {} BLOCK CANDIDATE from {worker} (nonce {nonce:#x})",
-                    self.cfg.parent_prefix.to_uppercase()
+                    "[triopool] *** {} CANDIDATE from {worker} (nonce {nonce:#x})",
+                    lane.to_uppercase()
                 );
-                match submit_parent(&self.cfg, &job, nonce) {
+                match submit_parent(&job, nonce) {
                     Ok(()) => {
                         let mut sh = self.shared.lock().unwrap();
-                        sh.stats.parent_blocks += 1;
-                        println!("[triopool:{lane}] *** parent block ACCEPTED");
+                        *sh.stats.blocks.entry(lane.clone()).or_insert(0) += 1;
+                        println!("[triopool] *** {} block ACCEPTED", lane.to_uppercase());
                     }
-                    Err(e) => eprintln!("[triopool:{lane}] parent submit failed: {e}"),
+                    Err(e) => eprintln!("[triopool] {lane} submit failed: {e}"),
                 }
             }
         }
         if let Some(t) = compact_to_target(job.block_bits) {
-            if hash_meets_target(&pow, job.block_bits, t) {
-                println!("[triopool:{lane}] *** BLOCK CANDIDATE from {worker} (nonce {nonce:#x})");
+            if trio::hash_beats_target(&pow, t) {
+                println!("[triopool] *** BLOCK CANDIDATE from {worker} (nonce {nonce:#x})");
                 match submit_block(&self.cfg, &job, &solved) {
                     Ok(()) => {
                         let mut sh = self.shared.lock().unwrap();
-                        sh.stats.block_blocks += 1;
-                        println!("[triopool:{lane}] *** BLOCK block ACCEPTED");
+                        *sh.stats.blocks.entry("block".into()).or_insert(0) += 1;
+                        println!("[triopool] *** BLOCK block ACCEPTED");
                     }
-                    Err(e) => eprintln!("[triopool:{lane}] BLOCK submit failed: {e}"),
+                    Err(e) => eprintln!("[triopool] BLOCK submit failed: {e}"),
                 }
             }
         }
         Ok(())
     }
 
-    /// A tiny status endpoint, so the first real miner is observable.
+    /// A status endpoint, so the first real miner is observable.
     fn serve_info(self: &Arc<Self>, listener: TcpListener) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { continue };
             let body = {
                 let sh = self.shared.lock().unwrap();
-                // Any current job describes the lane's difficulty: every key
-                // sees the same parent bits and the same BLOCK bits.
-                let cur = sh.current.values().next();
+                let lanes: Vec<Value> = self
+                    .cfg
+                    .parents
+                    .iter()
+                    .map(|p| {
+                        let job = sh.current.values().find(|j| j.key.lane == p.prefix);
+                        json!({
+                            "lane": p.prefix,
+                            "miners": sh.wanted.keys().filter(|k| k.lane == p.prefix).count(),
+                            "job": job.map(|j| json!({
+                                "id": j.id,
+                                "parent_bits": format!("{:08x}", j.parent_bits),
+                                "block_bits": format!("{:08x}", j.block_bits),
+                                "share_difficulty": trio::target_to_difficulty(j.share_target),
+                                "dropped_txs": j.dropped_txs,
+                            })),
+                        })
+                    })
+                    .collect();
                 json!({
-                    "lane": self.cfg.parent_prefix,
                     "mode": if self.cfg.solo { "solo" } else { "pool" },
                     "uptime_secs": self.started.elapsed().as_secs(),
                     "clients": sh.clients,
+                    "lanes": lanes,
                     "payout_keys": sh.wanted.len(),
-                    /*
-                     * The addresses currently being mined TO. In solo mode this
-                     * is the only place an operator — or a miner — can confirm
-                     * that the reward is routed where they asked, so it is
-                     * reported rather than left implicit.
-                     */
+                    // In solo mode this is the only place a miner or operator
+                    // can confirm the reward is routed where they asked.
                     "payouts": sh.wanted.keys().map(|k| json!({
-                        "parent": k.parent,
-                        "block": k.block,
+                        "lane": k.lane,
+                        "parent": k.parent_addr,
+                        "block": k.block_addr,
                     })).collect::<Vec<_>>(),
-                    "job": cur.map(|j| json!({
-                        "id": j.id,
-                        "block_bits": format!("{:08x}", j.block_bits),
-                        "parent_bits": format!("{:08x}", j.parent_bits),
-                        "share_difficulty": target_to_difficulty(j.share_target),
-                    })),
                     "shares": sh.stats.shares,
                     "stale": sh.stats.stale,
                     "rejected": sh.stats.rejected,
-                    "parent_blocks": sh.stats.parent_blocks,
-                    "block_blocks": sh.stats.block_blocks,
+                    "blocks": sh.stats.blocks,
                     "refresh_failures": sh.stats.refresh_failures,
                     "now": now_secs(),
                 })
@@ -1067,74 +1196,73 @@ impl Lane {
 
 fn main() {
     let cfg = parse_args();
-    let lane_name = cfg.parent_prefix.to_uppercase();
-
+    let names: Vec<String> = cfg
+        .parents
+        .iter()
+        .map(|p| format!("{}@{}", p.prefix, p.ws))
+        .collect();
     println!(
-        "[triopool:{lane_name}] parent={} ({}) block={} poll={}s share-shift={}",
-        cfg.parent_ws,
-        cfg.parent_prefix,
+        "[triopool] parents=[{}] block={} poll={}s share-shift={} mode={}",
+        names.join(" "),
         cfg.block_http,
         cfg.poll.as_secs(),
-        cfg.share_shift
+        cfg.share_shift,
+        if cfg.solo { "solo" } else { "pool" }
     );
 
     if cfg.probe {
-        let probe_key = JobKey {
-            parent: cfg.parent_payout.clone(),
-            block: cfg.block_payout.clone(),
-        };
-        match build_job(&cfg, &probe_key) {
-            Ok(j) => {
-                println!(
-                    "[triopool:{lane_name}] OK  BLOCK bits={:08x} hash={}",
-                    j.block_bits, j.block_hash_hex
-                );
-                println!(
-                    "[triopool:{lane_name}] OK  parent daa={} bits={:08x} payload={}B",
-                    j.header.daa_score,
-                    j.parent_bits,
-                    j.coinbase.payload.len()
-                );
-                println!(
-                    "[triopool:{lane_name}] OK  commitment present, coinbase folds, header canonical"
-                );
-                println!(
-                    "[triopool:{lane_name}] OK  share difficulty {:.6}",
-                    target_to_difficulty(j.share_target)
-                );
-                println!(
-                    "[triopool:{lane_name}] OK  rebuilt coinbase-only ({} mempool tx dropped)",
-                    j.dropped_txs
-                );
-                match structural_check(&cfg, &j) {
-                    Ok(t) if t.starts_with("INCONCLUSIVE") => println!(
-                        "[triopool:{lane_name}] ??  structural check {}",
-                        t.chars().take(130).collect::<String>()
-                    ),
-                    Ok(t) => println!(
-                        "[triopool:{lane_name}] OK  structural check: {}",
-                        t.chars().take(130).collect::<String>()
-                    ),
-                    Err(e) => {
-                        // A POSITIVE structural complaint. That is a real
-                        // defect and must stop the lane.
-                        eprintln!("[triopool:{lane_name}] STRUCTURAL CHECK FAILED: {e}");
-                        std::process::exit(1);
+        let mut bad = false;
+        for p in &cfg.parents {
+            let key = JobKey {
+                lane: p.prefix.clone(),
+                parent_addr: p.payout.clone(),
+                block_addr: cfg.block_payout.clone(),
+            };
+            let up = p.prefix.to_uppercase();
+            match build_job(&cfg, &key) {
+                Ok(j) => {
+                    println!(
+                        "[{up}] OK  BLOCK bits={:08x} · parent daa={} bits={:08x} · payload={}B",
+                        j.block_bits,
+                        j.header.daa_score,
+                        j.parent_bits,
+                        j.coinbase.payload.len()
+                    );
+                    println!(
+                        "[{up}] OK  commitment present, coinbase folds, header canonical, \
+                         share difficulty {:.4} ({} mempool tx dropped)",
+                        trio::target_to_difficulty(j.share_target),
+                        j.dropped_txs
+                    );
+                    match structural_check(&j) {
+                        Ok(t) if t.starts_with("INCONCLUSIVE") => println!(
+                            "[{up}] ??  structural {}",
+                            t.chars().take(120).collect::<String>()
+                        ),
+                        Ok(t) => println!(
+                            "[{up}] OK  structural check {}",
+                            t.chars().take(120).collect::<String>()
+                        ),
+                        Err(e) => {
+                            // A POSITIVE structural complaint is a real defect.
+                            eprintln!("[{up}] STRUCTURAL CHECK FAILED: {e}");
+                            bad = true;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                eprintln!("[triopool:{lane_name}] PROBE FAILED: {e}");
-                std::process::exit(1);
+                Err(e) => {
+                    eprintln!("[{up}] PROBE FAILED: {e}");
+                    bad = true;
+                }
             }
         }
-        return;
+        std::process::exit(if bad { 1 } else { 0 });
     }
 
     let poll = cfg.poll;
     let listen = cfg.listen.clone();
     let info_listen = cfg.info_listen.clone();
-    let lane = Arc::new(Lane {
+    let pool = Arc::new(Pool {
         cfg,
         shared: Mutex::new(Shared {
             current: HashMap::new(),
@@ -1147,61 +1275,53 @@ fn main() {
     });
 
     /*
-     * In POOL mode there is one key and it is known from the config, so build
-     * its job before the listener opens — a miner that connects instantly gets
-     * work rather than silence. Failing here is fatal: a pool with no work has
-     * nothing to serve, and a misconfiguration should be noticed before miners
-     * point at it.
+     * In POOL mode the keys are known from the config, so build their jobs
+     * before the listener opens — a miner that connects instantly gets work
+     * rather than silence.
      *
-     * In SOLO mode there is nothing to build. The payout address arrives with
+     * In SOLO mode there is nothing to build: addresses arrive with
      * `mining.authorize`, and `want()` builds that miner's first job on the
-     * spot. So the startup check becomes a reachability probe instead, which
-     * still catches a dead node or a bad --block-payout at boot.
+     * spot. The startup check becomes a reachability probe instead, which still
+     * catches a dead node or a bad --block-payout at boot. EVERY parent must be
+     * reachable, because a miner may ask for any of them.
      */
-    if lane.cfg.solo {
-        let probe = JobKey {
-            parent: lane.cfg.parent_payout.clone(),
-            block: lane.cfg.block_payout.clone(),
+    for p in pool.cfg.parents.clone() {
+        let key = JobKey {
+            lane: p.prefix.clone(),
+            parent_addr: p.payout.clone(),
+            block_addr: pool.cfg.block_payout.clone(),
         };
-        match build_job(&lane.cfg, &probe) {
-            Ok(_) => println!(
-                "[triopool:{lane_name}] SOLO mode — nodes reachable; miners name their own payout"
-            ),
+        match build_job(&pool.cfg, &key) {
+            Ok(_) => println!("[triopool] {} reachable", p.prefix),
             Err(e) => {
-                eprintln!("[triopool:{lane_name}] nodes are not usable: {e}");
+                eprintln!("[triopool] {} is not usable: {e}", p.prefix);
                 std::process::exit(1);
             }
         }
-    } else {
-        let key = lane.pool_key();
-        match build_job(&lane.cfg, &key) {
-            Ok(j) => {
-                lane.shared.lock().unwrap().publish(Arc::new(j));
-                println!("[triopool:{lane_name}] POOL mode — first job ready");
-            }
-            Err(e) => {
-                eprintln!("[triopool:{lane_name}] cannot build a first job: {e}");
-                std::process::exit(1);
-            }
+    }
+    if !pool.cfg.solo {
+        for k in pool.pool_keys() {
+            pool.want(&k);
         }
+        println!("[triopool] pool-mode jobs ready for every parent");
     }
 
     if let Some(addr) = &info_listen {
         match TcpListener::bind(addr) {
             Ok(l) => {
-                println!("[triopool:{lane_name}] info on {addr}");
-                let me = lane.clone();
+                println!("[triopool] info on {addr}");
+                let me = pool.clone();
                 std::thread::spawn(move || me.serve_info(l));
             }
-            Err(e) => eprintln!("[triopool:{lane_name}] cannot bind info {addr}: {e}"),
+            Err(e) => eprintln!("[triopool] cannot bind info {addr}: {e}"),
         }
     }
 
     if let Some(addr) = &listen {
         match TcpListener::bind(addr) {
             Ok(l) => {
-                println!("[triopool:{lane_name}] stratum on {addr}");
-                let me = lane.clone();
+                println!("[triopool] stratum on {addr}");
+                let me = pool.clone();
                 std::thread::spawn(move || {
                     let mut next = 1u64;
                     for stream in l.incoming() {
@@ -1218,28 +1338,26 @@ fn main() {
                 });
             }
             Err(e) => {
-                eprintln!("[triopool:{lane_name}] cannot bind stratum {addr}: {e}");
+                eprintln!("[triopool] cannot bind stratum {addr}: {e}");
                 std::process::exit(1);
             }
         }
     } else {
-        println!("[triopool:{lane_name}] no --listen: refreshing jobs only, serving nobody");
+        println!("[triopool] no --listen: refreshing jobs only, serving nobody");
     }
 
     /*
-     * Refresh forever, once per key that somebody is actually mining. Kaspa
-     * moves at 10 blocks per second, so essentially every poll produces new
-     * work.
+     * Refresh forever, once per key somebody is actually mining.
      *
      * The key list is snapshotted and the lock RELEASED before any RPC. Each
      * refresh is two network round trips, and holding the mutex across them
-     * would block every miner's notify for the duration — with N solo miners
-     * that is N × latency of stalled job delivery every tick.
+     * would block every miner's notify for the duration — with N keys that is
+     * N × latency of stalled job delivery every tick.
      */
     loop {
         sleep(poll);
         let keys: Vec<JobKey> = {
-            let sh = lane.shared.lock().unwrap();
+            let sh = pool.shared.lock().unwrap();
             sh.wanted.keys().cloned().collect()
         };
         if keys.is_empty() {
@@ -1248,9 +1366,9 @@ fn main() {
             continue;
         }
         for key in keys {
-            match build_job(&lane.cfg, &key) {
+            match build_job(&pool.cfg, &key) {
                 Ok(j) => {
-                    let mut sh = lane.shared.lock().unwrap();
+                    let mut sh = pool.shared.lock().unwrap();
                     // Only publish if the key is still wanted: the miner may
                     // have disconnected during the RPC, and re-inserting here
                     // would resurrect work nobody asked for.
@@ -1260,18 +1378,158 @@ fn main() {
                 }
                 Err(e) => {
                     let n = {
-                        let mut sh = lane.shared.lock().unwrap();
+                        let mut sh = pool.shared.lock().unwrap();
                         sh.stats.refresh_failures += 1;
                         sh.stats.refresh_failures
                     };
                     // Every failure is printed. A pool that quietly stops
                     // producing valid work looks exactly like an idle one.
-                    eprintln!(
-                        "[triopool:{lane_name}] refresh failed for {} ({n}): {e}",
-                        key.parent
-                    );
+                    eprintln!("[triopool] {} refresh failed ({n}): {e}", key.lane);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kas() -> String {
+        format!("kaspa:{}", "q".repeat(61))
+    }
+    fn zks() -> String {
+        format!("zkas:{}", "p".repeat(61))
+    }
+    fn blk() -> String {
+        format!("block1{}", "y".repeat(50))
+    }
+
+    /// The username format the pool is documented with.
+    #[test]
+    fn the_documented_username_parses() {
+        let p = parse_payouts(&format!("{}block:{}{}", kas(), blk(), zks()));
+        assert_eq!(p.parents.get("kaspa"), Some(&kas()));
+        assert_eq!(p.parents.get("zkas"), Some(&zks()));
+        assert_eq!(p.block.as_deref(), Some(blk().as_str()));
+    }
+
+    /// ORDER MUST NOT MATTER. That is the entire reason the segments are
+    /// prefix-tagged rather than positional, so it is asserted over every
+    /// permutation rather than the one the docs happen to show.
+    #[test]
+    fn any_order_gives_the_same_answer() {
+        let b = format!("block:{}", blk());
+        let orders = [
+            format!("{}{}{}", kas(), b, zks()),
+            format!("{}{}{}", kas(), zks(), b),
+            format!("{}{}{}", b, kas(), zks()),
+            format!("{}{}{}", b, zks(), kas()),
+            format!("{}{}{}", zks(), kas(), b),
+            format!("{}{}{}", zks(), b, kas()),
+        ];
+        for u in &orders {
+            let p = parse_payouts(u);
+            assert_eq!(p.parents.get("kaspa"), Some(&kas()), "kaspa in {u}");
+            assert_eq!(p.parents.get("zkas"), Some(&zks()), "zkas in {u}");
+            assert_eq!(p.block.as_deref(), Some(blk().as_str()), "block in {u}");
+        }
+    }
+
+    /// Separators and worker suffixes are noise, not structure.
+    #[test]
+    fn plus_separators_and_worker_suffixes_are_tolerated() {
+        // The earlier `+` format, still configured in miners today.
+        let p = parse_payouts(&format!("{}+{}.rig1", kas(), blk()));
+        assert_eq!(p.parents.get("kaspa"), Some(&kas()));
+        assert_eq!(p.block.as_deref(), Some(blk().as_str()));
+        assert_eq!(p.worker.as_deref(), Some("rig1"));
+
+        // And the bare `block1…` form with no label at all.
+        let q = parse_payouts(&format!("{}{}", kas(), blk()));
+        assert_eq!(q.block.as_deref(), Some(blk().as_str()));
+    }
+
+    /// One chain only is a legitimate configuration, not an error.
+    #[test]
+    fn a_single_parent_is_fine() {
+        let p = parse_payouts(&zks());
+        assert_eq!(p.parents.get("zkas"), Some(&zks()));
+        assert!(p.parents.get("kaspa").is_none());
+        assert!(
+            p.block.is_none(),
+            "no block: segment means fall back to the pool's address"
+        );
+    }
+
+    /// A worker name alone names nothing — which is what makes the refusal in
+    /// `keys_for` fire instead of mining to an empty address.
+    #[test]
+    fn a_worker_name_alone_names_no_addresses() {
+        for u in ["rig1", "", "x", "worker.1"] {
+            let p = parse_payouts(u);
+            assert!(p.parents.is_empty(), "{u:?} must name no parent");
+            assert!(p.block.is_none(), "{u:?} must name no BLOCK address");
+        }
+    }
+
+    /// Tags are matched case-insensitively: firmware upper-cases usernames
+    /// often enough to matter.
+    #[test]
+    fn tags_are_matched_case_insensitively() {
+        let p = parse_payouts(&kas().to_uppercase());
+        assert!(p.parents.contains_key("kaspa"));
+    }
+
+    #[test]
+    fn address_shape_rejects_the_obvious_mistakes() {
+        assert!(looks_like_address(&kas(), "kaspa"));
+        assert!(!looks_like_address(&kas(), "zkas"), "wrong prefix");
+        assert!(!looks_like_address("kaspa:short", "kaspa"), "truncated");
+        assert!(!looks_like_address("rig1", "kaspa"), "a worker name");
+        // Upper case is not in the charset, so a mangled address is caught.
+        assert!(!looks_like_address(&kas().to_uppercase(), "kaspa"));
+    }
+
+    /// The share target must never be harder than either real target: a miner
+    /// only reports hashes beating the share target, so a harder one silently
+    /// discards found blocks.
+    #[test]
+    fn the_share_target_is_never_harder_than_either_real_target() {
+        let parent = compact_to_target(0x1a02_8bd9).expect("kaspa bits");
+        let block = compact_to_target(0x1953_8f60).expect("block bits");
+        for shift in [0u32, 1, 8, 16, 32, 64, 200] {
+            let s = share_target(parent, block, shift);
+            assert!(s >= parent, "shift {shift}: at least as easy as the parent's");
+            assert!(s >= block, "shift {shift}: at least as easy as BLOCK's");
+        }
+        assert_eq!(share_target(parent, block, 255), U256::MAX, "must saturate");
+    }
+
+    /// `pre_pow_words` must be reconstructible from the wire alone. A word or
+    /// byte order mistake here gives a miner that hashes happily and never
+    /// finds anything.
+    #[test]
+    fn the_wire_words_rebuild_the_pre_pow_hash() {
+        let h = KaspaHeader {
+            version: 2,
+            parents_by_level: vec![vec![[0xcc; 32]]],
+            hash_merkle_root: [0xa0; 32],
+            accepted_id_merkle_root: [0x92; 32],
+            utxo_commitment: [0u8; 32],
+            timestamp: 1_796_344_708_588,
+            bits: 436_373_442,
+            nonce: 0,
+            daa_score: 11_271_246,
+            blue_score: 11_231_828,
+            blue_work: vec![0x31, 0xa1, 0xed],
+            pruning_point: [0u8; 32],
+        };
+        let words = pre_pow_words(&h);
+        let mut rebuilt = [0u8; 32];
+        for (i, w) in words.iter().enumerate() {
+            rebuilt[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(rebuilt, h.pre_pow_hash());
     }
 }
