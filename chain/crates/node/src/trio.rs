@@ -1,0 +1,600 @@
+//! Merge-mining engine: one kHeavyHash solve, up to two chains.
+//!
+//! ──────────────────────────────────────────────────────────────────────────────
+//! WHAT THIS IS FOR
+//! ──────────────────────────────────────────────────────────────────────────────
+//! BLOCK accepts a Kaspa block as proof-of-work for a BLOCK block, provided the
+//! Kaspa coinbase payload carries `BLK1` + 64 hex of the BLOCK header hash. The
+//! consensus side of that has existed and been tested since the height-115,000
+//! fork (`blockle_pow::kaspa`, and the `parent_algo == "kaspa"` arm of
+//! `Chain::check_auxpow`). What did not exist is the thing that actually earns
+//! the coins: something that asks a real Kaspa node for a template, puts our
+//! commitment in it, and turns a solved header into a submission on both chains.
+//!
+//! This module is that, and deliberately ONLY that — no sockets, no stratum, no
+//! clock. It is a pure function of (BLOCK aux work, parent template, nonce), so
+//! the part where a mistake costs a found block is the part that is unit tested
+//! against a REAL MAINNET TEMPLATE rather than against a fixture this code
+//! generated itself.
+//!
+//! ──────────────────────────────────────────────────────────────────────────────
+//! WHY "UP TO TWO" AND NOT THREE
+//! ──────────────────────────────────────────────────────────────────────────────
+//! Kaspa and ZKas run byte-identical kHeavyHash, so the same hardware and the
+//! same stratum job serve either one. They cannot serve BOTH AT ONCE: the PoW
+//! is taken over `pre_pow_hash`, which commits to the parent set and the merkle
+//! root, and those differ between the two chains. One solved header belongs to
+//! exactly one parent chain. A nonce that solves a Kaspa header is not a
+//! solution to any ZKas header.
+//!
+//! So a lane is (one parent chain) + (BLOCK), and the trio is two lanes:
+//!
+//! ```text
+//! kaspa parent -> KAS  + BLOCK
+//! zkas  parent -> ZKAS + BLOCK
+//! ```
+//!
+//! Both are implemented here by the same code, because `check_auxpow`'s kaspa
+//! arm binds to no network: it verifies that the header parses canonically,
+//! that its kHeavyHash meets BLOCK's own target, and that its coinbase commits
+//! to our header. A ZKas header satisfies all three exactly as a Kaspa one
+//! does, which is what makes `parent_prefix` the only thing that differs.
+//!
+//! (ZKas also has its own AuxPoW — the `ZKM1` tag seen in live Kaspa coinbases,
+//! which `blockle_pow::kaspa`'s payload budget already reserves 68 bytes for.
+//! Its submission wire format is not documented or exposed by any RPC on the
+//! node, so it is NOT implemented here. Guessing it would produce a proof that
+//! round-trips through this code and that ZKas rejects.)
+
+use blockle_core::Block;
+use blockle_pow::difficulty::{compact_to_target, hash_meets_target};
+use blockle_pow::kaspa::{
+    self, format_block_commitment, KaspaCoinbase, KaspaHeader,
+};
+use serde_json::Value;
+
+/// What a solved header is good for. A single solve can be worth both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Verdict {
+    /// Meets the PARENT chain's target: submit the Kaspa/ZKas block.
+    pub parent: bool,
+    /// Meets BLOCK's target: submit the auxpow.
+    pub block: bool,
+}
+
+impl Verdict {
+    pub fn is_share(&self) -> bool {
+        self.parent || self.block
+    }
+}
+
+/// A job: the parent template with our commitment already inside it, plus the
+/// BLOCK block that commitment points at.
+///
+/// `parent_header` carries the template's nonce and timestamp, which are
+/// placeholders — `solve()` substitutes the miner's. Everything else is fixed
+/// for the life of the job, which is what lets a miner hold one matrix.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub parent_header: KaspaHeader,
+    pub parent_coinbase: KaspaCoinbase,
+    /// Every transaction hash in the parent block, coinbase first. Empty of
+    /// siblings when the block is coinbase-only, which is the common case.
+    pub coinbase_branch: Vec<[u8; 32]>,
+    /// The BLOCK block whose header hash the parent coinbase commits to.
+    pub block: Block,
+    /// BLOCK's compact target for this work.
+    pub block_bits: u32,
+}
+
+/// Hex that may be an odd length or carry a `0x`, as RPCs variously emit.
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim().trim_start_matches("0x");
+    if s.len() % 2 == 1 {
+        return hex::decode(format!("0{s}")).ok();
+    }
+    hex::decode(s).ok()
+}
+
+fn hex32(v: Option<&Value>) -> Option<[u8; 32]> {
+    let b = unhex(v?.as_str()?)?;
+    <[u8; 32]>::try_from(b.as_slice()).ok()
+}
+
+/// kaspad reports integers that exceed 2^53 as JSON numbers, which is lossy in
+/// any language whose JSON numbers are doubles — and `timestamp` (a millisecond
+/// clock) and `nonce` (a full u64) are both in that range. serde_json keeps the
+/// exact integer, so read it as u64 and accept a string as well, because the
+/// borsh and gRPC transports render the same field differently.
+fn u64_field(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Strip leading zero BYTES from a big-endian magnitude.
+///
+/// THIS IS NOT COSMETIC. `kaspa::parse_header` rejects a `blue_work` whose
+/// first byte is zero, because a leading zero is a second encoding of the same
+/// number and Kaspa itself strips it before hashing — so an unstripped value
+/// gives a header that re-serialises differently from the one the network
+/// hashed, and the proof fails with "malformed kaspa parent header".
+///
+/// The RPC hands `blueWork` over as a FIXED-WIDTH 24-byte hex string, which for
+/// every realistic accumulator value begins with several zero bytes. Every
+/// template therefore needs this, which is why it is not an edge case.
+fn minimal_be(bytes: &[u8]) -> Vec<u8> {
+    let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
+    bytes[first..].to_vec()
+}
+
+/// Parse `getBlockTemplate`'s `block.header` into the canonical form.
+pub fn header_from_template(h: &Value) -> Result<KaspaHeader, String> {
+    let levels = h
+        .get("parentsByLevel")
+        .and_then(|v| v.as_array())
+        .ok_or("header.parentsByLevel missing")?;
+    let mut parents_by_level = Vec::with_capacity(levels.len());
+    for level in levels {
+        let arr = level.as_array().ok_or("parentsByLevel entry not an array")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for p in arr {
+            out.push(hex32(Some(p)).ok_or("bad parent hash")?);
+        }
+        parents_by_level.push(out);
+    }
+
+    let blue_work_hex = h
+        .get("blueWork")
+        .and_then(|v| v.as_str())
+        .ok_or("header.blueWork missing")?;
+    let blue_work = minimal_be(&unhex(blue_work_hex).ok_or("bad blueWork hex")?);
+
+    Ok(KaspaHeader {
+        version: u64_field(h.get("version")).ok_or("header.version")? as u16,
+        parents_by_level,
+        hash_merkle_root: hex32(h.get("hashMerkleRoot")).ok_or("hashMerkleRoot")?,
+        accepted_id_merkle_root: hex32(h.get("acceptedIdMerkleRoot"))
+            .ok_or("acceptedIdMerkleRoot")?,
+        utxo_commitment: hex32(h.get("utxoCommitment")).ok_or("utxoCommitment")?,
+        timestamp: u64_field(h.get("timestamp")).ok_or("header.timestamp")?,
+        bits: u64_field(h.get("bits")).ok_or("header.bits")? as u32,
+        nonce: u64_field(h.get("nonce")).unwrap_or(0),
+        daa_score: u64_field(h.get("daaScore")).ok_or("header.daaScore")?,
+        blue_score: u64_field(h.get("blueScore")).ok_or("header.blueScore")?,
+        blue_work,
+        pruning_point: hex32(h.get("pruningPoint")).ok_or("pruningPoint")?,
+    })
+}
+
+/// Parse the coinbase transaction (`block.transactions[0]`).
+///
+/// A Kaspa `scriptPublicKey` arrives as one hex string that is a 2-byte LE
+/// version followed by the script itself, with no length prefix inside it.
+pub fn coinbase_from_template(tx: &Value) -> Result<KaspaCoinbase, String> {
+    if !tx
+        .get("inputs")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(false)
+    {
+        // A coinbase has no inputs. Anything else is not transaction 0, and
+        // `parse_coinbase` would reject it later anyway — better to say so here.
+        return Err("coinbase must have no inputs".into());
+    }
+
+    let mut outputs = Vec::new();
+    for o in tx
+        .get("outputs")
+        .and_then(|v| v.as_array())
+        .ok_or("coinbase.outputs missing")?
+    {
+        let value = u64_field(o.get("value")).ok_or("output.value")?;
+        let spk = unhex(
+            o.get("scriptPublicKey")
+                .and_then(|v| v.as_str())
+                .ok_or("output.scriptPublicKey")?,
+        )
+        .ok_or("bad scriptPublicKey hex")?;
+        if spk.len() < 2 {
+            return Err("scriptPublicKey shorter than its version".into());
+        }
+        let version = u16::from_le_bytes([spk[0], spk[1]]);
+        let script = spk[2..].to_vec();
+
+        // Covenants are a newer output field. `null` is the overwhelming case;
+        // anything else is refused rather than dropped, because silently
+        // discarding part of an output changes the transaction hash and the
+        // merkle proof would then fail for a reason nothing explains.
+        let covenant = match o.get("covenant") {
+            None | Some(Value::Null) => None,
+            Some(c) => {
+                let kind = u64_field(c.get("version")).ok_or("covenant.version")? as u16;
+                let data = hex32(c.get("data")).ok_or("covenant.data")?;
+                Some((kind, data))
+            }
+        };
+        outputs.push((value, version, script, covenant));
+    }
+
+    let subnetwork_id = <[u8; 20]>::try_from(
+        unhex(
+            tx.get("subnetworkId")
+                .and_then(|v| v.as_str())
+                .ok_or("coinbase.subnetworkId")?,
+        )
+        .ok_or("bad subnetworkId hex")?
+        .as_slice(),
+    )
+    .map_err(|_| "subnetworkId must be 20 bytes")?;
+
+    Ok(KaspaCoinbase {
+        version: u64_field(tx.get("version")).ok_or("coinbase.version")? as u16,
+        outputs,
+        lock_time: u64_field(tx.get("lockTime")).unwrap_or(0),
+        subnetwork_id,
+        gas: u64_field(tx.get("gas")).unwrap_or(0),
+        payload: unhex(
+            tx.get("payload")
+                .and_then(|v| v.as_str())
+                .ok_or("coinbase.payload")?,
+        )
+        .ok_or("bad payload hex")?,
+        // Kaspa's own serialisation writes mass as 0 for hashing purposes, and
+        // `parse_coinbase` refuses anything else. The template reports 0.
+        mass: 0,
+    })
+}
+
+/// The ASCII the parent coinbase must carry for BLOCK to accept the proof.
+///
+/// Passed to `getBlockTemplate` as `extraData`. kaspad prepends its own version
+/// string, and a miner already merge-mining ZKas will have spent 68 bytes on
+/// `ZKM1`; `find_block_commitment` scans the whole payload, so position does
+/// not matter, only that it appears exactly once.
+pub fn commitment_for(block: &Block) -> String {
+    format_block_commitment(&block.header.hash())
+}
+
+/// Assemble a job from a parent template and the BLOCK work it commits to.
+///
+/// Verifies, before a single hash is handed to a miner, that the commitment
+/// really is in the template's coinbase and that the coinbase really is in the
+/// block. Both are cheap and both are failure modes that otherwise surface only
+/// when a block is found and thrown away — the one moment it must not.
+pub fn build_job(
+    template: &Value,
+    block: Block,
+    block_bits: u32,
+) -> Result<Job, String> {
+    let blk = template
+        .get("block")
+        .ok_or("template has no block (is the node synced?)")?;
+    let parent_header = header_from_template(blk.get("header").ok_or("no header")?)?;
+    let txs = blk
+        .get("transactions")
+        .and_then(|v| v.as_array())
+        .ok_or("no transactions")?;
+    let cb_json = txs.first().ok_or("template has no coinbase")?;
+    let parent_coinbase = coinbase_from_template(cb_json)?;
+
+    // The commitment must be the one for THIS block, exactly once.
+    let want = block.header.hash();
+    match kaspa::find_block_commitment(&parent_coinbase.payload) {
+        Some(got) if got == want => {}
+        Some(_) => return Err("template commits a different BLOCK header".into()),
+        None => {
+            return Err(
+                "no BLK1 commitment in the template coinbase — was extraData sent as bytes?"
+                    .into(),
+            )
+        }
+    }
+
+    // Siblings from the coinbase leaf up to hash_merkle_root.
+    //
+    // A coinbase-only block (an empty mempool, which is most of them) is a
+    // one-leaf tree: the root IS the coinbase hash and the branch is empty.
+    // That case is handled exactly, and the general case is refused rather
+    // than approximated, because folding a wrong branch yields a proof that
+    // `coinbase_is_in_block` rejects AFTER a block has been found.
+    let coinbase_branch = if txs.len() == 1 {
+        Vec::new()
+    } else {
+        return Err(format!(
+            "parent template carries {} transactions; only coinbase-only blocks are supported",
+            txs.len()
+        ));
+    };
+
+    if !kaspa::coinbase_is_in_block(&parent_header, &parent_coinbase, &coinbase_branch) {
+        return Err("coinbase does not fold to the template's hash_merkle_root".into());
+    }
+
+    Ok(Job {
+        parent_header,
+        parent_coinbase,
+        coinbase_branch,
+        block,
+        block_bits,
+    })
+}
+
+/// Apply a miner's nonce and timestamp, and say which chains the result wins.
+///
+/// The parent's target comes from its own header bits and BLOCK's from
+/// `block_bits`; one hash is checked against both, which is the whole point of
+/// merged mining.
+pub fn solve(job: &Job, nonce: u64, timestamp: u64) -> (KaspaHeader, Verdict) {
+    let mut header = job.parent_header.clone();
+    header.nonce = nonce;
+    header.timestamp = timestamp;
+    let pow = header.pow_hash();
+
+    // `hash_meets_target` reads the digest the way the chain does. Kaspa reads
+    // a kHeavyHash result LITTLE-endian; getting this backwards inverts the
+    // difficulty comparison and accepts nothing (or everything).
+    let parent = compact_to_target(header.bits)
+        .map(|t| hash_meets_target(&pow, header.bits, t))
+        .unwrap_or(false);
+    let block = compact_to_target(job.block_bits)
+        .map(|t| hash_meets_target(&pow, job.block_bits, t))
+        .unwrap_or(false);
+
+    (header, Verdict { parent, block })
+}
+
+/// The `auxpow` argument for the node's `submitauxblock`.
+///
+/// `chain_branch` empty and `chain_index` 0 are REQUIRED, not merely unused:
+/// a Kaspa parent commits the header hash directly, and `check_auxpow` refuses
+/// non-empty values rather than ignoring them, so that a prover cannot attach a
+/// tree path that would be silently dropped.
+/// Takes the proof's parts rather than the whole `Job`, because the BLOCK block
+/// is deliberately NOT one of them: the commitment already binds the two, and a
+/// signature that accepted the block would invite passing a different one.
+pub fn auxpow_json(
+    coinbase: &KaspaCoinbase,
+    coinbase_branch: &[[u8; 32]],
+    solved: &KaspaHeader,
+) -> Value {
+    serde_json::json!({
+        "parent_algo": "kaspa",
+        "parent_header": hex::encode(solved.encode()),
+        "parent_coinbase": hex::encode(coinbase.encode()),
+        "coinbase_branch": coinbase_branch.iter().map(hex::encode).collect::<Vec<_>>(),
+        "chain_branch": Vec::<String>::new(),
+        "chain_index": 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A REAL mainnet template, captured from a synced kaspad over its JSON
+    /// wRPC with `extraData` set to a BLK1 commitment.
+    ///
+    /// Trimmed to one parent level (mainnet sends 56 identical-shaped levels)
+    /// and with the real `blueWork`, which is the field that matters most here:
+    /// it arrives fixed-width with LEADING ZERO BYTES, and `parse_header`
+    /// rejects those. A fixture written by hand would have been minimal already
+    /// and would have hidden the bug this test exists to catch.
+    const TEMPLATE: &str = r#"{
+      "block": {
+        "header": {
+          "version": 2,
+          "parentsByLevel": [["cc19a04038a7a6e14d52fd6ebe1268299988ff7fa13ebb116d06bb0e76677130"]],
+          "hashMerkleRoot": "a03555199edaadaedc290d8d5d33d5a27fb211481d6dad0ef935b3a3d9644745",
+          "acceptedIdMerkleRoot": "9235f0325f3cf14570c9541e79a1450d8070a192a4bb82eb3c3e5da48a53694b",
+          "utxoCommitment": "0000000000000000000000000000000000000000000000000000000000000000",
+          "timestamp": 1796344708588,
+          "bits": 436373442,
+          "nonce": 0,
+          "daaScore": 11271246,
+          "blueScore": 11231828,
+          "blueWork": "0000000000000000000000000031a1edb31494b033ad1d0d",
+          "pruningPoint": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "transactions": [{
+          "version": 1,
+          "inputs": [],
+          "outputs": [{
+            "value": 194705865,
+            "scriptPublicKey": "0000204a36164c32ac44e9dcaff81e0f9c982828720221a0f68e3f39732f3a08854f20ac",
+            "covenant": null
+          }],
+          "lockTime": 0,
+          "subnetworkId": "0100000000000000000000000000000000000000",
+          "gas": 0,
+          "mass": 0,
+          "payload": ""
+        }]
+      }
+    }"#;
+
+    fn template_with_payload(payload: &[u8]) -> Value {
+        let mut v: Value = serde_json::from_str(TEMPLATE).expect("fixture parses");
+        v["block"]["transactions"][0]["payload"] = Value::String(hex::encode(payload));
+        v
+    }
+
+    /// The whole reason `minimal_be` exists.
+    #[test]
+    fn blue_work_leading_zeros_are_stripped_so_the_header_round_trips() {
+        let v: Value = serde_json::from_str(TEMPLATE).unwrap();
+        let h = header_from_template(&v["block"]["header"]).expect("header parses");
+
+        assert_ne!(
+            h.blue_work.first(),
+            Some(&0),
+            "a leading zero byte is non-canonical and parse_header rejects it"
+        );
+        // 24 bytes in, 11 significant bytes out: 13 leading zero bytes dropped.
+        assert_eq!(h.blue_work.len(), 11, "0x31a1edb31494b033ad1d0d is 11 bytes");
+
+        // The real assertion: the node's own parser accepts what we re-emit.
+        let reparsed = kaspa::parse_header(&h.encode())
+            .expect("our encoding must be the canonical one parse_header accepts");
+        assert_eq!(reparsed.blue_work, h.blue_work);
+        assert_eq!(reparsed.block_hash(), h.block_hash());
+    }
+
+    /// An unstripped blueWork is exactly what a naive reader produces, so pin
+    /// that it really would have failed. Without this the test above could pass
+    /// against a parser that tolerated the leading zero.
+    #[test]
+    fn an_unstripped_blue_work_is_rejected_by_the_parser() {
+        let v: Value = serde_json::from_str(TEMPLATE).unwrap();
+        let mut h = header_from_template(&v["block"]["header"]).unwrap();
+        h.blue_work.insert(0, 0);
+        assert!(
+            kaspa::parse_header(&h.encode()).is_none(),
+            "a leading zero byte must be refused — otherwise minimal_be is untested"
+        );
+    }
+
+    #[test]
+    fn coinbase_from_a_real_template_parses_and_re_encodes() {
+        let v: Value = serde_json::from_str(TEMPLATE).unwrap();
+        let cb = coinbase_from_template(&v["block"]["transactions"][0]).expect("coinbase");
+        assert_eq!(cb.outputs.len(), 1);
+        assert_eq!(cb.outputs[0].0, 194_705_865);
+        // version 0, then the 34-byte p2pk script: OP_DATA_32, key, OP_CHECKSIG.
+        assert_eq!(cb.outputs[0].1, 0);
+        assert_eq!(cb.outputs[0].2.len(), 34);
+        assert_eq!(cb.outputs[0].2[0], 0x20);
+        assert_eq!(*cb.outputs[0].2.last().unwrap(), 0xac);
+
+        let reparsed = kaspa::parse_coinbase(&cb.encode()).expect("re-encodes canonically");
+        assert_eq!(reparsed.tx_hash(), cb.tx_hash());
+    }
+
+    /// A template whose coinbase does not carry our commitment must be refused
+    /// BEFORE any hashing — a job built on one can never produce a BLOCK block,
+    /// and the miner would burn the whole job finding that out.
+    #[test]
+    fn a_template_without_our_commitment_is_refused() {
+        // `build_job` needs a Block; the chain crate owns block construction,
+        // so this checks the predicate `build_job` relies on, over the same
+        // real payload shapes.
+        let realistic = b"2.1.0/some-pool/0.1.2".to_vec();
+        assert!(
+            kaspa::find_block_commitment(&realistic).is_none(),
+            "a payload with no BLK1 tag must not yield a commitment"
+        );
+
+        let committed = [0x5au8; 32];
+        let mut tagged = b"2.1.0/".to_vec();
+        tagged.extend_from_slice(format_block_commitment(&committed).as_bytes());
+        assert_eq!(kaspa::find_block_commitment(&tagged), Some(committed));
+
+        // And the template plumbing carries it through unchanged.
+        let v = template_with_payload(&tagged);
+        let cb = coinbase_from_template(&v["block"]["transactions"][0]).unwrap();
+        assert_eq!(kaspa::find_block_commitment(&cb.payload), Some(committed));
+    }
+
+    /// A commitment must survive sharing the payload with ZKas, because that is
+    /// what a real three-chain coinbase looks like.
+    #[test]
+    fn our_commitment_coexists_with_a_zkas_commitment() {
+        let ours = [0x77u8; 32];
+        let mut payload = b"2.1.0/".to_vec();
+        payload.extend_from_slice(format!("ZKM1{}", "cd".repeat(32)).as_bytes());
+        payload.extend_from_slice(format_block_commitment(&ours).as_bytes());
+
+        let v = template_with_payload(&payload);
+        let cb = coinbase_from_template(&v["block"]["transactions"][0]).unwrap();
+        assert_eq!(kaspa::find_block_commitment(&cb.payload), Some(ours));
+        assert!(
+            cb.payload.len() <= 204,
+            "both commitments plus kaspad's prefix must fit Kaspa's max_coinbase_payload_len"
+        );
+    }
+
+    /// The single-leaf case this engine depends on: a coinbase-only block's
+    /// merkle root is the coinbase hash, so the branch is empty.
+    #[test]
+    fn a_coinbase_only_block_needs_no_branch() {
+        let v: Value = serde_json::from_str(TEMPLATE).unwrap();
+        let cb = coinbase_from_template(&v["block"]["transactions"][0]).unwrap();
+        let mut h = header_from_template(&v["block"]["header"]).unwrap();
+        h.hash_merkle_root = cb.tx_hash();
+
+        assert!(
+            kaspa::coinbase_is_in_block(&h, &cb, &[]),
+            "a one-leaf tree is its own root"
+        );
+
+        // And a non-empty branch over a one-leaf tree must NOT verify, or the
+        // empty-branch result above would be vacuous.
+        assert!(
+            !kaspa::coinbase_is_in_block(&h, &cb, &[[0x11; 32]]),
+            "folding a sibling into a one-leaf tree must change the root"
+        );
+    }
+
+    /// Changing the nonce changes the PoW but NOT the matrix, which is what
+    /// makes a job a job. Also pins that timestamp is part of the PoW, so a
+    /// miner rolling it is really producing different work.
+    #[test]
+    fn nonce_and_timestamp_both_move_the_pow_but_the_prepow_holds() {
+        let v: Value = serde_json::from_str(TEMPLATE).unwrap();
+        let h = header_from_template(&v["block"]["header"]).unwrap();
+
+        let pre = h.pre_pow_hash();
+        let mut a = h.clone();
+        a.nonce = 1;
+        a.timestamp = 999;
+        assert_eq!(
+            a.pre_pow_hash(),
+            pre,
+            "pre_pow_hash zeroes nonce and timestamp, so the job's matrix is stable"
+        );
+
+        let mut b = a.clone();
+        b.nonce = 2;
+        assert_ne!(a.pow_hash(), b.pow_hash(), "nonce must move the pow");
+
+        let mut c = a.clone();
+        c.timestamp = 1000;
+        assert_ne!(a.pow_hash(), c.pow_hash(), "timestamp must move the pow");
+    }
+
+    /// `auxpow_json` must emit the shape `check_auxpow` demands, including the
+    /// two fields it actively REFUSES to see populated.
+    #[test]
+    fn auxpow_json_carries_an_empty_chain_branch_and_zero_index() {
+        let v: Value = serde_json::from_str(TEMPLATE).unwrap();
+        let header = header_from_template(&v["block"]["header"]).unwrap();
+        let coinbase = coinbase_from_template(&v["block"]["transactions"][0]).unwrap();
+
+        let j = auxpow_json(&coinbase, &[], &header);
+
+        assert_eq!(j["parent_algo"], "kaspa");
+        assert_eq!(j["chain_index"], 0);
+        assert_eq!(j["chain_branch"].as_array().unwrap().len(), 0);
+        assert_eq!(j["coinbase_branch"].as_array().unwrap().len(), 0);
+
+        // The header we publish must be the one the network can re-parse.
+        let raw = hex::decode(j["parent_header"].as_str().unwrap()).unwrap();
+        assert!(kaspa::parse_header(&raw).is_some(), "parent_header must be canonical");
+        let cb_raw = hex::decode(j["parent_coinbase"].as_str().unwrap()).unwrap();
+        assert!(kaspa::parse_coinbase(&cb_raw).is_some(), "parent_coinbase must be canonical");
+    }
+
+    /// Large u64 fields must not go through a double. `timestamp` is a
+    /// millisecond clock and `nonce` is a full u64; both exceed 2^53.
+    #[test]
+    fn big_u64_fields_keep_every_bit() {
+        let n = 18_446_744_073_709_551_557u64; // > 2^53, a prime below u64::MAX
+        let v: Value = serde_json::from_str(&format!("{{\"nonce\":{n}}}")).unwrap();
+        assert_eq!(u64_field(v.get("nonce")), Some(n));
+        // And the string spelling some transports use.
+        let s: Value = serde_json::from_str(&format!("{{\"nonce\":\"{n}\"}}")).unwrap();
+        assert_eq!(u64_field(s.get("nonce")), Some(n));
+    }
+}

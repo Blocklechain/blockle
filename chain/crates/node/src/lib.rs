@@ -9,3 +9,4 @@ pub mod walletfile;
 pub mod p2p;
 pub mod storage;
 pub mod stratum;
+pub mod trio;
