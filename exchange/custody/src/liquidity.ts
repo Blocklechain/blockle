@@ -59,6 +59,41 @@ export const NOTHING_HALTED: HaltSource = {
 	reason: () => "",
 };
 
+/**
+ * Can a customer actually be handed a receive address for this asset today?
+ *
+ * WHY THIS EXISTS. An asset with no inventory used to be reported as "no
+ * liquidity on this network right now", which is true and useless: it reads as
+ * a transient outage on a venue that has simply never been funded. The better
+ * message is that deposits are open and trading follows — but ONLY where a
+ * deposit can genuinely be received.
+ *
+ * Telling a customer to deposit into an asset whose address path does not work
+ * is the single worst thing this service could say. It is the exact failure the
+ * listing registry's header warns about: "a lie that costs someone a deposit
+ * into an address that does not exist". So the invitation is gated on evidence,
+ * and the evidence is supplied here rather than assumed from configuration —
+ * a BitGo wallet existing is NOT proof that address minting works, which is why
+ * ETH, SOL and BNB have wallets and have never issued an address.
+ */
+export interface DepositRail {
+	/**
+	 * `network` is undefined for a single-chain asset, matching the rule on
+	 * `NetworkLiquidity.native`.
+	 */
+	canReceive(asset: string, network: string | undefined): boolean;
+}
+
+/**
+ * The default: NOTHING is depositable.
+ *
+ * Fail closed, deliberately. A caller that forgets to supply a rail gets the
+ * reticent message ("not available yet") rather than an invitation to deposit
+ * into a rail nobody has verified. The failure mode of forgetting must be
+ * silence, not a promise.
+ */
+export const NO_DEPOSITS: DepositRail = { canReceive: () => false };
+
 export interface NetworkLiquidity {
 	/**
 	 * The chain id — or, for a SINGLE-CHAIN asset, the asset symbol.
@@ -95,6 +130,17 @@ export interface NetworkLiquidity {
 	readonly open: boolean;
 	/** Why it is closed, in words a customer can act on. */
 	readonly closedReason: string | undefined;
+	/**
+	 * TRUE when the chain cannot pay out yet but CAN take a deposit.
+	 *
+	 * Distinct from `open` on purpose: `open` governs withdrawals and trading,
+	 * and this governs whether the deposit screen should offer the asset. A row
+	 * can be closed and depositable at the same time, which is precisely the
+	 * state of an asset the venue has listed but not yet funded.
+	 *
+	 * NEVER true while `halted` — see the halt branch below.
+	 */
+	readonly depositOnly: boolean;
 }
 
 export interface AssetLiquidity {
@@ -129,11 +175,30 @@ export function assetLiquidity(
 	symbol: string,
 	commitments: CommitmentSource,
 	halts: HaltSource = NOTHING_HALTED,
+	rail: DepositRail = NO_DEPOSITS,
 ): AssetLiquidity {
 	const def = ASSETS[symbol];
 	if (def === undefined) throw new Error(`unknown asset ${symbol}`);
 
 	const inventory = ledger.custodyByNetwork(symbol);
+	/*
+	 * DOES THE VENUE HOLD THIS ASSET AT ALL, anywhere?
+	 *
+	 * Needed before the per-network loop because it decides which of three
+	 * different things an empty chain means, and they are not interchangeable:
+	 *
+	 *   held elsewhere  -> this NETWORK is dry; the asset is fine and the
+	 *                      customer should be sent to the chain that has it
+	 *   held nowhere,   -> the venue has never been funded; deposits are the
+	 *   rail proven        way in, and saying so is useful
+	 *   held nowhere,   -> nothing a customer can do here
+	 *   no rail
+	 *
+	 * Conflating the first with the third is what the earlier wording did, and
+	 * it is the worse direction to err: it tells someone an asset is
+	 * unavailable while the venue is holding it one chain over.
+	 */
+	const heldAnywhere = [...inventory.values()].reduce((a, b) => a + b, 0n);
 	const committed = commitments.committedByNetwork(symbol);
 	const halted = halts.halted(symbol);
 	const haltReason = halts.reason(symbol);
@@ -157,15 +222,52 @@ export function assetLiquidity(
 
 		let open = true;
 		let closedReason: string | undefined;
+		let depositOnly = false;
 		if (halted) {
+			/*
+			 * A HALT IS A SAFETY INTERLOCK AND IS NOT SOFTENED.
+			 *
+			 * `halted` means reconciliation found the books and custody
+			 * disagreeing. Deposits are NOT invited in that state and the
+			 * wording stays blunt: crediting a new deposit into an asset whose
+			 * accounting is already broken makes the break worse and harder to
+			 * unwind. `depositOnly` stays false here, deliberately.
+			 */
 			open = false;
 			closedReason = `temporarily unavailable: ${haltReason}`;
 		} else if (available < floor) {
 			open = false;
-			closedReason =
-				promised > 0n && held >= floor
-					? "fully committed to withdrawals already in progress"
-					: "no liquidity on this network right now";
+			if (promised > 0n && held >= floor) {
+				// Inventory exists but is spoken for. Not a funding problem,
+				// and not something a deposit from this customer fixes.
+				closedReason = "fully committed to withdrawals already in progress";
+			} else if (heldAnywhere >= floor) {
+				/*
+				 * THE ASSET IS FINE; THIS CHAIN IS DRY. Unchanged wording,
+				 * because it was always right for this case — the venue holds
+				 * the asset, just not here, and `canPay` tells the caller which
+				 * network to use instead.
+				 */
+				closedReason = "no liquidity on this network right now";
+			} else if (rail.canReceive(symbol, networkOf(id))) {
+				/*
+				 * THE "COMING SOON" STATE, and it is an invitation only because
+				 * the rail is known to work. Phrased as what the customer can
+				 * do now and what happens next, with no date attached — a date
+				 * would be a promise about funding nobody here controls.
+				 */
+				closedReason =
+					"deposits are open — trading and withdrawals open once the " +
+					"venue holds a float on this network";
+				depositOnly = true;
+			} else {
+				/*
+				 * Reticent on purpose. Nothing held anywhere AND no verified way
+				 * to receive any, so there is nothing a customer can usefully do
+				 * and nothing to invite them into.
+				 */
+				closedReason = "not available yet";
+			}
 		}
 
 		const chain = networkOf(id);
@@ -178,6 +280,7 @@ export function assetLiquidity(
 			available,
 			open,
 			closedReason,
+			depositOnly,
 		};
 	});
 

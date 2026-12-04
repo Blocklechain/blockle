@@ -76,6 +76,7 @@ import { Listings, QUESTIONS, sendmailMailer } from "./listings";
 import { REST_MOUNT, matchRest, restIndex } from "./restapi";
 import { Withdrawals, type Policy as WdPolicy } from "./withdrawals";
 import { UserTotp, TwoFactorError } from "./usertotp";
+import { evidenceFromDb, railFromEvidence } from "./depositrail";
 import { canPay } from "./liquidity";
 import { pinAndVerify } from "./ipv4";
 import { DEFAULT_FEES, disclose } from "./fees";
@@ -1986,8 +1987,30 @@ export function start(): void {
 		notifyTo: process.env.LISTING_NOTIFY ?? "alex@blockle.org",
 	});
 	const wdCommitments = commitmentsFrom(wdb);
+
+	/*
+	 * WHICH ASSETS MAY BE ADVERTISED AS DEPOSITABLE.
+	 *
+	 * An asset with no inventory used to report "no liquidity on this network
+	 * right now" — true, and read by a customer as a transient outage on a
+	 * venue that has simply never been funded. The useful message is that
+	 * deposits are open and trading follows, but that is an INVITATION, and an
+	 * invitation onto a rail that cannot issue an address is the worst sentence
+	 * this service could produce.
+	 *
+	 * So it is gated on evidence from the database rather than on
+	 * configuration. A configured custody route is not proof: ETH, SOL and BNB
+	 * have BitGo wallets with root addresses and have never minted a single
+	 * customer address. See depositrail.ts.
+	 *
+	 * Built ONCE here, not per request: it caches, and the facts underneath it
+	 * change when an operator provisions a rail, not mid-request. A restart
+	 * picks up a newly-provisioned asset.
+	 */
+	const depositRail = railFromEvidence(evidenceFromDb(wdb));
+
 	const liquidityOf = (symbol: string) =>
-		assetLiquidity(wledger, symbol, wdCommitments, haltsFrom());
+		assetLiquidity(wledger, symbol, wdCommitments, haltsFrom(), depositRail);
 
 	// ---- admin ------------------------------------------------------------
 	//
