@@ -52,7 +52,7 @@
 //! and block counters: the first real miner is an experiment, and it should be
 //! possible to see whether its shares are landing.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,6 +84,7 @@ struct Config {
     info_listen: Option<String>,
     poll: Duration,
     share_shift: u32,
+    solo: bool,
     probe: bool,
 }
 
@@ -103,7 +104,17 @@ OPTIONS
   --info <host:port>       HTTP status endpoint        [off]
   --poll <secs>            job refresh interval        [5]
   --share-shift <bits>     share target easier by 2^n  [16]
-  --probe                  build one job, report, exit"
+  --solo                   pay the MINER, not the pool
+  --probe                  build one job, report, exit
+
+SOLO MODE
+  The stratum username IS the payout address, and the parent coinbase pays it
+  directly — the pool never holds the reward and could not take a cut.
+
+      <parentAddr>[+<blockAddr>][.<worker>]
+
+  e.g.  kaspa:qq...abc+block1y7...xyz.rig1
+  With no +blockAddr, BLOCK rewards go to --block-payout."
     );
     std::process::exit(2);
 }
@@ -119,6 +130,7 @@ fn parse_args() -> Config {
         info_listen: None,
         poll: Duration::from_secs(5),
         share_shift: 16,
+        solo: false,
         probe: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -147,6 +159,10 @@ fn parse_args() -> Config {
             "--info" => c.info_listen = Some(value(i)),
             "--poll" => c.poll = Duration::from_secs(value(i).parse().unwrap_or_else(|_| usage())),
             "--share-shift" => c.share_shift = value(i).parse().unwrap_or_else(|_| usage()),
+            "--solo" => {
+                c.solo = true;
+                took_value = false;
+            }
             "--probe" => {
                 c.probe = true;
                 took_value = false;
@@ -219,7 +235,17 @@ fn block_rpc(cfg: &Config, method: &str, params: Value) -> Result<Value, String>
 
 // ── jobs ─────────────────────────────────────────────────────────────────────
 
+/// Who a job pays. In pool mode there is one of these; in solo mode there is
+/// one per connected miner, because the payout address is baked into the
+/// template the parent node builds and cannot be changed afterwards.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct JobKey {
+    parent: String,
+    block: String,
+}
+
 struct Job {
+    key: JobKey,
     id: u64,
     /// The template EXACTLY as kaspad returned it. `submitBlock` sends this
     /// back with only the nonce patched, so there is no path where our own
@@ -252,11 +278,27 @@ struct Stats {
 }
 
 struct Shared {
-    current: Option<Arc<Job>>,
+    /// The newest job for each payout key. One entry in pool mode; one per
+    /// connected miner in solo mode.
+    current: HashMap<JobKey, Arc<Job>>,
+    /// Recent jobs across all keys, for looking up a submission. A share
+    /// against the job before last is normal, so this cannot be just `current`.
     history: VecDeque<Arc<Job>>,
-    generation: u64,
+    /// How many clients need work for each key. A key with no clients stops
+    /// being refreshed, so a disconnected solo miner costs nothing.
+    wanted: HashMap<JobKey, usize>,
     stats: Stats,
     clients: u64,
+}
+
+impl Shared {
+    fn publish(&mut self, job: Arc<Job>) {
+        self.history.push_back(job.clone());
+        while self.history.len() > JOB_HISTORY {
+            self.history.pop_front();
+        }
+        self.current.insert(job.key.clone(), job);
+    }
 }
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -281,10 +323,44 @@ fn share_target(parent: U256, block: U256, shift: u32) -> U256 {
 
 /// Ask BLOCK for aux work, ask the parent for a template committing to it, and
 /// validate the result the way consensus will.
-fn build_job(cfg: &Config) -> Result<Job, String> {
+/// Split a stratum username into the addresses it names.
+///
+/// `<parentAddr>[+<blockAddr>][.<worker>]`. The worker suffix is conventional
+/// in every mining client and is discarded; the `+` form is how a solo miner
+/// says where its BLOCK rewards should go.
+///
+/// Shape is checked, not the checksum: the parent node validates the address
+/// authoritatively when it builds the template, and duplicating a CashAddr
+/// checksum here would be a second implementation to keep correct. What this
+/// DOES catch is the common disaster — a username that is a worker name rather
+/// than an address, which in solo mode would otherwise mine to nothing.
+fn addresses_from_username(user: &str, cfg: &Config) -> Result<JobKey, String> {
+    let head = user.split('.').next().unwrap_or("").trim();
+    let (parent, block) = match head.split_once('+') {
+        Some((p, b)) => (p.trim(), b.trim()),
+        None => (head, cfg.block_payout.as_str()),
+    };
+    let want = format!("{}:", cfg.parent_prefix);
+    if !parent.starts_with(&want) {
+        return Err(format!(
+            "solo mode needs your {want}… address as the stratum username, got {head:?}"
+        ));
+    }
+    // A version-0 Schnorr address is 61 data characters after the prefix.
+    let body = &parent[want.len()..];
+    if body.len() < 50 || !body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+        return Err(format!("{parent:?} is not a well-formed {want}address"));
+    }
+    if !block.starts_with("block1") {
+        return Err(format!("{block:?} is not a block1… address"));
+    }
+    Ok(JobKey { parent: parent.to_string(), block: block.to_string() })
+}
+
+fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
     // Algo "kaspa", NOT "kheavyhash": the latter is a different, synthetic
     // 80-byte-parent lane whose work no Kaspa header can ever satisfy.
-    let aux = block_rpc(cfg, "createauxblock", json!([cfg.block_payout, "kaspa"]))?;
+    let aux = block_rpc(cfg, "createauxblock", json!([key.block, "kaspa"]))?;
     let block_hash_hex = aux
         .get("hash")
         .and_then(|v| v.as_str())
@@ -307,7 +383,7 @@ fn build_job(cfg: &Config) -> Result<Job, String> {
     let template = parent_rpc(
         cfg,
         "getBlockTemplate",
-        json!({ "payAddress": cfg.parent_payout, "extraData": tag }),
+        json!({ "payAddress": key.parent, "extraData": tag }),
     )?;
 
     if template.get("isSynced").and_then(|v| v.as_bool()) == Some(false) {
@@ -388,6 +464,7 @@ fn build_job(cfg: &Config) -> Result<Job, String> {
         .ok_or_else(|| format!("BLOCK bits {block_bits:08x} are not a valid target"))?;
 
     Ok(Job {
+        key: key.clone(),
         id: JOB_SEQ.fetch_add(1, Ordering::Relaxed),
         timestamp: header.timestamp,
         share_target: share_target(parent_target, block_target, cfg.share_shift),
@@ -592,6 +669,56 @@ impl Lane {
         self.cfg.parent_prefix.to_uppercase()
     }
 
+    /// The single key every miner shares in pool mode.
+    fn pool_key(&self) -> JobKey {
+        JobKey {
+            parent: self.cfg.parent_payout.clone(),
+            block: self.cfg.block_payout.clone(),
+        }
+    }
+
+    /// Register interest in a key, and build its first job immediately.
+    ///
+    /// Built here rather than on the next poll tick so a miner that has just
+    /// authorized is not left idle for up to `--poll` seconds. In solo mode
+    /// that is every single connection.
+    fn want(self: &Arc<Self>, key: &JobKey) {
+        let fresh = {
+            let mut sh = self.shared.lock().unwrap();
+            *sh.wanted.entry(key.clone()).or_insert(0) += 1;
+            !sh.current.contains_key(key)
+        };
+        if fresh {
+            match build_job(&self.cfg, key) {
+                Ok(j) => self.shared.lock().unwrap().publish(Arc::new(j)),
+                Err(e) => eprintln!(
+                    "[triopool:{}] cannot build a first job for {}: {e}",
+                    self.lane(),
+                    key.parent
+                ),
+            }
+        }
+    }
+
+    /// Drop interest. The last client to leave takes the key's work with it, so
+    /// a solo miner that disconnects stops costing two RPCs every poll.
+    fn unwant(self: &Arc<Self>, key: &JobKey) {
+        let mut sh = self.shared.lock().unwrap();
+        let gone = match sh.wanted.get_mut(key) {
+            Some(n) => {
+                *n = n.saturating_sub(1);
+                *n == 0
+            }
+            None => false,
+        };
+        if gone {
+            sh.wanted.remove(key);
+            sh.current.remove(key);
+            // `history` is deliberately left alone: a share for the job this
+            // miner was working on may still be in flight.
+        }
+    }
+
     /// Handle one miner connection for its whole life.
     fn serve_client(self: &Arc<Self>, sock: TcpStream, peer: String, id: u64) {
         let lane = self.lane();
@@ -613,20 +740,34 @@ impl Lane {
         }
         println!("[triopool:{lane}] miner {id} connected ({peer})");
 
-        let mut last_gen = 0u64;
+        let mut last_job_id = 0u64;
         let mut worker = String::new();
-        let mut authorized = false;
+        // In pool mode every miner shares one key and gets work immediately.
+        // In solo mode the key is unknown until `mining.authorize` names the
+        // address, so there is nothing to mine until then.
+        let mut key: Option<JobKey> = if self.cfg.solo {
+            None
+        } else {
+            Some(self.pool_key())
+        };
+        if let Some(k) = &key {
+            self.want(k);
+        }
         let mut line = String::new();
 
         loop {
-            // Push a new job the moment one exists.
-            let pending = {
-                let sh = self.shared.lock().unwrap();
-                if sh.generation != last_gen {
-                    last_gen = sh.generation;
-                    sh.current.clone()
-                } else {
-                    None
+            // Push a new job for THIS miner's key the moment one exists.
+            let pending = match &key {
+                None => None,
+                Some(k) => {
+                    let sh = self.shared.lock().unwrap();
+                    match sh.current.get(k) {
+                        Some(j) if j.id != last_job_id => {
+                            last_job_id = j.id;
+                            Some(j.clone())
+                        }
+                        _ => None,
+                    }
                 }
             };
             if let Some(job) = pending {
@@ -684,9 +825,11 @@ impl Lane {
                     if !ok {
                         break;
                     }
-                    // Hand out work immediately rather than waiting for the
+                    // Re-send work immediately rather than waiting for the
                     // next refresh; an idle miner after subscribe looks broken.
-                    last_gen = 0;
+                    // In solo mode there is nothing to send until authorize
+                    // names an address, and the loop handles that.
+                    last_job_id = 0;
                 }
                 "mining.authorize" => {
                     worker = msg
@@ -695,20 +838,58 @@ impl Lane {
                         .and_then(|w| w.as_str())
                         .unwrap_or("")
                         .to_string();
-                    authorized = true;
-                    println!("[triopool:{lane}] miner {id} authorized as {worker:?}");
-                    if send_line(
-                        &mut out,
-                        &json!({ "id": req_id, "result": true, "error": null }),
-                    )
-                    .is_err()
-                    {
-                        break;
+
+                    if self.cfg.solo {
+                        match addresses_from_username(&worker, &self.cfg) {
+                            Ok(k) => {
+                                println!(
+                                    "[triopool:{lane}] miner {id} SOLO -> {} (+{})",
+                                    k.parent, k.block
+                                );
+                                self.want(&k);
+                                key = Some(k);
+                                last_job_id = 0;
+                                if send_line(
+                                    &mut out,
+                                    &json!({ "id": req_id, "result": true, "error": null }),
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                /*
+                                 * REFUSED, with the reason, rather than
+                                 * accepted-and-ignored. A solo miner whose
+                                 * username is not an address would otherwise
+                                 * hash for hours and pay someone else — the
+                                 * one failure that must never be silent.
+                                 */
+                                println!("[triopool:{lane}] miner {id} REFUSED: {e}");
+                                let _ = send_line(
+                                    &mut out,
+                                    &json!({ "id": req_id, "result": false,
+                                             "error": [24, e, null] }),
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        println!("[triopool:{lane}] miner {id} authorized as {worker:?}");
+                        if send_line(
+                            &mut out,
+                            &json!({ "id": req_id, "result": true, "error": null }),
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        last_job_id = 0;
                     }
-                    last_gen = 0;
                 }
                 "mining.submit" => {
-                    if !authorized {
+                    if key.is_none() {
                         let _ = send_line(
                             &mut out,
                             &json!({ "id": req_id, "result": false,
@@ -742,6 +923,9 @@ impl Lane {
             }
         }
 
+        if let Some(k) = &key {
+            self.unwant(k);
+        }
         {
             let mut sh = self.shared.lock().unwrap();
             sh.clients = sh.clients.saturating_sub(1);
@@ -836,11 +1020,25 @@ impl Lane {
             let Ok(mut sock) = stream else { continue };
             let body = {
                 let sh = self.shared.lock().unwrap();
-                let cur = sh.current.as_ref();
+                // Any current job describes the lane's difficulty: every key
+                // sees the same parent bits and the same BLOCK bits.
+                let cur = sh.current.values().next();
                 json!({
                     "lane": self.cfg.parent_prefix,
+                    "mode": if self.cfg.solo { "solo" } else { "pool" },
                     "uptime_secs": self.started.elapsed().as_secs(),
                     "clients": sh.clients,
+                    "payout_keys": sh.wanted.len(),
+                    /*
+                     * The addresses currently being mined TO. In solo mode this
+                     * is the only place an operator — or a miner — can confirm
+                     * that the reward is routed where they asked, so it is
+                     * reported rather than left implicit.
+                     */
+                    "payouts": sh.wanted.keys().map(|k| json!({
+                        "parent": k.parent,
+                        "block": k.block,
+                    })).collect::<Vec<_>>(),
                     "job": cur.map(|j| json!({
                         "id": j.id,
                         "block_bits": format!("{:08x}", j.block_bits),
@@ -881,7 +1079,11 @@ fn main() {
     );
 
     if cfg.probe {
-        match build_job(&cfg) {
+        let probe_key = JobKey {
+            parent: cfg.parent_payout.clone(),
+            block: cfg.block_payout.clone(),
+        };
+        match build_job(&cfg, &probe_key) {
             Ok(j) => {
                 println!(
                     "[triopool:{lane_name}] OK  BLOCK bits={:08x} hash={}",
@@ -935,32 +1137,52 @@ fn main() {
     let lane = Arc::new(Lane {
         cfg,
         shared: Mutex::new(Shared {
-            current: None,
+            current: HashMap::new(),
             history: VecDeque::with_capacity(JOB_HISTORY),
-            generation: 0,
+            wanted: HashMap::new(),
             stats: Stats::default(),
             clients: 0,
         }),
         started: Instant::now(),
     });
 
-    // The first job before the listener opens, so a miner that connects
-    // instantly is handed work rather than silence.
-    match build_job(&lane.cfg) {
-        Ok(j) => {
-            let j = Arc::new(j);
-            let mut sh = lane.shared.lock().unwrap();
-            sh.history.push_back(j.clone());
-            sh.current = Some(j);
-            sh.generation = 1;
-            println!("[triopool:{lane_name}] first job ready");
+    /*
+     * In POOL mode there is one key and it is known from the config, so build
+     * its job before the listener opens — a miner that connects instantly gets
+     * work rather than silence. Failing here is fatal: a pool with no work has
+     * nothing to serve, and a misconfiguration should be noticed before miners
+     * point at it.
+     *
+     * In SOLO mode there is nothing to build. The payout address arrives with
+     * `mining.authorize`, and `want()` builds that miner's first job on the
+     * spot. So the startup check becomes a reachability probe instead, which
+     * still catches a dead node or a bad --block-payout at boot.
+     */
+    if lane.cfg.solo {
+        let probe = JobKey {
+            parent: lane.cfg.parent_payout.clone(),
+            block: lane.cfg.block_payout.clone(),
+        };
+        match build_job(&lane.cfg, &probe) {
+            Ok(_) => println!(
+                "[triopool:{lane_name}] SOLO mode — nodes reachable; miners name their own payout"
+            ),
+            Err(e) => {
+                eprintln!("[triopool:{lane_name}] nodes are not usable: {e}");
+                std::process::exit(1);
+            }
         }
-        Err(e) => {
-            // Fatal at startup: a pool with no work has nothing to serve, and
-            // failing loudly here is how a misconfiguration is noticed before
-            // miners point at it.
-            eprintln!("[triopool:{lane_name}] cannot build a first job: {e}");
-            std::process::exit(1);
+    } else {
+        let key = lane.pool_key();
+        match build_job(&lane.cfg, &key) {
+            Ok(j) => {
+                lane.shared.lock().unwrap().publish(Arc::new(j));
+                println!("[triopool:{lane_name}] POOL mode — first job ready");
+            }
+            Err(e) => {
+                eprintln!("[triopool:{lane_name}] cannot build a first job: {e}");
+                std::process::exit(1);
+            }
         }
     }
 
@@ -1004,29 +1226,51 @@ fn main() {
         println!("[triopool:{lane_name}] no --listen: refreshing jobs only, serving nobody");
     }
 
-    // Refresh forever. Kaspa moves at 10 blocks per second, so essentially
-    // every poll produces a new job.
+    /*
+     * Refresh forever, once per key that somebody is actually mining. Kaspa
+     * moves at 10 blocks per second, so essentially every poll produces new
+     * work.
+     *
+     * The key list is snapshotted and the lock RELEASED before any RPC. Each
+     * refresh is two network round trips, and holding the mutex across them
+     * would block every miner's notify for the duration — with N solo miners
+     * that is N × latency of stalled job delivery every tick.
+     */
     loop {
         sleep(poll);
-        match build_job(&lane.cfg) {
-            Ok(j) => {
-                let j = Arc::new(j);
-                let mut sh = lane.shared.lock().unwrap();
-                sh.history.push_back(j.clone());
-                while sh.history.len() > JOB_HISTORY {
-                    sh.history.pop_front();
+        let keys: Vec<JobKey> = {
+            let sh = lane.shared.lock().unwrap();
+            sh.wanted.keys().cloned().collect()
+        };
+        if keys.is_empty() {
+            // Solo mode with nobody connected. Not an error, and not worth an
+            // RPC: there is no address to mine to.
+            continue;
+        }
+        for key in keys {
+            match build_job(&lane.cfg, &key) {
+                Ok(j) => {
+                    let mut sh = lane.shared.lock().unwrap();
+                    // Only publish if the key is still wanted: the miner may
+                    // have disconnected during the RPC, and re-inserting here
+                    // would resurrect work nobody asked for.
+                    if sh.wanted.contains_key(&key) {
+                        sh.publish(Arc::new(j));
+                    }
                 }
-                sh.current = Some(j);
-                sh.generation += 1;
-            }
-            Err(e) => {
-                let mut sh = lane.shared.lock().unwrap();
-                sh.stats.refresh_failures += 1;
-                let n = sh.stats.refresh_failures;
-                drop(sh);
-                // Every failure is printed. A pool that quietly stops producing
-                // valid work looks exactly like an idle one.
-                eprintln!("[triopool:{lane_name}] refresh failed ({n}): {e}");
+                Err(e) => {
+                    let n = {
+                        let mut sh = lane.shared.lock().unwrap();
+                        sh.stats.refresh_failures += 1;
+                        sh.stats.refresh_failures
+                    };
+                    // Every failure is printed. A pool that quietly stops
+                    // producing valid work looks exactly like an idle one.
+                    eprintln!(
+                        "[triopool:{lane_name}] refresh failed for {} ({n}): {e}",
+                        key.parent
+                    );
+                }
             }
         }
     }
