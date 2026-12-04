@@ -48,8 +48,24 @@ test('GET /account/api/dapps returns the curated seed, CORS-open, in curated ord
       assert.ok(Array.isArray(d.chains) && d.chains.length >= 1);
       assert.equal(typeof d.popularity, 'number');
     }
-    // Sparse counts → curated default order (highest base popularity first = uniswap).
-    assert.equal(r.data[0].id, 'uniswap');
+    // Sparse counts → curated default order (highest base popularity first).
+    // `blockle-exchange` is first by operator instruction rather than merit; the
+    // declared exception at the top of dapps.js is the reasoning.
+    assert.equal(r.data[0].id, 'blockle-exchange');
+    // Uniswap must still lead the THIRD-PARTY set. If a second first-party
+    // entry ever out-ranks it, the directory has started becoming an advert,
+    // which is the thing dapps.js's header exists to prevent.
+    assert.equal(r.data.find((d) => d.custodial !== true && d.id !== 'songmoney')?.id, 'uniswap');
+    // A custodial entry MUST declare itself, so the homepage can say so. An
+    // undeclared custodial tile in a directory whose safety argument rests on
+    // non-custody is the failure worth a test.
+    for (const d of r.data) {
+      const custodial = d.custodial === true;
+      assert.equal(
+        custodial, d.id === 'blockle-exchange',
+        `${d.id}: only the declared custodial exception may set custodial:true`,
+      );
+    }
     // Spans multiple chains / families.
     const chainSet = new Set(r.data.flatMap((d) => d.chains));
     for (const c of ['ethereum', 'solana', 'bnb', 'ton', 'tron']) assert.ok(chainSet.has(c), `features ${c}`);

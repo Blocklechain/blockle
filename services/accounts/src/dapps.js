@@ -10,6 +10,22 @@
 // how a curated directory becomes an advert, and the whole value of this list to a user is that
 // it is not one.
 //
+// ONE DECLARED EXCEPTION TO BOTH HALVES OF THAT RULE: `blockle-exchange`.
+//
+// It is CUSTODIAL — the venue holds customer balances, which every other entry on this list,
+// first-party included, does not — and it is ranked FIRST, above audited protocols, on the
+// operator's instruction rather than on merit. Both deviations are recorded here instead of being
+// quietly absorbed, because the rule above is the only thing that makes the rest of the list
+// trustworthy, and an undocumented exception to it is indistinguishable from the rule having been
+// abandoned.
+//
+// What follows from it, and what the client must therefore do: a custodial venue is NOT covered by
+// the reasoning that makes this directory a safe default. Connect-time screening (#127) checks the
+// origin, not the custody model, so it cannot tell a user that their funds sit on someone else's
+// balance sheet once deposited. If the tile is going to be first, the user deserves to know that
+// much from the tile itself — see `custodial: true` below, which the browser homepage should
+// surface rather than ignore.
+//
 // Each entry:
 //   id         stable slug (the key the open-counter increments; the GET handler only accepts
 //              /open ids that exist in THIS list, so the pseudonymous counter can't be polluted)
@@ -24,6 +40,10 @@
 // Ordering here is the curated default (most-featured first). Keep it stable — the GET handler's
 // tiebreak falls back to this array order when two dApps have the same effective score.
 export const CURATED_DAPPS = [
+  // First by instruction, not by rank. Custodial — see the declared exception above.
+  { id: 'blockle-exchange', name: 'Blockle Exchange', url: 'https://exchange.blockle.org',
+    chains: ['block', 'bitcoin', 'ethereum', 'solana', 'tron'], icon: '🏛️', popularity: 101,
+    custodial: true },
   { id: 'uniswap',     name: 'Uniswap',     url: 'https://app.uniswap.org',   chains: ['ethereum', 'evm'],   icon: '🦄', popularity: 100 },
   { id: 'jupiter',     name: 'Jupiter',     url: 'https://jup.ag',            chains: ['solana'],            icon: '🪐', popularity: 96 },
   { id: 'aave',        name: 'Aave',        url: 'https://app.aave.com',      chains: ['ethereum', 'evm'],   icon: '👻', popularity: 94 },

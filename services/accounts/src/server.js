@@ -1223,6 +1223,18 @@ export function createApp(overrides = {}) {
       .map(({ dapp, opens }) => ({
         id: dapp.id, name: dapp.name, url: dapp.url, chains: dapp.chains, icon: dapp.icon,
         popularity: dapp.popularity + opens,
+        // CUSTODY MODEL TRAVELS WITH THE TILE.
+        //
+        // This projection used to drop it, which made the `custodial` flag in
+        // dapps.js inert: the one entry on this list that holds customer
+        // balances looked identical over the wire to ten that cannot. The
+        // directory's safety argument is that everything on it is
+        // non-custodial, so the exception has to be visible to the client or
+        // the exception is just an undocumented downgrade of the whole list.
+        //
+        // Emitted only when true, so the ten honest entries stay byte-identical
+        // to what shipped clients already parse.
+        ...(dapp.custodial === true ? { custodial: true } : {}),
       }));
     return json(res, 200, ranked);
   });
