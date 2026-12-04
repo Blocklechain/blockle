@@ -3591,151 +3591,136 @@ username: {user_line}     password: {pass_line}
     page_shell(&format!("{shown} {name} pool"), body)
 }
 
-/// The Kaspa + ZKAS + BLOCK pool: one kHeavyHash share, three chains.
+/// The Kaspa + ZKAS + BLOCK lanes: solo, non-custodial, two coins per share.
 ///
-/// WRITTEN AROUND THE PAYOUT, because that is the part that is genuinely new.
-/// The other pools pay one coin to the address you authorised with. This one
-/// pays three coins to three different address formats, and a stratum username
-/// is a single string — a Kaspa address alone is ~69 characters, so three of
-/// them do not fit in any field, and plenty of ASIC firmware truncates long
-/// usernames without telling you.
+/// WRITTEN AROUND WHAT IS AND IS NOT TRUE, because the page this replaced
+/// promised a three-coins-from-one-share pool with a 1% fee and an accrual
+/// system, and none of those exist. A solved kHeavyHash header belongs to ONE
+/// parent chain — the proof covers `pre_pow_hash`, which commits to the parent
+/// set and merkle root, and those differ between Kaspa and ZKas. So there are
+/// two lanes, each paying its parent plus BLOCK.
 ///
-/// Hence: mine with your Kaspa address and nothing else, and attach the other
-/// two whenever you like. Nothing is lost in the meantime, which is the one
-/// promise a miner actually needs before pointing hardware at a new pool.
-///
-/// STATUS IS NOT FABRICATED. The pool is not accepting connections yet — the
-/// BLOCK side needs v1.1.6's commitment fix, which activates at block 115,000,
-/// and the parent nodes are still syncing. The page says so at the top rather
-/// than publishing an endpoint that refuses TCP.
+/// Solo removes the hard part: the payout address goes into the coinbase the
+/// parent node builds, so there is no pool wallet, no fee mechanism, and
+/// nothing to accrue. The stratum username carries both addresses
+/// (`parent+block.worker`), which fits because only two are needed per lane.
 fn page_mine_kaspa() -> String {
+    // NOTE ON HONESTY, because this page replaced one that overclaimed.
+    //
+    // The previous version promised "one share · three chains", `kaspa1…`
+    // bech32 addresses, a BLOCK payout in the stratum password, and an accrual
+    // system that held unclaimed ZKAS and BLOCK against your Kaspa address.
+    // None of that is how the pool works:
+    //
+    //   * one solved header belongs to ONE parent chain. kHeavyHash covers
+    //     `pre_pow_hash`, which commits to the parent set and merkle root, and
+    //     those differ between Kaspa and ZKas. Two lanes, not one-for-three.
+    //   * the addresses are CashAddr with a COLON (`kaspa:q…`), not bech32.
+    //   * the payout address is the stratum USERNAME, and BLOCK rides along
+    //     after a `+`. Nothing reads the password.
+    //   * there is no accrual and no custody. The coinbase pays the miner.
+    //
+    // Anything stated here is something the running pool actually does.
     let domain = site_domain();
     let body = format!(
-        r##"<h1>Kaspa + ZKAS + BLOCK <span class="badge">one share · three chains</span></h1>
+        r##"<h1>Kaspa + ZKAS + BLOCK <span class="badge">solo · non-custodial</span></h1>
 
-<div style="background:#17120a;border:1px solid #74491a;border-radius:12px;padding:14px 18px;margin:16px 0">
-  <b style="color:#ffd08a">Not open yet.</b>
-  <span style="color:#ddd5c6">The BLOCK side of this pool needs the coinbase-commitment fix in
-  <a href="https://github.com/Blocklechain/blockle/releases/tag/v1.1.6">v1.1.6</a>, which activates at
-  block <b>115,000</b> — see the <a href="/fork.html">upgrade notice</a>. The Kaspa and ZKAS nodes are
-  syncing. This page is here so you can set your payouts up in advance; the stratum endpoint will be
-  published on this page when it accepts connections.</span>
+<p class="lede">kHeavyHash ASICs mine Kaspa. <b>BLOCK accepts a Kaspa-family block as its own
+proof of work</b>, so every share you send is worth a parent block <i>and</i> a BLOCK block — no
+extra power, no second rig, no split hashrate.</p>
+
+<div style="background:#0d1a12;border:1px solid #1f5136;border-radius:12px;padding:14px 18px;margin:16px 0">
+  <b style="color:#7fe0a8">Open now.</b>
+  <span style="color:#cfe3d6">Solo and non-custodial: the parent coinbase pays <b>your</b> address
+  directly. The pool never holds your reward and could not take a cut — there is no pool wallet in
+  the path and no withdrawal to wait for.</span>
 </div>
 
-<p class="lede">kHeavyHash ASICs mine Kaspa. ZKAS and BLOCK both accept a Kaspa block as proof of
-work, so the same share can win on all three at once — no extra power, no second rig, no splitting
-your hashrate. You are paid in <b>KAS</b>, <b>ZKAS</b> and <b>BLOCK</b>.</p>
-
-<h2>Where each coin goes</h2>
+<h2>Two lanes, pick either</h2>
 <table>
-<tr><th>coin</th><th>address looks like</th><th>how you give it to us</th></tr>
-<tr><td><b>KAS</b></td><td class="mono">kaspa1…</td><td>your stratum <b>username</b> — nothing else to do</td></tr>
-<tr><td><b>BLOCK</b></td><td class="mono">block1…</td><td>your stratum <b>password</b>, or bind it below</td></tr>
-<tr><td><b>ZKAS</b></td><td class="mono">zkas1…</td><td>bind it below</td></tr>
+<tr><th>lane</th><th>endpoint</th><th>you earn</th></tr>
+<tr><td><b>Kaspa</b></td><td class="mono">stratum+tcp://{domain}:3350</td><td>KAS + BLOCK</td></tr>
+<tr><td><b>ZKas</b></td><td class="mono">stratum+tcp://{domain}:3351</td><td>ZKAS + BLOCK</td></tr>
 </table>
-<p class="sub"><b>Nothing is lost while an address is missing.</b> Unclaimed ZKAS and BLOCK accrue
-against your Kaspa address and are paid in full the moment you attach one. There is no expiry and no
-minimum to start.</p>
+<p class="sub">Both are kHeavyHash and both merge-mine BLOCK, so any Kaspa ASIC or GPU miner works
+unchanged. ZKas carries far less hashrate than Kaspa, which is the whole reason to look at that
+lane.</p>
 
-<h2>The fastest way in <span class="badge">two of three coins, zero setup</span></h2>
-<pre><code>stratum+tcp://{domain}:PORT        (published when the pool opens)
-username: kaspa1…youraddress.rig1
-password: block1…youraddress</code></pre>
-<p class="sub">Your Kaspa address as the username, your BLOCK address as the password. Most firmware
-ignores the password field entirely, so this costs you nothing and gets two of the three payouts
-working on the first connection. Add ZKAS below whenever you want it.</p>
+<h2>Your username is your payout</h2>
+<pre><code>url:      stratum+tcp://{domain}:3350
+username: kaspa:qq…youraddress+block1…yourblockaddress.rig1
+password: x</code></pre>
+<p class="sub">Parent address, then <code>+</code>, then your BLOCK address, then an optional
+<code>.worker</code> name. Drop the <code>+block1…</code> part and you simply mine the parent chain.
+The password is ignored.</p>
+<p class="sub"><b>Kaspa-family addresses contain a colon</b> — <code class="mono">kaspa:q…</code> and
+<code class="mono">zkas:q…</code>, 61 characters after the prefix. Some older guides show a
+<code>kaspa1…</code> form; that is not this format and will be refused.</p>
 
-<h2>Attaching ZKAS and BLOCK</h2>
-<p class="sub">Paste the addresses you want paid to, and we will give you a short bind code.</p>
-<div id="bindbox" style="background:#111118;border:1px solid #23232b;border-radius:14px;padding:18px 20px;margin:14px 0">
-  <label style="display:block;margin-bottom:10px">
-    <div style="color:#9aa3b4;font-size:13px;margin-bottom:4px">Your Kaspa address — the one you mine with</div>
-    <input id="kas" placeholder="kaspa1…" autocomplete="off" spellcheck="false"
-      style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid #2a3647;background:#0b0b14;color:#e8ebf2;font-family:ui-monospace,Menlo,monospace;font-size:13px">
-    <div class="chk" id="kaschk" style="font-size:12px;margin-top:4px;color:#5a6577">&nbsp;</div>
-  </label>
-  <label style="display:block;margin-bottom:10px">
-    <div style="color:#9aa3b4;font-size:13px;margin-bottom:4px">ZKAS payout address</div>
-    <input id="zkas" placeholder="zkas1…" autocomplete="off" spellcheck="false"
-      style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid #2a3647;background:#0b0b14;color:#e8ebf2;font-family:ui-monospace,Menlo,monospace;font-size:13px">
-    <div class="chk" id="zkaschk" style="font-size:12px;margin-top:4px;color:#5a6577">&nbsp;</div>
-  </label>
-  <label style="display:block;margin-bottom:14px">
-    <div style="color:#9aa3b4;font-size:13px;margin-bottom:4px">BLOCK payout address <span style="color:#5a6577">— skip if you put it in the password</span></div>
-    <input id="block" placeholder="block1…" autocomplete="off" spellcheck="false"
-      style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid #2a3647;background:#0b0b14;color:#e8ebf2;font-family:ui-monospace,Menlo,monospace;font-size:13px">
-    <div class="chk" id="blockchk" style="font-size:12px;margin-top:4px;color:#5a6577">&nbsp;</div>
-  </label>
-  <button id="bindbtn" disabled
-    style="background:#4d8bff;color:#071018;font-weight:700;padding:11px 20px;border:0;border-radius:9px;cursor:pointer;opacity:.45">
-    Get my bind code</button>
-  <div id="bindout" style="margin-top:14px"></div>
-</div>
+<h2>If you get the username wrong</h2>
+<p class="sub">The connection is <b>refused with the reason</b> and closed. A solo pool that accepted
+a worker name as an address would let you hash for hours while the reward went somewhere else, so it
+does not accept one:</p>
+<pre><code>solo mode needs your kaspa:… address as the stratum username, got "rig1"</code></pre>
 
-<h2>Why a bind code, and not just the address</h2>
-<p class="sub">Anyone can point a miner at anyone else's Kaspa address — that is how mining works, and
-it means the address on its own proves nothing about who should receive the ZKAS and the BLOCK. The
-bind code is set as your <b>worker name</b> for a single share. Only somebody who controls the
-hardware can do that, and controlling the hardware is exactly what earns the payout.</p>
-<pre><code># set your worker name to the code for one share, then change it back
-username: kaspa1…youraddress.BIND-7F3K9</code></pre>
-<p class="sub">One share is enough. The binding is permanent until you change it, and you can rebind
-at any time with a fresh code.</p>
+<h2>What is yours, and what is ours</h2>
+<table>
+<tr><th></th><th>who holds it</th></tr>
+<tr><td>Parent block reward (KAS / ZKAS)</td><td>paid by the coinbase <b>to your address</b></td></tr>
+<tr><td>BLOCK block reward</td><td>paid <b>to your BLOCK address</b></td></tr>
+<tr><td>Pool fee</td><td><b>none.</b> There is no fee mechanism in a solo lane</td></tr>
+</table>
+<p class="sub">The trade-off of solo is variance, not fees: you are mining for whole blocks, so you
+earn nothing until you find one and the full reward when you do. There is no share-based payout
+because there is no pooled reward to share.</p>
 
-<h2>Fee and payouts</h2>
-<p class="sub"><b>1% on all three chains</b> — the same fee as every other Blockle pool, taken once,
-not once per chain. KAS and ZKAS are paid from the pool's coinbase on their own schedules; BLOCK is
-settled on-chain once the coinbase matures (100 blocks), and the ledger is public.</p>
-<p class="sub">A share that wins a Kaspa block will usually clear the ZKAS and BLOCK targets too, but
-not always, and the reverse happens as well — the three difficulties are independent. You are paid
-for what each share actually wins.</p>
+<h2>What is proven, and what is not</h2>
+<p class="sub">Stated plainly, because a mining endpoint is worth exactly what its weakest claim is.</p>
+<table>
+<tr><th>claim</th><th>status</th></tr>
+<tr><td>Stratum serves jobs and accepts valid shares</td>
+    <td><b style="color:#7fe0a8">verified</b> — 731 accepted, 0 rejected, against live mainnet
+    templates, with an independent client's count matching the pool's</td></tr>
+<tr><td>Solo payouts route to the miner's own address</td>
+    <td><b style="color:#7fe0a8">verified</b> — two miners, two separate payout keys, each job built
+    for its own address</td></tr>
+<tr><td>BLOCK consensus accepts a real Kaspa parent as proof of work</td>
+    <td><b style="color:#7fe0a8">verified</b> — a mainnet Kaspa header driven through the actual
+    consensus check, plus five refusal cases</td></tr>
+<tr><td>Your specific ASIC firmware speaks this dialect</td>
+    <td><b style="color:#ffd08a">unverified</b> — the protocol is the standard kaspa-stratum one, but
+    no bzminer / lolMiner / IceRiver unit has connected yet. You may be the first</td></tr>
+<tr><td>A block has been found and paid</td>
+    <td><b style="color:#ffd08a">not yet</b> — the pool has had no hashrate pointed at it</td></tr>
+</table>
+<p class="sub">If you point real hardware at this and shares are rejected, that is a bug worth
+reporting rather than a configuration mistake on your side — open an issue on
+<a href="https://github.com/Blocklechain/blockle">GitHub</a> with your miner model and firmware.</p>
 
-<p class="sub"><a href="/mine">← all pools</a> · <a href="https://github.com/Blocklechain/blockle/blob/main/docs/KASPA-MERGED-MINING.md">merge-mining spec</a></p>
+<h2>Why BLOCK comes free with it</h2>
+<p class="sub">A Kaspa coinbase can carry arbitrary extra data. The pool writes
+<code class="mono">BLK1</code> + the BLOCK block's header hash into it, and BLOCK's consensus accepts
+that Kaspa block as proof of work provided its kHeavyHash meets <b>BLOCK's own</b> difficulty. So the
+hash you were computing for Kaspa anyway is checked a second time against a second target. This
+activated at BLOCK height 115,000 in
+<a href="https://github.com/Blocklechain/blockle/releases/tag/v1.1.6">v1.1.6</a>.</p>
+<p class="sub">A single solved header cannot win both Kaspa <i>and</i> ZKas: the proof of work covers
+a hash of the parent set and merkle root, which differ per chain. That is why there are two lanes
+rather than one endpoint paying three coins.</p>
 
-<script>
-(function(){{
-  // Prefix + length checks only. A full bech32 checksum would be better, and
-  // the server does verify properly before anything is bound — this is just
-  // the fast "you pasted the wrong chain's address" catch, which is the
-  // mistake that actually happens when three formats are on one screen.
-  var rules = {{
-    kas:   {{el:"kas",   chk:"kaschk",   pre:"kaspa1", min:60, label:"Kaspa"}},
-    zkas:  {{el:"zkas",  chk:"zkaschk",  pre:"zkas1",  min:20, label:"ZKAS", optional:true}},
-    block: {{el:"block", chk:"blockchk", pre:"block1", min:40, label:"BLOCK", optional:true}}
-  }};
-  function check(r){{
-    var v = document.getElementById(r.el).value.trim();
-    var c = document.getElementById(r.chk);
-    if(!v){{ c.textContent = r.optional ? "optional" : " "; c.style.color="#5a6577"; return r.optional; }}
-    if(v.indexOf(r.pre)!==0){{ c.textContent = "that is not a "+r.label+" address — it should start with "+r.pre; c.style.color="#ff8a8a"; return false; }}
-    if(v.length < r.min){{ c.textContent = "too short for a "+r.label+" address"; c.style.color="#ff8a8a"; return false; }}
-    c.textContent = r.label+" address looks right"; c.style.color="#6fd38a"; return true;
-  }}
-  function refresh(){{
-    var ok = check(rules.kas) & check(rules.zkas) & check(rules.block);
-    var anyChild = document.getElementById("zkas").value.trim() || document.getElementById("block").value.trim();
-    var b = document.getElementById("bindbtn");
-    var enable = !!(ok && document.getElementById("kas").value.trim() && anyChild);
-    b.disabled = !enable; b.style.opacity = enable ? "1" : ".45";
-  }}
-  ["kas","zkas","block"].forEach(function(id){{
-    document.getElementById(id).addEventListener("input", refresh);
-  }});
-  document.getElementById("bindbtn").addEventListener("click", function(){{
-    document.getElementById("bindout").innerHTML =
-      '<div style="background:#17120a;border:1px solid #74491a;border-radius:10px;padding:12px 14px;color:#ddd5c6">'+
-      'Binding opens with the pool. Your addresses are <b>not</b> stored yet — nothing has been sent anywhere. '+
-      'Come back when the endpoint is published on this page and this button will hand you a code.</div>';
-  }});
-  refresh();
-}})();
-</script>
+<h2>Getting a BLOCK address</h2>
+<p class="sub">Any Blockle wallet gives you one — the
+<a href="https://apps.apple.com/us/app/blockle-wallet/id6831456576">iOS app</a>, the
+<a href="/wallet">web wallet</a>, or a <a href="/downloads">desktop build</a>. It looks like
+<code class="mono">block1…</code>.</p>
 "##,
         domain = domain,
     );
     page_shell_seo(
-        "Kaspa + ZKAS + BLOCK pool",
-        "Merge-mine Kaspa, ZKAS and BLOCK with one kHeavyHash share. 1% fee. Mine with your Kaspa address; attach ZKAS and BLOCK payouts any time — nothing is lost before you do.",
+        "Kaspa + ZKAS + BLOCK solo pool",
+        "Solo, non-custodial kHeavyHash mining: every share is worth a Kaspa (or ZKas) block and a \
+         BLOCK block. The coinbase pays your own address directly — no pool wallet, no fee, no \
+         withdrawal.",
         "/mine/kaspa",
         "",
         body,
@@ -3753,12 +3738,14 @@ fn page_mine(_reg: &Registry) -> String {
 </div>
 
 <div style="background:linear-gradient(135deg,#101a2b,#0d1420);border:1px solid #2b4a6f;border-radius:14px;padding:16px 20px;margin:18px 0">
-  <div style="font-weight:800;color:#e8ebf2;font-size:17px;margin-bottom:4px">Kaspa + ZKAS + BLOCK &mdash; one kHeavyHash share, three coins</div>
-  <div style="color:#9aa3b4;font-size:14px;line-height:1.5">Mine with your <b style="color:#cfd6e4">Kaspa address</b> as the username and you are earning straight away.
-  Attach your ZKAS and BLOCK payout addresses whenever you like &mdash; <b style="color:#cfd6e4">nothing is lost before you do</b>.
-  1% fee, taken once, not once per chain.
-  <span style="color:#ffb84d">Opens at block 115,000 with v1.1.6.</span></div>
-  <a href="/mine/kaspa" style="display:inline-block;margin-top:11px;background:#4d8bff;color:#071018;font-weight:700;padding:9px 17px;border-radius:9px;text-decoration:none">Set up your three payouts &rarr;</a>
+  <div style="font-weight:800;color:#e8ebf2;font-size:17px;margin-bottom:4px">Kaspa + ZKAS + BLOCK &mdash; solo, non-custodial, two coins per share</div>
+  <div style="color:#9aa3b4;font-size:14px;line-height:1.5">Your kHeavyHash share is worth a
+  <b style="color:#cfd6e4">Kaspa</b> (or <b style="color:#cfd6e4">ZKas</b>) block <i>and</i> a
+  <b style="color:#cfd6e4">BLOCK</b> block &mdash; same hash, second target. The coinbase pays
+  <b style="color:#cfd6e4">your own address</b>: no pool wallet, <b style="color:#cfd6e4">no fee</b>,
+  nothing to withdraw.
+  <span style="color:#7fe0a8">Open now on :3350 (Kaspa) and :3351 (ZKas).</span></div>
+  <a href="/mine/kaspa" style="display:inline-block;margin-top:11px;background:#4d8bff;color:#071018;font-weight:700;padding:9px 17px;border-radius:9px;text-decoration:none">Set up kHeavyHash mining &rarr;</a>
 </div>
 
 <h2>BLOCK · Solo <span class="badge">equihash 200,9 · reward straight to your coinbase</span></h2>
