@@ -308,6 +308,122 @@ fn pool_feed_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The trio pool's own status endpoint, read over loopback.
+///
+/// `--info 127.0.0.1:3450` in blockle-trio.service, and loopback is the whole
+/// point: the raw payload also carries `payouts`, and on this pool a payout
+/// entry IS a miner's addresses. Nothing from that field is rendered — see
+/// `trio_found_html`.
+///
+/// A 2s timeout because this is on a page render path: if the pool is wedged
+/// the page must still load and say so, not hang behind it.
+fn trio_info() -> Option<Value> {
+    let raw = http::get("http://127.0.0.1:3450/info", Duration::from_secs(2)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// The "blocks found" panel for /mine/kaspa.
+///
+/// THREE DISTINCT STATES, and collapsing any two of them would be a lie:
+///
+///   * pool unreachable  -> say that. Not "no blocks", which would read as "it
+///     is running and has found nothing".
+///   * reachable, none   -> "none yet", which is the honest and current answer.
+///   * reachable, finds  -> the actual blocks.
+///
+/// NOTHING IDENTIFYING IS RENDERED. The pool knows which worker found each
+/// block, and a worker name on this pool is three payout addresses, so the
+/// `found` records deliberately do not carry one and this function has nothing
+/// to leak even if a future edit tried.
+fn trio_found_html() -> String {
+    let Some(info) = trio_info() else {
+        return "<h2>Blocks found</h2>\n<p class=\"sub\">The pool's status endpoint did not \
+            answer just now, so this count is unavailable — which is not the same as zero. \
+            The stratum endpoint is independent of it and may well be serving fine.</p>"
+            .to_string();
+    };
+
+    let blocks = info.get("blocks").and_then(|v| v.as_object());
+    let count = |lane: &str| -> u64 {
+        blocks
+            .and_then(|m| m.get(lane))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    };
+    let (kas, zkas, block) = (count("kaspa"), count("zkas"), count("block"));
+    let total = kas + zkas + block;
+
+    let mut out = String::from("<h2>Blocks found</h2>\n");
+    out.push_str(&format!(
+        "<table>\n<tr><th>chain</th><th>blocks found</th></tr>\n         <tr><td><b>KAS</b></td><td>{kas}</td></tr>\n         <tr><td><b>ZKAS</b></td><td>{zkas}</td></tr>\n         <tr><td><b>BLOCK</b></td><td>{block}</td></tr>\n</table>\n"
+    ));
+
+    if total == 0 {
+        out.push_str(
+            "<p class=\"sub\">None yet. The pool is live and serving jobs; nobody has \
+             found a block on it so far. Solo mining is all-or-nothing per block, so this \
+             number stays at zero until it does not.</p>",
+        );
+        return out;
+    }
+
+    let empty = Vec::new();
+    let found = info
+        .get("found")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    if found.is_empty() {
+        out.push_str(
+            "<p class=\"sub\">The per-block detail below only covers blocks found since the \
+             pool last restarted; the totals above are the full count.</p>",
+        );
+        return out;
+    }
+
+    out.push_str("<h3>Recent</h3>\n<table>\n<tr><th>chain</th><th>height</th><th>block</th><th>when</th></tr>\n");
+    for f in found.iter().take(15) {
+        let chain = f.get("chain").and_then(|v| v.as_str()).unwrap_or("?");
+        let hash = f.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+        let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+        let at = f.get("at").and_then(|v| v.as_u64()).unwrap_or(0);
+        // biz.rs already has ago(ts), built on the server clock — and the pool
+        // runs on this same host, so there is no skew to correct for.
+        let when = ago(at);
+        // Short hash: a 64-hex string wrecks the table on a phone.
+        let short = if hash.len() > 20 {
+            format!("{}…{}", &hash[..10], &hash[hash.len() - 6..])
+        } else {
+            hash.to_string()
+        };
+        // Only BLOCK is linked, because only BLOCK's explorer is ours. Guessing
+        // a third-party URL scheme would produce dead links on every row.
+        let cell = match chain {
+            "block" => format!(
+                "<a href=\"/explorer/block/{hash}\"><code class=\"mono\">{short}</code></a>"
+            ),
+            _ => format!("<code class=\"mono\">{short}</code>"),
+        };
+        let label = match chain {
+            "kaspa" => "KAS",
+            "zkas" => "ZKAS",
+            "block" => "BLOCK",
+            other => other,
+        };
+        let hlabel = if chain == "block" {
+            format!("{height}")
+        } else {
+            // A Kaspa-family chain has no height; blue score is the analogue and
+            // labelling it "height" would be wrong.
+            format!("{height} <span class=\"sub\">blue score</span>")
+        };
+        out.push_str(&format!(
+            "<tr><td><b>{label}</b></td><td>{hlabel}</td><td>{cell}</td><td>{when}</td></tr>\n"
+        ));
+    }
+    out.push_str("</table>\n");
+    out
+}
+
 /// GET from the node's explorer API; None when unconfigured/unreachable.
 fn chain_api(path: &str) -> Option<Value> {
     let (_, _, api) = EXTRAS.get()?;
@@ -3622,6 +3738,26 @@ fn page_mine_kaspa() -> String {
     //
     // Anything stated here is something the running pool actually does.
     let domain = site_domain();
+    // Read ONCE: the panel and the claim row must not disagree because they
+    // each hit the pool at a different moment.
+    let info = trio_info();
+    let total_found: u64 = info
+        .as_ref()
+        .and_then(|i| i.get("blocks"))
+        .and_then(|v| v.as_object())
+        .map(|m| m.values().filter_map(|v| v.as_u64()).sum())
+        .unwrap_or(0);
+    let found_claim = if total_found > 0 {
+        format!(
+            "<b style=\"color:#7fe0a8\">yes</b> — {total_found} block(s) found and paid by \
+             coinbase to the finder's own address"
+        )
+    } else {
+        String::from(
+            "<b style=\"color:#ffd08a\">not yet</b> — no block has been found on this pool",
+        )
+    };
+    let found_section = trio_found_html();
     let body = format!(
         r##"<h1>Kaspa + ZKAS + BLOCK <span class="badge">solo · non-custodial</span></h1>
 
@@ -3701,7 +3837,7 @@ because there is no pooled reward to share.</p>
     <td><b style="color:#ffd08a">unverified</b> — the protocol is the standard kaspa-stratum one, but
     no bzminer / lolMiner / IceRiver unit has connected yet. You may be the first</td></tr>
 <tr><td>A block has been found and paid</td>
-    <td><b style="color:#ffd08a">not yet</b> — the pool has had no hashrate pointed at it</td></tr>
+    <td>{found_claim}</td></tr>
 </table>
 <p class="sub">If you point real hardware at this and shares are rejected, that is a bug worth
 reporting rather than a configuration mistake on your side — open an issue on
@@ -3719,6 +3855,8 @@ the proof of work covers a hash of the parent set and merkle root, and those dif
 pool alternates between them on your behalf rather than pretending one share pays three coins — over
 any real stretch of time you earn all three, and BLOCK on every single share.</p>
 
+{found_section}
+
 <h2>Getting a BLOCK address</h2>
 <p class="sub">Any Blockle wallet gives you one — the
 <a href="https://apps.apple.com/us/app/blockle-wallet/id6831456576">iOS app</a>, the
@@ -3726,6 +3864,8 @@ any real stretch of time you earn all three, and BLOCK on every single share.</p
 <code class="mono">block1…</code>.</p>
 "##,
         domain = domain,
+        found_claim = found_claim,
+        found_section = found_section,
     );
     page_shell_seo(
         "Kaspa + ZKAS + BLOCK solo pool",

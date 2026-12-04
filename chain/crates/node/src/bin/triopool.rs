@@ -405,6 +405,9 @@ struct Job {
     header: KaspaHeader,
     coinbase: KaspaCoinbase,
     block_hash_hex: String,
+    /// The height `createauxblock` minted this work for, so an accepted BLOCK
+    /// can be reported with a height instead of just a hash.
+    block_height: u64,
     block_bits: u32,
     parent_bits: u32,
     share_target: U256,
@@ -416,6 +419,28 @@ struct Job {
     dropped_txs: usize,
 }
 
+/// One accepted block, kept so the public page can show real finds rather than
+/// a bare tally.
+///
+/// WHAT IS DELIBERATELY ABSENT: the worker name. On this pool a username IS the
+/// miner's payout addresses — `kaspa:…zkas:…block1…` — so publishing the finder
+/// would publish three of their addresses. The counts and the block identity
+/// are public facts on each chain already; who found it is not ours to
+/// broadcast.
+#[derive(Clone)]
+struct Found {
+    /// "kaspa", "zkas" or "block" — which chain accepted it.
+    chain: String,
+    /// The block hash as that chain displays it.
+    hash: String,
+    /// BLOCK height, or the parent's blue score. Both answer "where on the
+    /// chain", and neither is comparable across chains, so the label travels
+    /// with the number.
+    height: u64,
+    /// Unix seconds, so the page can render an age without a second request.
+    at: u64,
+}
+
 #[derive(Default)]
 struct Stats {
     shares: u64,
@@ -424,7 +449,28 @@ struct Stats {
     refresh_failures: u64,
     /// Blocks submitted and accepted, per chain name.
     blocks: HashMap<String, u64>,
+    /// The most recent accepted blocks, newest first, CAPPED at FOUND_CAP.
+    ///
+    /// Bounded because this lives in a process that is expected to run for
+    /// months: an unbounded log of finds is a slow memory leak that only shows
+    /// up on a pool that is working well.
+    found: VecDeque<Found>,
 }
+
+/// How many recent finds to keep. Enough to fill a page section; small enough
+/// that the mutex is never held long while it is serialised.
+const FOUND_CAP: usize = 25;
+
+impl Stats {
+    /// Record a find, newest first, dropping the oldest past `FOUND_CAP`.
+    fn push_found(&mut self, f: Found) {
+        self.found.push_front(f);
+        while self.found.len() > FOUND_CAP {
+            self.found.pop_back();
+        }
+    }
+}
+
 
 struct Shared {
     /// Newest job per key.
@@ -483,6 +529,9 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
         .and_then(|v| v.as_str())
         .ok_or("createauxblock: no hash")?
         .to_string();
+    // Absent rather than fatal: a height is for display, and refusing to build
+    // work because a cosmetic field moved would stop the pool mining.
+    let block_height = aux.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
     let bits_hex = aux
         .get("bits")
         .and_then(|v| v.as_str())
@@ -587,6 +636,7 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
         header,
         coinbase,
         block_hash_hex,
+        block_height,
         block_bits,
         parent_bits,
         dropped_txs,
@@ -1115,6 +1165,15 @@ impl Pool {
                     Ok(()) => {
                         let mut sh = self.shared.lock().unwrap();
                         *sh.stats.blocks.entry(lane.clone()).or_insert(0) += 1;
+                        // The SOLVED header, so the hash is the one the parent chain will
+                        // actually show - `job.header` still carries nonce 0 and hashes to
+                        // something that exists nowhere.
+                        sh.stats.push_found(Found {
+                            chain: lane.clone(),
+                            hash: hex::encode(solved.block_hash()),
+                            height: solved.blue_score,
+                            at: now_secs(),
+                        });
                         println!("[triopool] *** {} block ACCEPTED", lane.to_uppercase());
                     }
                     Err(e) => eprintln!("[triopool] {lane} submit failed: {e}"),
@@ -1128,6 +1187,12 @@ impl Pool {
                     Ok(()) => {
                         let mut sh = self.shared.lock().unwrap();
                         *sh.stats.blocks.entry("block".into()).or_insert(0) += 1;
+                        sh.stats.push_found(Found {
+                            chain: "block".into(),
+                            hash: job.block_hash_hex.clone(),
+                            height: job.block_height,
+                            at: now_secs(),
+                        });
                         println!("[triopool] *** BLOCK block ACCEPTED");
                     }
                     Err(e) => eprintln!("[triopool] BLOCK submit failed: {e}"),
@@ -1179,6 +1244,12 @@ impl Pool {
                     "stale": sh.stats.stale,
                     "rejected": sh.stats.rejected,
                     "blocks": sh.stats.blocks,
+                "found": sh.stats.found.iter().map(|f| json!({
+                    "chain": f.chain,
+                    "hash": f.hash,
+                    "height": f.height,
+                    "at": f.at,
+                })).collect::<Vec<_>>(),
                     "refresh_failures": sh.stats.refresh_failures,
                     "now": now_secs(),
                 })
@@ -1407,6 +1478,40 @@ mod tests {
 
     /// The username format the pool is documented with.
     #[test]
+    #[test]
+    fn the_found_log_is_bounded_and_newest_first() {
+        /*
+         * THE LEAK THIS PREVENTS. triopool is a long-running process, and a
+         * pool that is working well finds blocks forever. An unbounded Vec of
+         * finds grows without limit and only becomes visible as a slow leak on
+         * the pools that are doing best, which is the worst time to discover
+         * it. The cap is asserted here rather than trusted to the one caller.
+         */
+        let mut st = Stats::default();
+        for i in 0..(FOUND_CAP as u64 + 40) {
+            st.push_found(Found {
+                chain: "kaspa".into(),
+                hash: format!("{i:064x}"),
+                height: i,
+                at: 1_700_000_000 + i,
+            });
+        }
+        assert_eq!(st.found.len(), FOUND_CAP, "the ring must stop growing");
+
+        // Newest first, because the page renders the head of this list and a
+        // "recent blocks" panel showing the oldest finds would be worse than
+        // showing none.
+        let heights: Vec<u64> = st.found.iter().map(|f| f.height).collect();
+        let mut descending = heights.clone();
+        descending.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(heights, descending, "newest find must be at the front");
+        assert_eq!(
+            heights[0],
+            FOUND_CAP as u64 + 39,
+            "the most recent find must survive; the OLDEST is what gets dropped"
+        );
+    }
+
     fn the_documented_username_parses() {
         let p = parse_payouts(&format!("{}block:{}{}", kas(), blk(), zks()));
         assert_eq!(p.parents.get("kaspa"), Some(&kas()));
