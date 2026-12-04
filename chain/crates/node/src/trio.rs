@@ -255,7 +255,12 @@ pub fn coinbase_from_template(tx: &Value) -> Result<KaspaCoinbase, String> {
 /// `ZKM1`; `find_block_commitment` scans the whole payload, so position does
 /// not matter, only that it appears exactly once.
 pub fn commitment_for(block: &Block) -> String {
-    format_block_commitment(&block.header.hash())
+    commitment_for_hash(&block.header.hash())
+}
+
+/// As `commitment_for`, for a header hash already in hand.
+pub fn commitment_for_hash(block_hash: &[u8; 32]) -> String {
+    format_block_commitment(block_hash)
 }
 
 /// Assemble a job from a parent template and the BLOCK work it commits to.
