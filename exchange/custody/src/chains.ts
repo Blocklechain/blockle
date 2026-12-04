@@ -921,6 +921,48 @@ export class BitcoinRpcAdapter implements ChainAdapter {
 	async keyExportCapability(): Promise<
 		"refused" | "permitted" | "encrypted" | "unknown"
 	> {
+		/*
+		 * THREE ROUTES, AND THE VERDICT IS THE WORST OF THEM.
+		 *
+		 * This used to ask `dumpprivkey` alone, which made the measurement
+		 * narrower than the threat the comment above describes — and that gap
+		 * produced a FALSE PASS on a live chain, measured 2026-12-03:
+		 *
+		 *   PERBUG   dumpprivkey=absent  dumpwallet=absent  listdescriptors=EXPORTED
+		 *
+		 * PERBUG runs a descriptor wallet. Modern Core does not implement
+		 * `dumpprivkey` or `dumpwallet` for those at all, so both answered
+		 * -32601 and the chain scored 'refused' — reported to the operator as a
+		 * credential that cannot export keys. Meanwhile `listdescriptors true`
+		 * returned the wallet's xprv to anyone holding the RPC password. The
+		 * check was not merely incomplete; it was confidently wrong in the
+		 * reassuring direction, on the one chain where it mattered.
+		 *
+		 * So every known export route is probed and the most dangerous answer
+		 * wins. A new route added by some future fork will still be missed — but
+		 * missing a route can now only be an omission, never an endorsement,
+		 * because a chain only scores 'refused' when EVERY route refuses.
+		 */
+		const verdicts = await Promise.all([
+			this.probeDumpPrivKey(),
+			this.probeDumpWallet(),
+			this.probeDescriptorExport(),
+		]);
+		/*
+		 * 'unknown' outranks 'encrypted': a route that could not be measured must
+		 * not be averaged away by one that was. The preflight fails on unknown,
+		 * which is the point — see the UNKNOWN IS NOT "REFUSED" note below.
+		 */
+		const RANK = { refused: 0, encrypted: 1, unknown: 2, permitted: 3 } as const;
+		let worst: "refused" | "permitted" | "encrypted" | "unknown" = "refused";
+		for (const v of verdicts) if (RANK[v] > RANK[worst]) worst = v;
+		return worst;
+	}
+
+	/** The legacy single-key export. */
+	private async probeDumpPrivKey(): Promise<
+		"refused" | "permitted" | "encrypted" | "unknown"
+	> {
 		const NOT_AN_ADDRESS = "blockle-capability-probe-not-an-address";
 		try {
 			await this.rpc.call<unknown>("dumpprivkey", [NOT_AN_ADDRESS]);
@@ -957,6 +999,99 @@ export class BitcoinRpcAdapter implements ChainAdapter {
 			 * guessing in the safe-sounding direction is how a check becomes
 			 * decoration.
 			 */
+			return "unknown";
+		}
+	}
+
+	/**
+	 * The BULK export, which is the route the threat model above actually names.
+	 *
+	 * NO FILE CAN EVER BE WRITTEN. The destination is a path under /dev/null,
+	 * so the open() fails with ENOTDIR on every POSIX system before any key
+	 * material is serialised. As with `dumpprivkey`, the verdict comes from the
+	 * error code, and a daemon that somehow SUCCEEDS at this gets the dangerous
+	 * verdict — it just wrote a wallet dump somewhere, which is worse than
+	 * anything the probe was testing for.
+	 */
+	private async probeDumpWallet(): Promise<
+		"refused" | "permitted" | "encrypted" | "unknown"
+	> {
+		const UNWRITABLE = "/dev/null/blockle-capability-probe-cannot-exist";
+		try {
+			await this.rpc.call<unknown>("dumpwallet", [UNWRITABLE]);
+			return "permitted";
+		} catch (e) {
+			const code = e instanceof ChainError ? e.rpcCode : undefined;
+			const msg = (e instanceof Error ? e.message : String(e)).toLowerCase();
+			if (code === -13) return "encrypted";
+			if (code === -32601) return "refused";
+			/*
+			 * -8 RPC_INVALID_PARAMETER is "cannot open wallet dump file" — the
+			 * method RAN, got past the lock check, and failed only on the path
+			 * this probe deliberately made impossible. A writable path would have
+			 * produced every private key in the wallet.
+			 */
+			if (code === -8 || code === -5) return "permitted";
+			if (msg.includes("cannot open") || msg.includes("non-existent")) return "permitted";
+			if (msg.includes("method not found") || msg.includes("disabled")) return "refused";
+			if (msg.includes("403") || msg.includes("forbidden")) return "refused";
+			if (msg.includes("passphrase") || msg.includes("locked")) return "encrypted";
+			return "unknown";
+		}
+	}
+
+	/**
+	 * The DESCRIPTOR export — `listdescriptors true` — which is how a modern
+	 * Core wallet hands over its xprv, and the route whose absence from this
+	 * check produced the PERBUG false pass.
+	 *
+	 * THIS PROBE NEVER ASKS FOR THE PRIVATE FORM. Calling `listdescriptors
+	 * true` would put the wallet's master private key in this process's memory,
+	 * which is exactly what the class docstring forbids — and a security check
+	 * that handles the secret it is checking for has made things worse. So the
+	 * verdict is assembled from two harmless facts instead:
+	 *
+	 *   1. does `listdescriptors false` work? That returns PUBLIC descriptors
+	 *      only, and proves the method exists and this credential may call it.
+	 *   2. is the wallet encrypted? Read from `getwalletinfo`, where the
+	 *      presence of `unlocked_until` is the signal.
+	 *
+	 * A descriptor wallet that answers (1) and is not encrypted WILL answer
+	 * `private=true` with its xprv — nothing else gates it. So that combination
+	 * is 'permitted', asserted without ever requesting a key.
+	 */
+	private async probeDescriptorExport(): Promise<
+		"refused" | "permitted" | "encrypted" | "unknown"
+	> {
+		try {
+			await this.rpc.call<unknown>("listdescriptors", [false]);
+		} catch (e) {
+			const code = e instanceof ChainError ? e.rpcCode : undefined;
+			const msg = (e instanceof Error ? e.message : String(e)).toLowerCase();
+			// Legacy wallets and pre-0.21 forks have no such method at all, which
+			// is the common case for the Dogecoin-family chains here.
+			if (code === -32601) return "refused";
+			if (msg.includes("method not found") || msg.includes("disabled")) return "refused";
+			/*
+			 * -4 on a legacy (non-descriptor) wallet: "wallet does not have
+			 * descriptors". The method exists but there is nothing for it to
+			 * export, so this route is closed on this wallet.
+			 */
+			if (code === -4 && msg.includes("descriptor")) return "refused";
+			if (code === -13) return "encrypted";
+			if (msg.includes("403") || msg.includes("forbidden")) return "refused";
+			return "unknown";
+		}
+		/*
+		 * The method is callable. Encryption is now the only thing that could
+		 * stand between this credential and the xprv.
+		 */
+		try {
+			const info = await this.rpc.call<Record<string, unknown>>("getwalletinfo", []);
+			return "unlocked_until" in info ? "encrypted" : "permitted";
+		} catch {
+			// The export route is open and the lock state could not be read. That
+			// is not a pass.
 			return "unknown";
 		}
 	}
