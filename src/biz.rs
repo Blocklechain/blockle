@@ -3636,23 +3636,30 @@ extra power, no second rig, no split hashrate.</p>
   the path and no withdrawal to wait for.</span>
 </div>
 
-<h2>Two lanes, pick either</h2>
-<table>
-<tr><th>lane</th><th>endpoint</th><th>you earn</th></tr>
-<tr><td><b>Kaspa</b></td><td class="mono">stratum+tcp://{domain}:3350</td><td>KAS + BLOCK</td></tr>
-<tr><td><b>ZKas</b></td><td class="mono">stratum+tcp://{domain}:3351</td><td>ZKAS + BLOCK</td></tr>
-</table>
-<p class="sub">Both are kHeavyHash and both merge-mine BLOCK, so any Kaspa ASIC or GPU miner works
-unchanged. ZKas carries far less hashrate than Kaspa, which is the whole reason to look at that
-lane.</p>
-
-<h2>Your username is your payout</h2>
+<h2>One endpoint, three coins</h2>
 <pre><code>url:      stratum+tcp://{domain}:3350
-username: kaspa:qq…youraddress+block1…yourblockaddress.rig1
+username: kaspa:&lt;kaspa address&gt;block:&lt;block address&gt;zkas:&lt;zkas address&gt;
 password: x</code></pre>
-<p class="sub">Parent address, then <code>+</code>, then your BLOCK address, then an optional
-<code>.worker</code> name. Drop the <code>+block1…</code> part and you simply mine the parent chain.
-The password is ignored.</p>
+<p class="sub">One connection. The pool alternates jobs between the Kaspa and ZKas parents for
+you, and BLOCK is merge-mined on <i>every</i> job either way:</p>
+<table>
+<tr><th>coin</th><th>share of your hashrate</th><th>why</th></tr>
+<tr><td><b>BLOCK</b></td><td><b>100%</b></td><td>merge-mined on every job, whichever parent it came from</td></tr>
+<tr><td><b>KAS</b></td><td>50%</td><td>alternating jobs</td></tr>
+<tr><td><b>ZKAS</b></td><td>50%</td><td>alternating jobs</td></tr>
+</table>
+<p class="sub">BLOCK is not competing with the other two for hashrate — it rides along on both.
+Name only the chains you want: give just <code class="mono">kaspa:…</code> and you get 100% of your
+hashrate on KAS <i>and</i> 100% on BLOCK. Same for ZKas alone.</p>
+
+<h2>Why the username looks like that</h2>
+<p class="sub">Each segment is <b>prefix-tagged</b>, so the order does not matter and you do not
+need separators. A Kaspa address is 67 characters and contains a colon; three addresses is around
+200 characters, and plenty of ASIC firmware truncates long usernames or eats punctuation. Tagging
+means a mangled separator cannot silently send your reward to the wrong chain — whatever survives is
+understood, and whatever does not is reported back to you.</p>
+<p class="sub">A <code>+</code> between segments and a trailing <code>.worker</code> name are both
+accepted and ignored, so older configs keep working.</p>
 <p class="sub"><b>Kaspa-family addresses contain a colon</b> — <code class="mono">kaspa:q…</code> and
 <code class="mono">zkas:q…</code>, 61 characters after the prefix. Some older guides show a
 <code>kaspa1…</code> form; that is not this format and will be refused.</p>
@@ -3682,8 +3689,11 @@ because there is no pooled reward to share.</p>
     <td><b style="color:#7fe0a8">verified</b> — 731 accepted, 0 rejected, against live mainnet
     templates, with an independent client's count matching the pool's</td></tr>
 <tr><td>Solo payouts route to the miner's own address</td>
-    <td><b style="color:#7fe0a8">verified</b> — two miners, two separate payout keys, each job built
-    for its own address</td></tr>
+    <td><b style="color:#7fe0a8">verified</b> — separate payout keys per miner, each job built for
+    its own address</td></tr>
+<tr><td>One connection really earns on both parents</td>
+    <td><b style="color:#7fe0a8">verified</b> — 996 shares accepted / 0 rejected from a single
+    username, with both lanes serving that miner at once and interleaved job ids</td></tr>
 <tr><td>BLOCK consensus accepts a real Kaspa parent as proof of work</td>
     <td><b style="color:#7fe0a8">verified</b> — a mainnet Kaspa header driven through the actual
     consensus check, plus five refusal cases</td></tr>
@@ -3704,9 +3714,10 @@ that Kaspa block as proof of work provided its kHeavyHash meets <b>BLOCK's own</
 hash you were computing for Kaspa anyway is checked a second time against a second target. This
 activated at BLOCK height 115,000 in
 <a href="https://github.com/Blocklechain/blockle/releases/tag/v1.1.6">v1.1.6</a>.</p>
-<p class="sub">A single solved header cannot win both Kaspa <i>and</i> ZKas: the proof of work covers
-a hash of the parent set and merkle root, which differ per chain. That is why there are two lanes
-rather than one endpoint paying three coins.</p>
+<p class="sub">A single solved header cannot win both Kaspa <i>and</i> ZKas at the same instant:
+the proof of work covers a hash of the parent set and merkle root, and those differ per chain. So the
+pool alternates between them on your behalf rather than pretending one share pays three coins — over
+any real stretch of time you earn all three, and BLOCK on every single share.</p>
 
 <h2>Getting a BLOCK address</h2>
 <p class="sub">Any Blockle wallet gives you one — the
@@ -3738,13 +3749,14 @@ fn page_mine(_reg: &Registry) -> String {
 </div>
 
 <div style="background:linear-gradient(135deg,#101a2b,#0d1420);border:1px solid #2b4a6f;border-radius:14px;padding:16px 20px;margin:18px 0">
-  <div style="font-weight:800;color:#e8ebf2;font-size:17px;margin-bottom:4px">Kaspa + ZKAS + BLOCK &mdash; solo, non-custodial, two coins per share</div>
-  <div style="color:#9aa3b4;font-size:14px;line-height:1.5">Your kHeavyHash share is worth a
-  <b style="color:#cfd6e4">Kaspa</b> (or <b style="color:#cfd6e4">ZKas</b>) block <i>and</i> a
-  <b style="color:#cfd6e4">BLOCK</b> block &mdash; same hash, second target. The coinbase pays
+  <div style="font-weight:800;color:#e8ebf2;font-size:17px;margin-bottom:4px">Kaspa + ZKAS + BLOCK &mdash; one endpoint, solo, non-custodial</div>
+  <div style="color:#9aa3b4;font-size:14px;line-height:1.5">One connection earns
+  <b style="color:#cfd6e4">KAS</b>, <b style="color:#cfd6e4">ZKAS</b> and <b style="color:#cfd6e4">BLOCK</b>
+  &mdash; the pool alternates the two parents for you, and BLOCK is merge-mined on
+  <b style="color:#cfd6e4">every</b> job. The coinbase pays
   <b style="color:#cfd6e4">your own address</b>: no pool wallet, <b style="color:#cfd6e4">no fee</b>,
   nothing to withdraw.
-  <span style="color:#7fe0a8">Open now on :3350 (Kaspa) and :3351 (ZKas).</span></div>
+  <span style="color:#7fe0a8">Open now — one endpoint on :3350.</span></div>
   <a href="/mine/kaspa" style="display:inline-block;margin-top:11px;background:#4d8bff;color:#071018;font-weight:700;padding:9px 17px;border-radius:9px;text-decoration:none">Set up kHeavyHash mining &rarr;</a>
 </div>
 
