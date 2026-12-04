@@ -782,8 +782,10 @@ impl Lane {
         let pow = solved.pow_hash();
 
         // The share gate. Checked against the pool's own target, never against
-        // what the miner believes its difficulty to be.
-        if !hash_meets_target(&pow, 0, job.share_target) {
+        // what the miner believes its difficulty to be — and through
+        // `hash_beats_target`, because `hash_meets_target` derives its target
+        // from `bits` and a zero `bits` rejects every hash.
+        if !trio::hash_beats_target(&pow, job.share_target) {
             let mut sh = self.shared.lock().unwrap();
             sh.stats.rejected += 1;
             return Err((23, "low difficulty share".into()));

@@ -300,6 +300,22 @@ fn f64_to_u256(x: f64) -> U256 {
     }
 }
 
+/// Does this hash beat an explicit 256-bit target?
+///
+/// `difficulty::hash_meets_target(hash, bits, pow_limit)` derives the target
+/// from BITS and uses `pow_limit` only as a ceiling — so calling it with
+/// `bits = 0` to mean "just compare against this target" returns false for
+/// EVERY hash. That is exactly what the pool's share gate did: miner and pool
+/// agreed on the arithmetic, 901 shares were submitted, and all 901 came back
+/// "low difficulty share" with no other symptom.
+///
+/// A share target is a plain number, not a compact encoding, so it needs a
+/// plain comparison. Little-endian, because that is how Kaspa reads a
+/// kHeavyHash result; big-endian would invert the comparison.
+pub fn hash_beats_target(hash: &[u8; 32], target: U256) -> bool {
+    !target.is_zero() && U256::from_little_endian(hash) <= target
+}
+
 /// The difficulty a miner is told, for a given share target.
 pub fn target_to_difficulty(target: U256) -> f64 {
     let t = u256_to_f64(target);
@@ -660,6 +676,43 @@ mod tests {
         assert!(kaspa::parse_header(&raw).is_some(), "parent_header must be canonical");
         let cb_raw = hex::decode(j["parent_coinbase"].as_str().unwrap()).unwrap();
         assert!(kaspa::parse_coinbase(&cb_raw).is_some(), "parent_coinbase must be canonical");
+    }
+
+    /// THE OTHER BUG A LIVE TEST FOUND: `bits = 0` is not "no bits".
+    ///
+    /// The share gate called `hash_meets_target(&pow, 0, share_target)`,
+    /// intending "compare against share_target". That function derives the
+    /// target from `bits`, so a zero `bits` makes it reject everything. The
+    /// stratum unit test compared U256s directly and passed; the pool used the
+    /// wrong call and rejected 901 of 901 live shares.
+    #[test]
+    fn an_explicit_target_needs_an_explicit_comparison() {
+        use blockle_pow::difficulty::hash_meets_target;
+
+        // A hash that is tiny as a little-endian integer beats almost anything.
+        let mut easy = [0u8; 32];
+        easy[0] = 1;
+        let generous = U256::MAX >> 8;
+
+        assert!(
+            hash_beats_target(&easy, generous),
+            "a trivially small hash must beat a generous target"
+        );
+        // The misuse, pinned: bits = 0 rejects it.
+        assert!(
+            !hash_meets_target(&easy, 0, generous),
+            "bits = 0 makes hash_meets_target reject everything — do not call it that way"
+        );
+
+        // And the comparison is really little-endian: the same bytes read the
+        // other way round are enormous.
+        let mut hard = [0u8; 32];
+        hard[31] = 1; // 2^248 little-endian
+        assert!(!hash_beats_target(&hard, U256::one() << 240));
+        assert!(hash_beats_target(&hard, U256::one() << 250));
+
+        // A zero target accepts nothing, rather than everything.
+        assert!(!hash_beats_target(&easy, U256::zero()));
     }
 
     /// THE BUG A LIVE TEST FOUND, and the regression that pins it.
