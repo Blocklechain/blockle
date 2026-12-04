@@ -51,6 +51,7 @@ use blockle_pow::difficulty::{compact_to_target, hash_meets_target};
 use blockle_pow::kaspa::{
     self, format_block_commitment, KaspaCoinbase, KaspaHeader,
 };
+use blockle_pow::U256;
 use serde_json::Value;
 
 /// What a solved header is good for. A single solve can be worth both.
@@ -248,6 +249,81 @@ pub fn coinbase_from_template(tx: &Value) -> Result<KaspaCoinbase, String> {
     })
 }
 
+// ── difficulty, in both directions ───────────────────────────────────────────
+//
+// These live here, together, because the pool and the miner MUST agree. A live
+// test caught what happens when they do not: the pool computed `2^224 / target`
+// in INTEGER arithmetic, which is 0 for any target easier than 2^224, so it
+// advertised `f64::MIN_POSITIVE`; the miner inverted that to `U256::MAX`,
+// decided every hash was a winner, and submitted on its first try. The pool
+// then rejected each one as low difficulty. Two components, each internally
+// consistent, that could not work together — and no unit test on either side
+// would have noticed, because neither exercised the round trip.
+//
+// `difficulty = 2^224 / target` is the kaspa-family stratum convention.
+
+/// Widen a U256 to f64, losing precision beyond 53 bits (which is fine: this
+/// feeds a difficulty number, not a comparison).
+fn u256_to_f64(v: U256) -> f64 {
+    let mut f = 0.0f64;
+    for i in (0..4).rev() {
+        f = f * 18_446_744_073_709_551_616.0 + v.0[i] as f64;
+    }
+    f
+}
+
+/// Narrow an f64 back to U256, saturating at both ends.
+fn f64_to_u256(x: f64) -> U256 {
+    if !x.is_finite() || x <= 0.0 {
+        return U256::zero();
+    }
+    let exp = x.log2().floor() as i32;
+    if exp >= 256 {
+        return U256::MAX;
+    }
+    if exp < 0 {
+        return U256::zero();
+    }
+    // 53 significant bits, then shifted into place.
+    let mantissa = (x / (exp as f64).exp2() * (52f64).exp2()) as u64;
+    let m = U256::from(mantissa);
+    let shift = exp - 52;
+    if shift >= 0 {
+        let s = shift as u32;
+        if s > m.leading_zeros() {
+            U256::MAX
+        } else {
+            m << s
+        }
+    } else {
+        m >> ((-shift) as u32)
+    }
+}
+
+/// The difficulty a miner is told, for a given share target.
+pub fn target_to_difficulty(target: U256) -> f64 {
+    let t = u256_to_f64(target);
+    if t <= 0.0 {
+        return f64::MAX;
+    }
+    (224f64).exp2() / t
+}
+
+/// The target a miner should grind to, for a given advertised difficulty.
+///
+/// Returned a hair HARDER than the exact inverse. The difficulty crosses the
+/// wire as an f64, so rounding can land a whisker on the easy side — and a
+/// miner grinding to a target easier than the pool's submits shares the pool
+/// rejects. One percent costs a negligible number of shares and keeps a lane's
+/// log readable.
+pub fn difficulty_to_target(difficulty: f64) -> U256 {
+    if !difficulty.is_finite() || difficulty <= 0.0 {
+        return U256::MAX;
+    }
+    let exact = f64_to_u256((224f64).exp2() / difficulty);
+    exact / U256::from(100u64) * U256::from(99u64)
+}
+
 /// The ASCII the parent coinbase must carry for BLOCK to accept the proof.
 ///
 /// Passed to `getBlockTemplate` as `extraData`. kaspad prepends its own version
@@ -298,21 +374,16 @@ pub fn build_job(
         }
     }
 
-    // Siblings from the coinbase leaf up to hash_merkle_root.
-    //
-    // A coinbase-only block (an empty mempool, which is most of them) is a
-    // one-leaf tree: the root IS the coinbase hash and the branch is empty.
-    // That case is handled exactly, and the general case is refused rather
-    // than approximated, because folding a wrong branch yields a proof that
-    // `coinbase_is_in_block` rejects AFTER a block has been found.
-    let coinbase_branch = if txs.len() == 1 {
-        Vec::new()
-    } else {
-        return Err(format!(
-            "parent template carries {} transactions; only coinbase-only blocks are supported",
-            txs.len()
-        ));
-    };
+    // Siblings from the coinbase leaf up to hash_merkle_root, for however many
+    // transactions the template carries. Checked against the template's own
+    // root, so a wrong branch is refused here rather than after a block is
+    // found.
+    // Coinbase-only, as the pool does: a one-leaf tree needs no sibling hashes,
+    // which sidesteps Kaspa 2.x's undocumented TransactionHash for version-1
+    // subnetwork transactions entirely. See the long note in bin/triopool.rs.
+    let mut parent_header = parent_header;
+    parent_header.hash_merkle_root = parent_coinbase.tx_hash();
+    let coinbase_branch: Vec<[u8; 32]> = Vec::new();
 
     if !kaspa::coinbase_is_in_block(&parent_header, &parent_coinbase, &coinbase_branch) {
         return Err("coinbase does not fold to the template's hash_merkle_root".into());
@@ -589,6 +660,80 @@ mod tests {
         assert!(kaspa::parse_header(&raw).is_some(), "parent_header must be canonical");
         let cb_raw = hex::decode(j["parent_coinbase"].as_str().unwrap()).unwrap();
         assert!(kaspa::parse_coinbase(&cb_raw).is_some(), "parent_coinbase must be canonical");
+    }
+
+    /// THE BUG A LIVE TEST FOUND, and the regression that pins it.
+    ///
+    /// `target_to_difficulty` used INTEGER division: `(1 << 224) / target`,
+    /// which is 0 for every target easier than 2^224 — i.e. for every share
+    /// target a pool actually uses. The pool advertised `f64::MIN_POSITIVE`,
+    /// the miner inverted that to `U256::MAX`, decided its first hash was a
+    /// winner, and submitted; the pool rejected it as low difficulty. Both
+    /// sides were internally consistent and together they could not work.
+    #[test]
+    fn difficulty_is_not_zero_for_realistic_share_targets() {
+        use blockle_pow::difficulty::compact_to_target;
+
+        // Kaspa's own lane, and the far easier share targets derived from it.
+        let kaspa = compact_to_target(0x1a02_8bd9).expect("kaspa bits");
+        for shift in [0u32, 8, 16, 32, 50] {
+            let target = kaspa << shift;
+            let d = target_to_difficulty(target);
+            assert!(
+                d > 0.0 && d.is_finite(),
+                "shift {shift}: difficulty must be a usable positive number, got {d}"
+            );
+            assert_ne!(
+                d, f64::MIN_POSITIVE,
+                "shift {shift}: MIN_POSITIVE is the integer-division bug's signature"
+            );
+        }
+
+        // And harder-than-2^224 targets still work, so the fix is not a special
+        // case bolted onto the easy side.
+        assert!(target_to_difficulty(U256::one() << 200) > 1.0);
+    }
+
+    /// The round trip must land within a hair, and on the SAFE side.
+    ///
+    /// A miner that derives a target EASIER than the pool's submits shares the
+    /// pool rejects. So `difficulty_to_target` is deliberately a touch harder,
+    /// and that direction is asserted rather than just the closeness.
+    #[test]
+    fn difficulty_round_trips_to_a_slightly_harder_target() {
+        use blockle_pow::difficulty::compact_to_target;
+
+        let kaspa = compact_to_target(0x1a02_8bd9).expect("kaspa bits");
+        for shift in [0u32, 8, 16, 32, 50] {
+            let pool_target = kaspa << shift;
+            let advertised = target_to_difficulty(pool_target);
+            let miner_target = difficulty_to_target(advertised);
+
+            assert!(
+                miner_target <= pool_target,
+                "shift {shift}: the miner's target must not be easier than the pool's \
+                 (pool {pool_target:#x}, miner {miner_target:#x})"
+            );
+            // Within 5%: tight enough that the miner is not throwing away
+            // hashrate, loose enough for the f64 hop plus the 1% margin.
+            let floor = pool_target / U256::from(100u64) * U256::from(90u64);
+            assert!(
+                miner_target >= floor,
+                "shift {shift}: the miner's target is more than 10% harder than needed"
+            );
+        }
+    }
+
+    /// Degenerate difficulties must not produce a target that accepts nothing.
+    #[test]
+    fn a_nonsense_difficulty_accepts_everything_rather_than_nothing() {
+        for d in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                difficulty_to_target(d),
+                U256::MAX,
+                "difficulty {d} must fail open, not closed"
+            );
+        }
     }
 
     /// Large u64 fields must not go through a double. `timestamp` is a

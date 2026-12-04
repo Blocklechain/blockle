@@ -21,6 +21,7 @@
 //!
 //! NOT a competitive miner. One thread, no SIMD, no batching.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,27 +52,14 @@ struct Job {
     target: U256,
 }
 
-/// Difficulty -> target, the inverse of what the pool advertises.
+/// Difficulty -> target, from `trio` so the pool and this client cannot drift.
 ///
-/// Shrunk by a hair on purpose. The pool computes `diff = 2^224 / target` in
-/// f64 and we invert it, so rounding can land a whisker on the easy side —
-/// which would make this client submit shares the pool then rejects as "low
-/// difficulty". Erring hard costs a negligible number of shares and keeps the
-/// log clean enough to read.
+/// They did drift once, which is why it is shared rather than reimplemented:
+/// the pool's integer division made every advertised difficulty
+/// `f64::MIN_POSITIVE`, this side read that as "accept everything", and every
+/// share was submitted on the first hash and rejected.
 fn difficulty_to_target(diff: f64) -> U256 {
-    if !(diff.is_finite()) || diff <= 0.0 {
-        return U256::MAX;
-    }
-    let numerator = U256::one() << 224;
-    // U256 has no f64 division; scale through a u128 mantissa instead.
-    let d = diff.max(1e-9);
-    let scaled = (d * 1_000_000.0).round();
-    if scaled < 1.0 {
-        return U256::MAX;
-    }
-    let t = numerator / U256::from(scaled as u128) * U256::from(1_000_000u64);
-    // 1% harder, for the rounding reason above.
-    t / U256::from(100u64) * U256::from(99u64)
+    blockle_node::trio::difficulty_to_target(diff)
 }
 
 fn main() {
@@ -126,14 +114,26 @@ fn main() {
     let rejected = Arc::new(AtomicU64::new(0));
     let hashes = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicU64::new(0));
+    /*
+     * WHICH REPLIES ARE SHARE REPLIES.
+     *
+     * A live run reported "share ACCEPTED" twice while the pool's own counters
+     * said two REJECTED and zero shares. The replies to `mining.subscribe` and
+     * `mining.authorize` are also `{"id":…, "result":true}`, and this client
+     * was counting them. The pool was right and the miner was lying.
+     *
+     * So only ids this client actually submitted under are counted. Guessing
+     * by id range would work today and break the moment the handshake changes.
+     */
+    let submitted: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
 
     // Grinders. Each starts at a different nonce so threads do not duplicate.
     for t in 0..threads.max(1) {
         let job = job.clone();
-        let accepted = accepted.clone();
         let hashes = hashes.clone();
         let stop = stop.clone();
         let mut writer = out.try_clone().expect("clone socket");
+        let submitted = submitted.clone();
         let user = user.clone();
         std::thread::spawn(move || {
             let mut nonce = (t as u64) << 40;
@@ -165,12 +165,14 @@ fn main() {
                             "method": "mining.submit",
                             "params": [user, j.id, format!("{nonce:016x}")],
                         });
+                        // Recorded BEFORE the write, so a fast reply cannot
+                        // arrive before the id is known.
+                        submitted.lock().unwrap().insert(submit_id);
                         let mut s = msg.to_string();
                         s.push('\n');
                         if writer.write_all(s.as_bytes()).is_err() {
                             return;
                         }
-                        accepted.fetch_add(0, Ordering::Relaxed); // counted on reply
                     }
                 }
             }
@@ -235,15 +237,19 @@ fn main() {
                 println!("[triominer] job {id} ts={timestamp}");
             }
             _ => {
-                // A reply to one of our submits.
-                if msg.get("id").is_some() && msg.get("result").is_some() {
-                    if msg["result"].as_bool() == Some(true) {
-                        let n = accepted.fetch_add(1, Ordering::Relaxed) + 1;
-                        println!("[triominer] share ACCEPTED ({n} total)");
-                    } else if !msg["error"].is_null() {
-                        let n = rejected.fetch_add(1, Ordering::Relaxed) + 1;
-                        println!("[triominer] share rejected ({n}): {}", msg["error"]);
-                    }
+                // Only a reply to an id we submitted under is a share reply.
+                let Some(id) = msg.get("id").and_then(|v| v.as_u64()) else {
+                    continue;
+                };
+                if !submitted.lock().unwrap().remove(&id) {
+                    continue; // handshake reply, or something we did not send
+                }
+                if msg.get("result").and_then(|r| r.as_bool()) == Some(true) {
+                    let n = accepted.fetch_add(1, Ordering::Relaxed) + 1;
+                    println!("[triominer] share ACCEPTED ({n} total)");
+                } else {
+                    let n = rejected.fetch_add(1, Ordering::Relaxed) + 1;
+                    println!("[triominer] share REJECTED ({n}): {}", msg.get("error").unwrap_or(&Value::Null));
                 }
             }
         }

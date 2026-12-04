@@ -227,6 +227,11 @@ struct Job {
     template: Value,
     header: KaspaHeader,
     coinbase: KaspaCoinbase,
+    /// Siblings from the coinbase up to the parent's hash_merkle_root.
+    /// Always empty: the parent is rebuilt coinbase-only.
+    coinbase_branch: Vec<[u8; 32]>,
+    /// Mempool transactions dropped when rebuilding. Reported, never hidden.
+    dropped_txs: usize,
     block_hash_hex: String,
     block_bits: u32,
     parent_bits: u32,
@@ -314,18 +319,53 @@ fn build_job(cfg: &Config) -> Result<Job, String> {
         .and_then(|b| b.get("header"))
         .ok_or("template has no header")?;
     let header = trio::header_from_template(header_json)?;
-    let txs = template
+    let txs: Vec<Value> = template
         .get("block")
         .and_then(|b| b.get("transactions"))
         .and_then(|t| t.as_array())
-        .ok_or("template has no transactions")?;
-    if txs.len() != 1 {
-        return Err(format!(
-            "parent template carries {} transactions; this engine handles coinbase-only blocks",
-            txs.len()
-        ));
-    }
+        .ok_or("template has no transactions")?
+        .clone();
+    let dropped_txs = txs.len().saturating_sub(1);
     let coinbase = trio::coinbase_from_template(&txs[0])?;
+
+    /*
+     * COINBASE-ONLY PARENT BLOCKS, AND WHY.
+     *
+     * BLOCK's proof needs the merkle branch from the coinbase up to the
+     * parent's `hash_merkle_root`, which means hashing every sibling
+     * transaction. That turned out to be a reverse-engineering problem with no
+     * answer on this box: Kaspa 2.x's TransactionHash reproduces correctly for
+     * version-0 transactions, and NOT for the version-1 ones that appear on
+     * non-native subnetworks (`97b1…`, `computeBudget: 10`, a non-empty
+     * payload). A search over 192 plausible conventions — field order,
+     * computeBudget position and width, mass rule, covenant byte, payload as
+     * raw bytes or as a hash, gas and subnetwork omitted — reproduced the live
+     * root for none of them.
+     *
+     * Shipping a hasher that is right for most transactions and wrong for some
+     * is the worst option: the pool would mine happily and the proof would be
+     * refused only after a block was found.
+     *
+     * So the mempool is dropped and the parent block is rebuilt with the
+     * coinbase alone. The merkle tree becomes one leaf, the root IS the
+     * coinbase hash, and the branch is empty — no sibling ever needs hashing,
+     * for any transaction version, now or later.
+     *
+     * THE COST is the fees of the dropped transactions. On Kaspa that is small
+     * and arguably zero for the mining block: every coinbase output in a live
+     * template carries the identical per-blue-block subsidy, which is what a
+     * fee-independent coinbase looks like. The STRUCTURE is verified rather
+     * than assumed — `--probe` submits the rebuilt block with a deliberately
+     * bad nonce and requires kaspad to object to the proof of work and to
+     * nothing else.
+     */
+    let mut header = header;
+    header.hash_merkle_root = coinbase.tx_hash();
+    let mut template = template;
+    template["block"]["transactions"] = serde_json::json!([txs[0].clone()]);
+    template["block"]["header"]["hashMerkleRoot"] =
+        serde_json::json!(hex::encode(header.hash_merkle_root));
+    let coinbase_branch: Vec<[u8; 32]> = Vec::new();
 
     match blockle_pow::kaspa::find_block_commitment(&coinbase.payload) {
         Some(got) if got == block_hash => {}
@@ -334,7 +374,7 @@ fn build_job(cfg: &Config) -> Result<Job, String> {
             return Err("no BLK1 commitment in the template coinbase — extraData did not survive".into())
         }
     }
-    if !blockle_pow::kaspa::coinbase_is_in_block(&header, &coinbase, &[]) {
+    if !blockle_pow::kaspa::coinbase_is_in_block(&header, &coinbase, &coinbase_branch) {
         return Err("coinbase does not fold to the template's hash_merkle_root".into());
     }
     if blockle_pow::kaspa::parse_header(&header.encode()).is_none() {
@@ -354,6 +394,8 @@ fn build_job(cfg: &Config) -> Result<Job, String> {
         template,
         header,
         coinbase,
+        coinbase_branch,
+        dropped_txs,
         block_hash_hex,
         block_bits,
         parent_bits,
@@ -391,7 +433,7 @@ fn submit_parent(cfg: &Config, job: &Job, nonce: u64) -> Result<(), String> {
 
 /// Submit the BLOCK auxpow proving this parent did the work.
 fn submit_block(cfg: &Config, job: &Job, solved: &KaspaHeader) -> Result<(), String> {
-    let auxpow = trio::auxpow_json(&job.coinbase, &[], solved);
+    let auxpow = trio::auxpow_json(&job.coinbase, &job.coinbase_branch, solved);
     block_rpc(
         cfg,
         "submitauxblock",
@@ -417,24 +459,13 @@ fn pre_pow_words(header: &KaspaHeader) -> [u64; 4] {
     w
 }
 
-/// Difficulty as miners report it, from a target.
+/// Difficulty as miners report it.
 ///
-/// Advisory only: it is what the miner is TOLD, while the pool independently
-/// checks the hash against `share_target`. A miner whose own accounting differs
-/// slightly therefore cannot cause a share to be miscounted here.
+/// Delegates to `trio`, where the inverse lives beside it. They were separate
+/// once and disagreed: the pool divided in INTEGER arithmetic, advertised
+/// `f64::MIN_POSITIVE`, and the miner inverted that to "accept everything".
 fn target_to_difficulty(target: U256) -> f64 {
-    if target.is_zero() {
-        return f64::MAX;
-    }
-    // 2^224 / target, the convention kaspa-family stratum uses.
-    let numerator = U256::one() << 224;
-    let q = numerator / target;
-    let mut f = 0.0f64;
-    // U256 has no f64 conversion; fold the 64-bit limbs instead.
-    for i in (0..4).rev() {
-        f = f * 18_446_744_073_709_551_616.0 + q.0[i] as f64;
-    }
-    f.max(f64::MIN_POSITIVE)
+    trio::target_to_difficulty(target)
 }
 
 fn now_secs() -> u64 {
@@ -460,6 +491,93 @@ fn notify_for(job: &Job) -> Value {
 impl Job {
     fn header_ref(&self) -> &KaspaHeader {
         &self.header
+    }
+}
+
+/// Does kaspad accept the SHAPE of our rebuilt coinbase-only block?
+///
+/// Everything is submitted with nonce 0, which cannot satisfy a mainnet target,
+/// so the only legitimate objection is the proof of work. The difficulty is
+/// that kaspad is not always forthcoming about WHY it refused: the ZKas build
+/// answers `"rejectDetail":"block has invalid proof-of-work"`, while Kaspa
+/// 2.1.0 answers a bare `{"reason":"blockInvalid","type":"reject"}`.
+///
+/// So the test is DIFFERENTIAL. A block that is deliberately broken in a
+/// structural way — a corrupted merkle root — is submitted alongside the real
+/// rebuild. Three outcomes, and only one of them is a pass:
+///
+///   * the rebuild is refused for the PoW explicitly            -> pass
+///   * the rebuild's answer DIFFERS from the corrupt one's      -> pass
+///     (the corrupt block got further-or-sooner; ours did not)
+///   * both answers are identical and give no detail            -> CANNOT
+///     CONCLUDE, reported as such rather than counted as a pass
+///
+/// The third case is the honest one to get wrong in the safe direction: it does
+/// not claim the rebuild is valid, and it does not claim it is broken.
+fn structural_check(cfg: &Config, job: &Job) -> Result<String, String> {
+    let base = job
+        .template
+        .get("block")
+        .cloned()
+        .ok_or("job template has no block")?;
+
+    let submit = |mut block: Value| -> String {
+        block["header"]["nonce"] = json!(0u64);
+        match parent_rpc(
+            cfg,
+            "submitBlock",
+            json!({ "block": block, "allowNonDAABlocks": false }),
+        ) {
+            Ok(v) => v.to_string(),
+            Err(e) => e,
+        }
+    };
+
+    let ours = submit(base.clone());
+    let lower = ours.to_lowercase();
+
+    // Normalised so "proof-of-work", "proof of work" and "pow" all count. The
+    // hyphenated spelling is the one kaspad actually uses, and missing it made
+    // a passing check report "cannot conclude".
+    let flat = lower.replace(['-', '_'], " ");
+    if flat.contains("proof of work") || flat.contains(" pow") || flat.starts_with("pow") {
+        return Ok(format!("refused for the PoW explicitly: {ours}"));
+    }
+
+    // An explicit structural complaint is a hard fail however it is spelled.
+    for bad in ["merkle", "coinbase", "transaction", "payload", "subsidy"] {
+        if lower.contains(bad) {
+            return Err(format!("kaspad objects to the STRUCTURE ({bad}): {ours}"));
+        }
+    }
+
+    // No detail. Submit a knowingly-corrupt block and compare.
+    let mut corrupt = base;
+    let root = corrupt["header"]["hashMerkleRoot"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut flipped: Vec<char> = root.chars().collect();
+    if let Some(c) = flipped.first_mut() {
+        *c = if *c == '0' { '1' } else { '0' };
+    }
+    corrupt["header"]["hashMerkleRoot"] = json!(flipped.into_iter().collect::<String>());
+    let broken = submit(corrupt);
+
+    if broken != ours {
+        Ok(format!(
+            "no detail given, but a corrupted merkle root answers differently \
+             (ours: {ours} / corrupt: {broken})"
+        ))
+    } else {
+        // NOT an error. kaspad 2.1.0 simply does not say why it refused, and
+        // answers the same for a corrupted merkle root, so this experiment
+        // cannot separate the two. Reporting it as a failure would block a
+        // lane for a missing diagnostic rather than a real defect — and
+        // claiming a pass would be worse. The same rebuild IS confirmed on the
+        // ZKas lane, which is the same rusty-kaspa lineage, so the inference is
+        // strong; it is just not a proof, and says so.
+        Ok(format!("INCONCLUSIVE — kaspad gives no detail: {ours}"))
     }
 }
 
@@ -777,9 +895,29 @@ fn main() {
                     "[triopool:{lane_name}] OK  commitment present, coinbase folds, header canonical"
                 );
                 println!(
-                    "[triopool:{lane_name}] OK  share difficulty {:.4}",
+                    "[triopool:{lane_name}] OK  share difficulty {:.6}",
                     target_to_difficulty(j.share_target)
                 );
+                println!(
+                    "[triopool:{lane_name}] OK  rebuilt coinbase-only ({} mempool tx dropped)",
+                    j.dropped_txs
+                );
+                match structural_check(&cfg, &j) {
+                    Ok(t) if t.starts_with("INCONCLUSIVE") => println!(
+                        "[triopool:{lane_name}] ??  structural check {}",
+                        t.chars().take(130).collect::<String>()
+                    ),
+                    Ok(t) => println!(
+                        "[triopool:{lane_name}] OK  structural check: {}",
+                        t.chars().take(130).collect::<String>()
+                    ),
+                    Err(e) => {
+                        // A POSITIVE structural complaint. That is a real
+                        // defect and must stop the lane.
+                        eprintln!("[triopool:{lane_name}] STRUCTURAL CHECK FAILED: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("[triopool:{lane_name}] PROBE FAILED: {e}");

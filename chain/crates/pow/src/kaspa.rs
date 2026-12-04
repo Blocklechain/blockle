@@ -706,6 +706,52 @@ impl KaspaCoinbase {
     }
 }
 
+/// Kaspa's internal merkle node. Exposed so a pool can rebuild the tree a
+/// template implies; `fold_coinbase_to_root` is the verifier's half.
+pub fn merkle_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    merkle_node(left, right)
+}
+
+/// Kaspa's `hash_merkle_root` over a block's transaction hashes, in order.
+///
+/// Odd layers pad on the RIGHT with the zero hash, which is what Kaspa's
+/// next-power-of-two construction amounts to: a missing right child hashes as
+/// zero, and a wholly missing left subtree never arises on the coinbase's path.
+pub fn merkle_root_of(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return [0u8; 32];
+    }
+    let mut layer = leaves.to_vec();
+    while layer.len() > 1 {
+        layer = layer
+            .chunks(2)
+            .map(|pair| merkle_node(&pair[0], pair.get(1).unwrap_or(&[0u8; 32])))
+            .collect();
+    }
+    layer[0]
+}
+
+/// The siblings on the path from transaction 0 up to `hash_merkle_root`.
+///
+/// The coinbase is transaction 0, so it is the LEFT child at every level and
+/// every sibling is on the right — which is exactly the shape
+/// `fold_coinbase_to_root` enforces rather than parameterises.
+pub fn coinbase_merkle_branch(leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let mut branch = Vec::new();
+    if leaves.is_empty() {
+        return branch;
+    }
+    let mut layer = leaves.to_vec();
+    while layer.len() > 1 {
+        branch.push(*layer.get(1).unwrap_or(&[0u8; 32]));
+        layer = layer
+            .chunks(2)
+            .map(|pair| merkle_node(&pair[0], pair.get(1).unwrap_or(&[0u8; 32])))
+            .collect();
+    }
+    branch
+}
+
 /// Does `coinbase` sit in `header.hash_merkle_root` as transaction 0, given
 /// `siblings`?
 pub fn coinbase_is_in_block(
