@@ -3,6 +3,11 @@ name = "blockle-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Core data structures for the Blockle blockchain: blocks, transactions, keys, addresses"
 
 [dependencies]

@@ -137,6 +137,15 @@ export interface PreflightDeps {
 	 */
 	readonly verifyCustodyEnv?: () => Promise<{ ok: boolean; detail: string }>;
 	/**
+	 * The root-only file holding CHAIN_*_PASSPHRASE and the spend credential.
+	 *
+	 * Supplied so `custody:node-key-export` can prove an 'encrypted' verdict
+	 * still means something: the passphrase must NOT be readable by the
+	 * internet-facing service account. Left undefined, the check says it could
+	 * not establish that, rather than assuming it.
+	 */
+	readonly spendSecretPath?: string;
+	/**
 	 * Custody ids a CUSTODIAN wallet is expected for. Supplied by the caller
 	 * because it knows which assets are self-custodied; deriving it here would
 	 * demand a BitGo wallet for our own chains, which BitGo refuses.
@@ -559,19 +568,88 @@ export async function preflight(deps: PreflightDeps): Promise<Preflight> {
 	} else {
 		try {
 			const verdicts = await deps.nodeKeyExport();
-			const bad = verdicts.filter((v) => v.verdict !== "refused");
 			const detail = verdicts
 				.map((v) => `${v.chain}=${v.verdict}`)
 				.join(", ");
-			checks.push(bad.length === 0
-				? ok("custody:node-key-export",
+			/*
+			 * 'encrypted' PASSES, AND IT DID NOT USED TO — the condition was
+			 * `!== "refused"`, while REMEDY's own step (4) tells the operator the
+			 * verdict must be "'refused' or 'encrypted' for every chain", and step
+			 * (3) instructs them to run `encryptwallet`. The gate rejected the exact
+			 * state it had just told the operator to reach: a check that cannot be
+			 * satisfied by following its own instructions.
+			 *
+			 * It could not be satisfied any other way on this venue either. PEP 1.1.0
+			 * and Dingocoin 1.18.2 are Dogecoin-family forks predating Bitcoin Core
+			 * 0.18: `strings` finds neither `rpcwhitelist` nor `rpcauth` in either
+			 * binary, so there is no per-method filter to produce 'refused' with.
+			 * Encryption is the only control those chains have.
+			 *
+			 * WHAT MAKES 'encrypted' A REAL PASS AND NOT A CONCESSION. The threat is
+			 * a leaked READ-ONLY credential — the one in the internet-facing process.
+			 * Against an encrypted wallet, dumpprivkey, dumpwallet, listdescriptors
+			 * and sendtoaddress all answer -13, and walletpassphrase needs a secret
+			 * that credential does not include. So this check's own title holds.
+			 *
+			 * BUT ONLY WHILE THE PASSPHRASE IS OUT OF REACH, which is a DEPLOYMENT
+			 * fact, not a code one — so it is asserted below rather than assumed. A
+			 * venue that encrypts its wallets and then leaves CHAIN_*_PASSPHRASE in
+			 * the file the public API reads has changed nothing at all.
+			 */
+			const spendPath = deps.spendSecretPath;
+			const unsafe = verdicts.filter(
+				(v) => v.verdict !== "refused" && v.verdict !== "encrypted",
+			);
+			const encrypted = verdicts.filter((v) => v.verdict === "encrypted");
+			if (unsafe.length > 0) {
+				checks.push(no("custody:node-key-export",
 					"The read-only processes' RPC credential cannot export hot-wallet keys",
-					detail === "" ? "no self-custodied chain is configured" : detail, true)
-				: no("custody:node-key-export",
-					"The read-only processes' RPC credential cannot export hot-wallet keys",
-					`${detail}. Any verdict other than 'refused' means the credential the ` +
+					`${detail}. A verdict of 'permitted' means the credential the ` +
 						"internet-facing process holds can reach wallet key material or a " +
-						"send, whatever this service's own objects refuse. " + REMEDY, true));
+						"send, whatever this service's own objects refuse; 'unknown' means " +
+						"the probe could not establish that it cannot, which is reported " +
+						"as a failure on purpose. " + REMEDY, true));
+			} else if (encrypted.length > 0) {
+				if (spendPath === undefined) {
+					/*
+					 * Unverifiable, so it does not pass. With no path to stat, this
+					 * check cannot tell whether the passphrase is reachable, and
+					 * falling through to PASS would be the silent assumption the rest
+					 * of this file exists to refuse.
+					 */
+					checks.push(no("custody:node-key-export",
+						"The read-only processes' RPC credential cannot export hot-wallet keys",
+						`${detail}. The encrypted chains depend on the passphrase being ` +
+							"unreadable by the service account, and no spend-secret path was " +
+							"supplied, so that could not be checked. " + REMEDY, true));
+				} else {
+					const user = deps.serviceUser ?? "www-data";
+					const reach = readableByService(spendPath, user);
+					checks.push(reach.undetermined
+						? no("custody:node-key-export",
+							"The read-only processes' RPC credential cannot export hot-wallet keys",
+							`${detail}. The encrypted chains depend on ${user} being unable to ` +
+								`read ${spendPath}, and that could not be determined ` +
+								`(${reach.why}). Not determined is not a pass. ` + REMEDY, true)
+						: !reach.ok
+						? ok("custody:node-key-export",
+							"The read-only processes' RPC credential cannot export hot-wallet keys",
+							`${detail}. The encrypted chains hold because ${reach.why} — so ` +
+								"the read-only credential cannot unlock a wallet it is " +
+								"otherwise permitted to ask.", true)
+						: no("custody:node-key-export",
+							"The read-only processes' RPC credential cannot export hot-wallet keys",
+							`${detail}, BUT ${reach.why}. Encrypting a wallet and leaving ` +
+								`its passphrase readable by ${user} is not a control: that ` +
+								"credential can call walletpassphrase and then dumpprivkey. " +
+								"Move CHAIN_*_PASSPHRASE into a 0600 root:root file that only " +
+								"the payout runner loads. " + REMEDY, true));
+				}
+			} else {
+				checks.push(ok("custody:node-key-export",
+					"The read-only processes' RPC credential cannot export hot-wallet keys",
+					detail === "" ? "no self-custodied chain is configured" : detail, true));
+			}
 		} catch (e) {
 			checks.push(no("custody:node-key-export",
 				"The read-only processes' RPC credential cannot export hot-wallet keys",
@@ -713,9 +791,35 @@ function resolveUser(user: string): { uid: number; gids: number[] } | null {
  * consulted — that is a real and easy way to lock a service out of a file whose
  * mode looks fine.
  */
-export function readableByService(path: string, user: string): { ok: boolean; why: string } {
+export function readableByService(
+	path: string,
+	user: string,
+): { ok: boolean; why: string; undetermined?: true } {
+	/*
+	 * THREE STATES, NOT TWO — because two callers read this result with
+	 * OPPOSITE polarity and a plain boolean lets one of them turn ignorance
+	 * into good news.
+	 *
+	 * `config:readable` wants ok===true and treats everything else as a
+	 * failure, so a collapsed "don't know" is safe there.
+	 * `custody:node-key-export` wants ok===FALSE — it is asserting that the
+	 * service account CANNOT read the spend passphrase — and for that caller a
+	 * collapsed "don't know" reads as "the secret is unreachable", which is a
+	 * false pass on a funds-critical check. This was not hypothetical: the
+	 * check passed on a host where /etc/passwd has no `www-data` line, purely
+	 * because the user could not be resolved.
+	 *
+	 * So "could not determine" is now its own flag, and the inverting caller
+	 * must handle it.
+	 */
 	const u = resolveUser(user);
-	if (u === null) return { ok: false, why: `user ${user} does not exist on this host` };
+	if (u === null) {
+		return {
+			ok: false,
+			undetermined: true,
+			why: `user ${user} does not exist on this host, so its access could not be determined`,
+		};
+	}
 	/** The read bit that applies to this user: owner 0400, group 0040, other 0004. */
 	const canRead = (mode: number, uid: number, gid: number): boolean => {
 		const bit = u.uid === uid ? 0o400 : u.gids.includes(gid) ? 0o040 : 0o004;
@@ -743,7 +847,13 @@ export function readableByService(path: string, user: string): { ok: boolean; wh
 		}
 		return { ok: true, why: `${user} can read ${path} (mode ${(st.mode & 0o777).toString(8)})` };
 	} catch (e) {
-		return { ok: false, why: e instanceof Error ? e.message : String(e) };
+		// stat() failed — a missing file, a symlink loop, a permission error on a
+		// parent. None of those establish that the secret is out of reach.
+		return {
+			ok: false,
+			undetermined: true,
+			why: e instanceof Error ? e.message : String(e),
+		};
 	}
 }
 

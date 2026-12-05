@@ -58,8 +58,15 @@ target = `pow_limit`. Fork choice: greatest Σ `2^256/(target+1)`.
 600-second spacing. Block 0 pays the 210,000 BLOCK premine. Block h ≥ 1 pays
 `50 BLOCK >> (h / 210_000)` (zero after 64 halvings) plus all transaction
 fees. Coinbase outputs mature after 100 blocks (block 0 exempt). 1 BLOCK =
-10^8 base units. Fixed genesis: mainnet block 0 hash (displayed) is
-`0c80040e…b314`, testnet `6ee0b2e7…f47a`; any other block 0 is invalid.
+10^8 base units. Fixed genesis: any other block 0 is invalid. The displayed (`display_hash`)
+block 0 hashes, pinned by `crates/chain/tests/genesis_pinned.rs`, are:
+
+| Network | Block 0 hash (displayed) |
+| --- | --- |
+| mainnet | `069209f0e9e7cb0188975b2bfa0dfa1f7b0a76c0c3ac1da6e091afd263954b4e` |
+| testnet | `08af871c08de67f7058e1cc278e5a85c4b103dadaa612d99d504397e31dda923` |
+
+Regtest mines its own genesis and is not pinned.
 
 ## 5. Transaction encoding
 

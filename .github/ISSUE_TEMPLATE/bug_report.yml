@@ -1,0 +1,59 @@
+name: Bug report
+description: Something behaves incorrectly. NOT for security vulnerabilities.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security bugs do not belong here.** Consensus, signature or key-handling
+        issues go privately to alex@blockle.org — see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `blockle-chain --version`, or the commit SHA.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - node / chain
+        - miner
+        - pool (AutoPool)
+        - Qt wallet
+        - Flutter wallet
+        - browser extension
+        - web wallet
+        - SDK / wasm signer
+        - MCP server
+        - exchange
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      options: [mainnet, testnet, regtest]
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should have happened, and what happened instead
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Exact commands. A regtest repro is worth ten descriptions.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      render: shell

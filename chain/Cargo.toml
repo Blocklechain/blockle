@@ -15,6 +15,9 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/blocklechain/blockle"
 homepage = "https://blockle.org"
+description = "Blockle: a post-quantum (ML-DSA-44 / FIPS 204) Equihash proof-of-work layer 1"
+keywords = ["blockchain", "cryptocurrency", "post-quantum", "equihash", "ml-dsa"]
+categories = ["cryptography::cryptocurrencies", "cryptography"]
 
 [workspace.dependencies]
 scrypt = { version = "0.11", default-features = false }

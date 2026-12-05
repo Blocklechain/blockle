@@ -3,6 +3,11 @@ name = "blockle-node"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Blockle node CLI: wallet, miner, and chain management"
 
 [[bin]]

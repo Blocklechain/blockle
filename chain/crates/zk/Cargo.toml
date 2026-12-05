@@ -3,6 +3,11 @@ name = "blockle-zk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Blockle shielded pool: STARK spend proofs (winterfell), Rescue note commitments, note tree"
 
 [dependencies]

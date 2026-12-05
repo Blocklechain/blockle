@@ -145,6 +145,13 @@ async function main(): Promise<void> {
 		nodeKeyExport,
 		expectCustodyIds: CUSTODY_IDS,
 		haltFile: process.env.HALT_FILE ?? "/run/blockle/exchange-halts.json",
+		/*
+		 * Lets custody:node-key-export prove that an 'encrypted' verdict is a
+		 * real control — i.e. that www-data cannot read the passphrase that
+		 * would unlock the wallet it is allowed to ask about.
+		 */
+		spendSecretPath:
+			process.env.SPEND_SECRET_FILE ?? "/etc/blockle/exchange-spend.env",
 		...(holdings === undefined ? {} : { holdings }),
 		...(verify === undefined ? {} : { verifyCustodyEnv: verify }),
 		env: process.env,
