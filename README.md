@@ -112,9 +112,11 @@ Known limits, stated plainly:
   Structurally-alien majors — Kaspa, Nervos, Alephium — have their algorithms
   registered but per-chain proof adapters are roadmap. The headline claim is
   ten lanes, not ten proven chains.
-- **No packages are published yet.** Nothing is on crates.io, PyPI or npm. The
-  manifests are publish-ready at 1.1.8; build from source or use the
-  [releases](https://github.com/Blocklechain/blockle/releases) until then.
+- **The published packages lag the source.** crates.io carries all six chain
+  crates plus `blockle` at **1.0.0**, several releases behind; the manifests
+  here are verified publish-ready at 1.1.8. Nothing is on PyPI or npm yet, so
+  the SDK, the MCP server and the Qt wallet are build-from-source or
+  [releases](https://github.com/Blocklechain/blockle/releases) only.
 - **The node lacks the Bitcoin wallet RPCs** (`getbalance`, `sendtoaddress`,
   `listtransactions`, …), so a stock exchange integration script will not run
   unmodified. Tracked in [`docs/LISTING.md`](./docs/LISTING.md).
