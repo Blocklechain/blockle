@@ -1,4 +1,9 @@
-# Licensing
+# Licensing and scope
+
+> Named `COPYRIGHT.md`, not `LICENSE`, on purpose: GitHub's licence detector
+> reads the root `LICENSE` file and could not match this explainer to an SPDX
+> identifier, so the repository reported `NOASSERTION` — i.e. it still looked
+> unlicensed to tooling. The two files it *can* match now stand alone.
 
 Blockle is dual-licensed under **Apache License 2.0** ([LICENSE-APACHE]) or the
 **MIT license** ([LICENSE-MIT]), at your option. This is the Rust ecosystem
