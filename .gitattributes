@@ -1,0 +1,27 @@
+# Language statistics
+#
+# GitHub computes a repository's "primary language" by counting bytes, which
+# made Blockle read as a TypeScript project: web/wallet/vendor/web-llm.js is a
+# single third-party library roughly the size of the entire Rust tree. The
+# chain, node, miner and consensus code are Rust, and that is what the
+# repository should be discoverable as.
+#
+# linguist-vendored is the correct attribute here: these are third-party files
+# we did not write and do not maintain. Nothing is hidden from git, diffs or
+# review — only from the language histogram.
+
+blocklings-web/public/vendor/**  linguist-vendored
+services/accounts/src/vendor/**  linguist-vendored
+web/wallet/vendor/**             linguist-vendored
+
+# Generated, not authored: pinned build outputs and lockfiles.
+*.min.js                         linguist-generated
+*.min.css                        linguist-generated
+Cargo.lock                       linguist-generated
+package-lock.json                linguist-generated
+
+# Game content tables are data, not source.
+blocklings-web/src/content/**    linguist-vendored
+
+# Keep consensus-critical test vectors byte-exact across platforms.
+test-vectors/**                  -text

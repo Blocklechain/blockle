@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/Blocklechain/blockle/blob/main/SECURITY.md
+    about: Do NOT open an issue. Consensus and key-handling bugs go privately to alex@blockle.org.
+  - name: Exchange or wallet integration
+    url: https://github.com/Blocklechain/blockle/blob/main/docs/LISTING.md
+    about: Chain parameters, the full RPC surface, and our known gaps — then email alex@blockle.org.

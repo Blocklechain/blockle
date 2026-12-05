@@ -3,6 +3,11 @@ name = "blockle-chain"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Consensus rules, chain state, and mining for the Blockle blockchain"
 
 [dependencies]
