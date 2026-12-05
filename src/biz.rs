@@ -2768,7 +2768,9 @@ fn page_stats() -> String {
   <div class="scard"><div class="k">Blocks (last hour)</div><div class="v mono" id="s-hour">&mdash;</div></div>
 </div>
 <h2 class="sh">Mining lanes</h2>
-<table class="stbl"><thead><tr><th>Lane / algorithm</th><th>Latest height</th><th>Difficulty</th><th>Last block</th></tr></thead><tbody id="s-lanetbl"><tr><td colspan="4" class="mut">loading&hellip;</td></tr></tbody></table>
+<p class="sub">Lane difficulty is <b>not</b> a hashrate reading. Under the cross-algorithm coupling each lane&rsquo;s difficulty is one shared base divided by that lane&rsquo;s energy-per-hash weight, so it equalises power draw per block rather than tracking who is mining. Converting it to H/s would restate the weight and never move. Observed block production does move, so that is what is shown.</p>
+<div style="overflow-x:auto"><table class="stbl"><thead><tr><th>Lane / algorithm</th><th>Latest height</th><th>Difficulty</th><th>Blocks/day</th><th>Share</th><th>Last block</th></tr></thead><tbody id="s-lanetbl"><tr><td colspan="6" class="mut">loading&hellip;</td></tr></tbody></table></div>
+<p class="mut" id="s-lanewin" style="font-size:13px">&nbsp;</p>
 <h2 class="sh">Recent blocks</h2>
 <div style="overflow-x:auto"><table class="stbl"><thead><tr><th>Height</th><th>Lane</th><th>Miner</th><th>Txs</th><th>Reward</th><th>Time</th></tr></thead><tbody id="s-blocks"><tr><td colspan="6" class="mut">loading&hellip;</td></tr></tbody></table></div>
 <style>
@@ -2800,14 +2802,26 @@ fn page_stats() -> String {
       var r=await fetch('/api/chain',{cache:'no-store'});if(!r.ok)return;var j=await r.json();var b=j.blocks||[];if(!b.length)return;
       var top=b[0];
       set('s-height','#'+fmt(top.height));
-      var lanes={};b.forEach(function(x){if(!x.lane)return;var l=lanes[x.lane];if(!l||x.height>l.height)lanes[x.lane]={height:x.height,difficulty:x.difficulty,time:x.time};});
+      var lanes={};b.forEach(function(x){if(!x.lane)return;var l=lanes[x.lane];if(!l){l=lanes[x.lane]={height:-1,n:0};}l.n++;if(x.height>l.height){l.height=x.height;l.difficulty=x.difficulty;l.time=x.time;}});
+      // Observed production over the window actually returned, not an assumed
+      // target: span is measured from the oldest to the newest block present.
+      var tmin=Infinity,tmax=0,tot=0;b.forEach(function(x){if(!x.lane)return;tot++;if(x.time<tmin)tmin=x.time;if(x.time>tmax)tmax=x.time;});
+      var span=(tmax>tmin)?(tmax-tmin):0;
+      var winTxt=span>0?('Observed over the last '+tot+' blocks \u2014 '+(span/3600).toFixed(1)+'h of chain time. A short window, so treat single-block lanes as noise.'):'';
+      var wEl=document.getElementById('s-lanewin');if(wEl)wEl.textContent=winTxt;
       var keys=Object.keys(lanes).sort(function(a,c){return lanes[c].height-lanes[a].height;});
       set('s-lanes',keys.length);
       var n=Math.min(20,b.length-1),dt=0,c=0;for(var i=0;i<n;i++){var d=b[i].time-b[i+1].time;if(d>0&&d<36000){dt+=d;c++;}}
       var avg=c?Math.round(dt/c):0;set('s-time',avg?(avg>=60?(Math.round(avg/6)/10)+'m':avg+'s'):'—');
       var hourAgo=Math.floor(Date.now()/1000)-3600,inHour=b.filter(function(x){return x.time>=hourAgo;}).length;
       set('s-hour',b.length>inHour?fmt(inHour):fmt(inHour)+'+');
-      document.getElementById('s-lanetbl').innerHTML=keys.map(function(k){var l=lanes[k];return '<tr><td><b>'+esc(k)+'</b></td><td class="mono">#'+fmt(l.height)+'</td><td class="mono">'+diff(l.difficulty)+'</td><td>'+rel(l.time)+'</td></tr>';}).join('');
+      document.getElementById('s-lanetbl').innerHTML=keys.map(function(k){var l=lanes[k];
+        var perDay=(span>0)?(l.n*86400/span):0;
+        // One block in the window gives no rate, only a lower bound; say so
+        // rather than printing a precise-looking number from a sample of one.
+        var pd=(span<=0)?'&mdash;':(l.n<2?('<span class="mut">&ge;'+perDay.toFixed(1)+'</span>'):perDay.toFixed(1));
+        var sh=tot?((l.n*100/tot).toFixed(1)+'%'):'&mdash;';
+        return '<tr><td><b>'+esc(k)+'</b></td><td class="mono">#'+fmt(l.height)+'</td><td class="mono">'+diff(l.difficulty)+'</td><td class="mono">'+pd+'</td><td class="mono">'+sh+'</td><td>'+rel(l.time)+'</td></tr>';}).join('');
       document.getElementById('s-blocks').innerHTML=b.slice(0,25).map(function(x){return '<tr><td class="mono"><a href="/explorer/block/'+x.height+'">#'+fmt(x.height)+'</a></td><td>'+esc(x.lane||'')+'</td><td class="mono">'+addr(x.miner)+'</td><td>'+(x.txs||0)+'</td><td class="mono">'+(Number(x.reward)/1e8)+' BLOCK</td><td>'+rel(x.time)+'</td></tr>';}).join('');
     }catch(e){}
   }
