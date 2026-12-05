@@ -80,6 +80,6 @@ alex@blockle.org.
 
 ## Licensing
 
-Contributions are dual-licensed MIT OR Apache-2.0 (see [LICENSE](./LICENSE)).
+Contributions are dual-licensed MIT OR Apache-2.0 (see [COPYRIGHT.md](./COPYRIGHT.md)).
 `blockle-protect/packages/{core,assistant,anchor}/` is proprietary and not open
 for contribution.

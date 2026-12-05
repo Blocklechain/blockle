@@ -8,7 +8,7 @@
 >
 > Mainnet is live. [blockle.org](https://blockle.org) runs the pools and the explorer.
 
-[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](./LICENSE)
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](./COPYRIGHT.md)
 
 ## Why this is unusual
 
@@ -136,4 +136,4 @@ See [`SECURITY.md`](./SECURITY.md).
 
 Dual-licensed under [Apache-2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT), at
 your option. `blockle-protect/packages/{core,assistant,anchor}/` is proprietary
-and excluded — see [`LICENSE`](./LICENSE).
+and excluded — see [`COPYRIGHT.md`](./COPYRIGHT.md).
