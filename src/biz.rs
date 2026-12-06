@@ -636,13 +636,6 @@ pub fn serve(cfg: BizConfig) -> Result<Arc<Mutex<Registry>>> {
                     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
                     let Ok(req) = http::read_request(&mut stream) else { return };
                     let (status, ctype, body) = route(&registry, &req, peer_ip);
-                    // Inject the block-18888 consensus-upgrade notice into every HTML page.
-                    let body = if status == "200 OK" && ctype.starts_with("text/html") {
-                        let path = req.path.split('?').next().unwrap_or("");
-                        inject_upgrade_banner(body, path)
-                    } else {
-                        body
-                    };
                     http::respond(&mut stream, status, ctype, &body);
                 });
             }
@@ -2935,6 +2928,12 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <a class="btn btn-ghost" id="nav-auth" href="/account/login">Sign in</a>
 <a class="btn btn-ghost" href="https://apps.apple.com/us/app/blockle-wallet/id6831456576">iOS app</a><a class="btn btn-primary" href="/wallet">Open Web Wallet</a>
 </div></header>
+<section id="listed" style="padding:14px 0 0"><div class="wrap">
+<a href="https://xendris.com/trade/BLOCK-USDT" target="_blank" rel="noopener" style="display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:var(--surface);border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));border-radius:14px;padding:16px 20px;text-decoration:none">
+<span style="color:var(--text);font-size:15px"><span class="pill" style="border-color:var(--accent);color:var(--accent);margin-right:10px">Now listed</span><b>BLOCK/USDT on Xendris</b> &mdash; an order-book market for BLOCK on a third-party exchange. It is a brand-new pair, so the book is still filling. Xendris is custodial and is not operated by Blockle &mdash; for non-custodial trading use the Blockle <b>DEX</b> or <b>Exchange</b>.</span>
+<span style="background:var(--accent);color:var(--accent-ink);font-weight:700;padding:9px 16px;border-radius:9px;white-space:nowrap">Trade on Xendris &rarr;</span>
+</a>
+</div></section>
 <!-- BEGIN AADS AD UNIT 2458805 -->
 <div id="aads-home-top" class="aads" style="width: 100%;margin: 14px auto;position: relative; z-index: 99998;">
   <iframe data-aa='2458805' src='//acceptable.a-ads.com/2458805/?size=Adaptive' style='border:0; padding:0; width:70%; height:auto; overflow:hidden;display: block;margin: auto'></iframe>
@@ -4193,49 +4192,6 @@ fetch('/api/explorer/stats').then(function(r){return r.json()}).then(function(d)
 </script>
 </body></html>"##
         .to_string()
-}
-
-fn inject_upgrade_banner(html: Vec<u8>, path: &str) -> Vec<u8> {
-    let s = match String::from_utf8(html) {
-        Ok(s) => s,
-        Err(e) => return e.into_bytes(), // not UTF-8 text; leave untouched
-    };
-    if !s.contains("</body>") {
-        return s.into_bytes();
-    }
-    let is_wallet = path == "/wallet" || path.starts_with("/wallet/");
-    let msg = if is_wallet {
-        "<b>Blockle v1.1.7 — consensus upgrade at block 115&#8203;000.</b> \
-         Please <b>update your wallet</b> before then: wallets with an embedded node will \
-         stop following the network otherwise. Back up your <code>wallet.json</code> \
-         (Wallet &rsaquo; Backup / Export) first."
-    } else {
-        "<b>Blockle v1.1.7 — consensus upgrade at block 115&#8203;000</b>\
-         <span id=\"blk-eta\"></span>. Fixes emission running ~32x fast (one eased block \
-         was zeroing the whole chain's difficulty) and the Kaspa coinbase commitment. \
-         <b>v1.1.7 REPLACES v1.1.6 — if you upgraded earlier today, upgrade again</b> \
-         or you will fork off the network."
-    };
-    let banner = format!(
-        r#"<div id="blk-upg-bar" style="display:none;position:fixed;left:0;right:0;bottom:0;z-index:2147483000;background:#0b1220;color:#e7eefc;border-top:2px solid #f5a623;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-shadow:0 -6px 24px rgba(0,0,0,.35)">
-<div style="max-width:1080px;margin:0 auto;padding:11px 46px 11px 16px;display:flex;align-items:center;gap:10px">
-<span style="font-size:17px;flex:none">&#9888;&#65039;</span>
-<span style="flex:1">{msg} <a href="/fork.html" style="color:#8ec5ff;font-weight:600;white-space:nowrap">What changed &rsaquo;</a></span>
-</div>
-<button onclick="try{{localStorage.setItem('blk-v117-115000','1')}}catch(e){{}};document.getElementById('blk-upg-bar').style.display='none'" aria-label="Dismiss" style="position:absolute;top:50%;right:12px;transform:translateY(-50%);background:transparent;border:0;color:#9fb0cc;font-size:22px;cursor:pointer;line-height:1">&times;</button>
-</div>
-<script>(function(){{var H=115000,bar=document.getElementById('blk-upg-bar');if(!bar)return;try{{if(localStorage.getItem('blk-v117-115000'))return;}}catch(e){{}}
-bar.style.display='block';document.body.style.paddingBottom='64px';
-// Height from the explorer, and the bar HIDES once the fork is past so it
-// cannot rot into a notice nobody remembers to remove — the previous banner
-// sat dead in every page for 69,000 blocks because its height had long gone.
-Promise.all([fetch('/api/explorer/stats').then(function(r){{return r.json()}}).catch(function(){{return null}}),fetch('/fork.json',{{cache:'no-store'}}).then(function(r){{return r.json()}}).catch(function(){{return null}})]).then(function(a){{var d=a[0],f=a[1];if(!d)return;var h=d.height||0;if(h>=H){{bar.style.display='none';document.body.style.paddingBottom='';return}}var e=document.getElementById('blk-eta');if(e&&h>0){{var left=H-h,secs=null;var up=f&&(f.upcoming||[]).filter(function(u){{return u.activation_height===H&&!u.active}})[0];if(up&&up.eta_seconds)secs=up.eta_seconds;else if(f&&f.blocks_per_second)secs=left/f.blocks_per_second;var hrs=secs?Math.round(secs/3600):0;e.textContent=' — '+left.toLocaleString()+' blocks to go'+(hrs>0?' (~'+hrs+'h)':'')}}}}).catch(function(){{}});
-}})();</script>
-"#,
-        msg = msg
-    );
-    let out = s.replacen("</body>", &format!("{banner}</body>"), 1);
-    out.into_bytes()
 }
 
 /// Content-Type from a file extension — the web wallet SPA ships many asset types
