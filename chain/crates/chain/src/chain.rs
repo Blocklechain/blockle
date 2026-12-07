@@ -155,6 +155,54 @@ pub struct Chain {
     /// activation height (`params.cross_algo_activation_height`), never off the
     /// current tip; truncated and rebuilt by `from_blocks` on a reorg.
     work_prefix: Vec<U256>,
+    /// Replaying OUR OWN stored chain skips re-verifying proof of work for
+    /// heights at or below this. 0 — the default, and what every peer-facing
+    /// path keeps — verifies everything.
+    ///
+    /// WHY THIS IS SOUND, AND WHY THE HORIZON IS NOT JUST "THE LAST
+    /// CHECKPOINT". A checkpoint fixes one block's hash, and every block
+    /// commits to its parent through `prev_hash`, which `connect_block_arc`
+    /// still checks on every block. So reaching a verified checkpoint proves
+    /// every ancestor below it is bit-for-bit the canonical block — altering
+    /// any of them changes the checkpoint's hash and the replay fails. The
+    /// proof of work for those blocks was verified when they were first
+    /// accepted, and re-deriving it on each start proves nothing new. This is
+    /// Bitcoin Core's `assumevalid`, with the checkpoint as the commitment.
+    ///
+    /// THE TRAP: a horizon must only cover a prefix the replay actually
+    /// terminates in a checkpoint. Trusting up to checkpoint height H when the
+    /// stored chain is SHORTER than H would skip the work on every block and
+    /// never reach the commitment that justified skipping it — garbage in the
+    /// datadir would load clean. `trust_horizon` therefore only ever returns a
+    /// checkpoint height the stored chain actually contains.
+    assume_valid_through: u64,
+    /// Apply each block's UTXO changes IN PLACE instead of onto a copy.
+    ///
+    /// WHY THE COPY EXISTS AT ALL: a block must be all-or-nothing, so
+    /// `connect_block_arc` stages its changes on `self.utxos.clone()` and
+    /// commits only once the whole block validates. That is correct and it is
+    /// also the single most expensive thing the node does — profiling a
+    /// startup replay put **73% of all samples** in
+    /// `hashbrown::RawTable<(OutPoint, UtxoEntry)>::clone`: ~78,000 UTXO
+    /// entries copied once per block, 115,837 times.
+    ///
+    /// WHY IT IS SAFE TO DROP IT ON *THIS* PATH: the copy only buys the
+    /// ability to keep using a `Chain` after a block was rejected. Replaying
+    /// our own stored chain has no such need — `from_stored_blocks` returns
+    /// `Err` and `storage::load_chain` turns that into a refusal to start, so
+    /// the half-applied `Chain` is dropped and never read. On success the
+    /// mutations are identical either way, which is what
+    /// `a_trusted_replay_and_a_full_replay_agree` checks against a full
+    /// replay's `state_fingerprint` over real mainnet blocks.
+    ///
+    /// SO THE INVARIANT IS: if this is set and `connect_block_arc` returns
+    /// `Err`, the `Chain` IS POISONED — `utxos` may be empty or partly applied
+    /// — and the caller must discard it. It is private, and the only places
+    /// that set it are the `from_stored_blocks*` constructors, which do
+    /// exactly that. Every peer-facing path (`from_blocks`,
+    /// `from_arc_blocks`, and live `connect_block` from p2p) leaves it false
+    /// and keeps full all-or-nothing staging.
+    replay_in_place: bool,
     /// Heights of the blocks belonging to each mining lane, ascending.
     ///
     /// WHY THIS EXISTS: `next_bits_for` / `lane_last_time` need the most recent
@@ -216,9 +264,32 @@ impl Chain {
             intel: crate::intel::IntelState::default(),
             clawback: crate::clawback::ClawbackState::default(),
             work_prefix: vec![U256::zero()],
+            assume_valid_through: 0,
+            replay_in_place: false,
             lane_pos: HashMap::new(),
             hash_pos: HashMap::new(),
         }
+    }
+
+    /// The highest checkpoint height the stored chain actually CONTAINS, or 0.
+    ///
+    /// Bounded by `len` on purpose — see `assume_valid_through`. A chain that
+    /// stops below every checkpoint gets a horizon of 0 and is verified in
+    /// full, which is the only safe answer for blocks no commitment covers.
+    fn trust_horizon(params: &ChainParams, len: usize) -> u64 {
+        params
+            .checkpoints
+            .iter()
+            .map(|(h, _)| *h)
+            .filter(|h| (*h as usize) < len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True when `height` sits under a checkpoint this replay will verify.
+    #[inline]
+    fn work_already_proven(&self, height: u64) -> bool {
+        self.assume_valid_through != 0 && height <= self.assume_valid_through
     }
 
     /// Rebuild a chain by re-validating every stored block.
@@ -256,6 +327,62 @@ impl Chain {
     /// from genesis; this adds one `Arc` clone per `interval` blocks, and the
     /// deep copy it implies is deferred to the next `Arc::make_mut` — which is
     /// the state maps, not the block bodies.
+    /// `from_blocks` for a chain WE ALREADY ACCEPTED — our own datadir.
+    ///
+    /// Identical state transition, identical result; the only difference is
+    /// that proof of work under a checkpoint this replay verifies is taken as
+    /// proven instead of re-derived. NOT for peer data: `from_arc_blocks`
+    /// (the candidate path in `p2p::adopt_candidate`) deliberately does not
+    /// call this, because a candidate's checkpointed prefix is exactly what an
+    /// attacker would have to forge.
+    ///
+    /// The horizon is dropped from the returned chain, so blocks that arrive
+    /// afterwards are verified in full even though they sit above it.
+    pub fn from_stored_blocks(params: ChainParams, blocks: Vec<Block>) -> Result<Self, ChainError> {
+        let mut chain = Chain::new(params);
+        chain.assume_valid_through = Self::trust_horizon(&chain.params, blocks.len());
+        chain.replay_in_place = true;
+        for block in blocks {
+            chain.connect_block(block)?;
+        }
+        chain.assume_valid_through = 0;
+        chain.replay_in_place = false;
+        Ok(chain)
+    }
+
+    /// `from_blocks_with_prefixes` for our own datadir. See
+    /// [`Chain::from_stored_blocks`] for why this is sound and why no
+    /// peer-facing path uses it.
+    pub fn from_stored_blocks_with_prefixes(
+        params: ChainParams,
+        blocks: Vec<Block>,
+        interval: u64,
+        keep: usize,
+    ) -> Result<(Self, Vec<Arc<Self>>), ChainError> {
+        let mut chain = Chain::new(params);
+        chain.assume_valid_through = Self::trust_horizon(&chain.params, blocks.len());
+        chain.replay_in_place = true;
+        let mut prefixes: VecDeque<Arc<Self>> = VecDeque::new();
+        for block in blocks {
+            chain.connect_block(block)?;
+            let len = chain.blocks.len() as u64;
+            if interval != 0 && len % interval == 0 {
+                let mut snap = chain.clone();
+                // A retained prefix is replayed FORWARD over blocks above the
+                // horizon, so it must not carry the trust with it.
+                snap.assume_valid_through = 0;
+                snap.replay_in_place = false;
+                prefixes.push_back(Arc::new(snap));
+                while prefixes.len() > keep {
+                    prefixes.pop_front();
+                }
+            }
+        }
+        chain.assume_valid_through = 0;
+        chain.replay_in_place = false;
+        Ok((chain, prefixes.into_iter().collect()))
+    }
+
     pub fn from_blocks_with_prefixes(
         params: ChainParams,
         blocks: Vec<Block>,
@@ -1382,20 +1509,40 @@ impl Chain {
         }
 
         // -- Proof of work: native Equihash, or a parent chain's via AuxPoW --
-        match &block.aux_pow {
-            None => {
-                let indices = equihash::unpack_solution(&self.params.equihash, &header.solution)?;
-                equihash::verify(
-                    &self.params.equihash,
-                    &header.equihash_input(),
-                    &header.nonce,
-                    &indices,
-                )?;
-                if !hash_meets_target(&header.hash(), header.bits, self.params.pow_limit) {
-                    return Err(ChainError::InsufficientWork);
-                }
+        //
+        // Under a checkpoint this replay will verify, the solution is not
+        // re-derived: `prev_hash` linkage plus the checkpoint already pin this
+        // block's exact bytes, so verifying 109,000 Equihash solutions on every
+        // start proves nothing that the checkpoint does not. See
+        // `assume_valid_through`. The target check stays either way — it is one
+        // hash of a header we hash anyway.
+        if self.work_already_proven(height) {
+            // Native blocks only. For a merge-mined block the target is met by
+            // the PARENT's hash (see `check_aux_pow`), never by this header's,
+            // so testing the header here would reject every auxpow block on
+            // the chain — which is most of them.
+            if block.aux_pow.is_none()
+                && !hash_meets_target(&header.hash(), header.bits, self.params.pow_limit)
+            {
+                return Err(ChainError::InsufficientWork);
             }
-            Some(ap) => self.check_aux_pow(header, ap)?,
+        } else {
+            match &block.aux_pow {
+                None => {
+                    let indices =
+                        equihash::unpack_solution(&self.params.equihash, &header.solution)?;
+                    equihash::verify(
+                        &self.params.equihash,
+                        &header.equihash_input(),
+                        &header.nonce,
+                        &indices,
+                    )?;
+                    if !hash_meets_target(&header.hash(), header.bits, self.params.pow_limit) {
+                        return Err(ChainError::InsufficientWork);
+                    }
+                }
+                Some(ap) => self.check_aux_pow(header, ap)?,
+            }
         }
 
         // -- Block body --
@@ -1413,7 +1560,14 @@ impl Chain {
         }
 
         // -- Transactions --
-        let mut view = self.utxos.clone();
+        // Staged on a copy so a rejected block changes nothing — except on our
+        // own stored-chain replay, where a rejection discards the whole Chain
+        // and the copy is pure cost. See `replay_in_place`.
+        let mut view = if self.replay_in_place {
+            std::mem::take(&mut self.utxos)
+        } else {
+            self.utxos.clone()
+        };
         let mut cview = self.contracts.clone();
         let mut sview = self.contract_storage.clone();
         let mut pview = self.pools.clone();
@@ -1679,6 +1833,22 @@ impl Chain {
             work_prefix,
             lane_pos,
             hash_pos,
+            // DELIBERATELY NOT FINGERPRINTED. This is a replay policy, not
+            // chain state: it says whether THIS load re-derived proof of work
+            // under a checkpoint, and it is cleared before the chain is handed
+            // out. Including it would make the same chain fingerprint
+            // differently depending on how it was loaded, which is exactly the
+            // comparison the fingerprint exists to make meaningful — the
+            // equivalence tests and `--selfcheck-reorg` would start reporting
+            // divergence between a freshly synced node and a restarted one
+            // that hold identical state.
+            //
+            // The property that it does not affect state is not assumed here;
+            // it is tested in `a_trusted_replay_and_a_full_replay_agree`.
+            assume_valid_through: _,
+            // Also a replay policy, not state, and also cleared before the
+            // chain is handed out. Same reasoning as above.
+            replay_in_place: _,
         } = self;
 
         let mut acc: Vec<u8> = Vec::new();

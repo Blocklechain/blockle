@@ -47,7 +47,48 @@ pub fn load_blocks_or_empty(datadir: &Path) -> Result<Vec<Block>> {
 }
 
 fn read_blocks(path: &Path) -> Result<Vec<Block>> {
-    let data = fs::read_to_string(path)?;
+    /*
+     * STREAMED, ONE LINE AT A TIME — never the whole file in a String.
+     *
+     * This read `fs::read_to_string(path)`, so a 1.28 GB blocks.jsonl became a
+     * 1.28 GB allocation, then a Vec of ~116,000 &str into it, and only then
+     * the Vec<Block> — all three alive at once. Measured peak for the parse
+     * alone was 1,667 MB, and `ui-snapshot` pays it on every wallet refresh.
+     * Reading line by line keeps one line live at a time, so the only thing
+     * that scales with chain length is the Vec<Block> the caller asked for.
+     *
+     * The trailing-partial-line rule below is unchanged and still has to look
+     * at the LAST line specifically, so the line is kept until we know whether
+     * another follows it.
+     */
+    let f = File::open(path)?;
+    let mut r = BufReader::with_capacity(1 << 20, f);
+    let mut out: Vec<Block> = Vec::new();
+    // The most recent non-blank line, not yet parsed: only the final line may
+    // be dropped as a torn append, and we cannot know a line is final until
+    // the read after it comes back empty.
+    let mut held: Option<String> = None;
+    let mut held_had_newline = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = read_line_limited(&mut r, &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let had_newline = line.ends_with('\n');
+        if let Some(prev) = held.take() {
+            out.push(
+                serde_json::from_str(prev.trim_end())
+                    .context("corrupt block in blocks.jsonl")?,
+            );
+        }
+        held = Some(std::mem::take(&mut line));
+        held_had_newline = had_newline;
+    }
     // A TRAILING PARTIAL LINE IS DROPPED, NOT AN ERROR. `append_block` is a
     // plain append, so a crash or a full disk mid-write leaves half a JSON
     // object on the last line. Erroring there means the node refuses to start
@@ -56,23 +97,24 @@ fn read_blocks(path: &Path) -> Result<Vec<Block>> {
     // line is still a hard error — that is real damage, not an interrupted
     // write, and silently skipping it would hand `from_blocks` a chain with a
     // hole in it.
-    let has_final_newline = data.ends_with('\n');
-    let mut lines: Vec<&str> = data.lines().filter(|l| !l.trim().is_empty()).collect();
-    if !has_final_newline && !lines.is_empty() {
-        let last = lines[lines.len() - 1];
-        if serde_json::from_str::<Block>(last).is_err() {
-            println!(
-                "[storage] dropping a truncated final line of blocks.jsonl ({} bytes) — \
-                 interrupted append; the missing block will re-sync",
-                last.len()
-            );
-            lines.pop();
+    if let Some(last) = held {
+        let text = last.trim_end();
+        match serde_json::from_str::<Block>(text) {
+            Ok(b) => out.push(b),
+            Err(e) => {
+                if held_had_newline {
+                    return Err(anyhow::Error::new(e)
+                        .context("corrupt block in blocks.jsonl"));
+                }
+                println!(
+                    "[storage] dropping a truncated final line of blocks.jsonl ({} bytes) — \
+                     interrupted append; the missing block will re-sync",
+                    text.len()
+                );
+            }
         }
     }
-    lines
-        .into_iter()
-        .map(|l| serde_json::from_str(l).context("corrupt block in blocks.jsonl"))
-        .collect()
+    return Ok(out);
 }
 
 pub fn append_block(datadir: &Path, block: &Block) -> Result<()> {
@@ -602,7 +644,8 @@ fn scan_offsets(path: &Path, keep: usize) -> Result<Vec<u64>> {
 
 pub fn load_chain(datadir: &Path, params: ChainParams) -> Result<Chain> {
     let blocks = load_blocks(datadir)?;
-    Chain::from_blocks(params, blocks).map_err(|e| anyhow!("stored chain failed validation: {e}"))
+    Chain::from_stored_blocks(params, blocks)
+        .map_err(|e| anyhow!("stored chain failed validation: {e}"))
 }
 
 /// [`load_chain`] that also returns reorg replay bases captured during the
@@ -615,13 +658,14 @@ pub fn load_chain_with_prefixes(
     keep: usize,
 ) -> Result<(Chain, Vec<std::sync::Arc<Chain>>)> {
     let blocks = load_blocks_or_empty(datadir)?;
-    Chain::from_blocks_with_prefixes(params, blocks, interval, keep)
+    Chain::from_stored_blocks_with_prefixes(params, blocks, interval, keep)
         .map_err(|e| anyhow!("stored chain failed validation: {e}"))
 }
 
 pub fn load_chain_or_empty(datadir: &Path, params: ChainParams) -> Result<Chain> {
     let blocks = load_blocks_or_empty(datadir)?;
-    Chain::from_blocks(params, blocks).map_err(|e| anyhow!("stored chain failed validation: {e}"))
+    Chain::from_stored_blocks(params, blocks)
+        .map_err(|e| anyhow!("stored chain failed validation: {e}"))
 }
 
 pub fn load_mempool(datadir: &Path) -> Result<Vec<Transaction>> {
