@@ -156,6 +156,39 @@ class ChainWallet:
         """Generate keys (no-op if the wallet already exists)."""
         self._run("keygen")
 
+    def node_tip(self) -> dict | None:
+        """The running node's tip, read from the file it already publishes.
+
+        WHY THIS EXISTS. ``ui-snapshot`` is a SEPARATE PROCESS that rebuilds
+        the whole chain from genesis (``storage::load_chain_or_empty``):
+        measured at 39 s and ~1 GB on a 1.28 GB mainnet datadir. The GUI used
+        to call it on a 4-second timer, so the wallet sat in a permanent
+        back-to-back revalidation loop — one core pinned and a gigabyte churned
+        for as long as it was open. That, not the storage format, is what made
+        the wallet feel heavy.
+
+        The node already writes ``explorer.json`` from its IN-MEMORY chain, so
+        the tip is available for the cost of reading a few hundred bytes. The
+        GUI uses this to decide whether the expensive snapshot is worth running
+        at all. Returns None when the node is not running or has not written
+        yet, in which case the caller should fall back to asking directly.
+        """
+        path = self.datadir / "explorer.json"
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        tip = d.get("tip") or {}
+        if not isinstance(tip, dict):
+            return None
+        return {
+            "height": d.get("height"),
+            "hash": tip.get("hash"),
+            "mempool": d.get("mempool"),
+            "updated": d.get("updated"),
+        }
+
     def has_chain(self) -> bool:
         return self.snapshot()["chain"]["height"] is not None
 

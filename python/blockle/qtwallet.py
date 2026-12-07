@@ -12,6 +12,7 @@ Run with ``blockle-qt`` (``pip install blockle[qt]``).
 from __future__ import annotations
 
 import argparse
+import time
 # asyncio: the pre-send security gate runs the read-only decode through
 # multichain.security.inspect_transaction, which is async
 # (_inspect_block_send / _inspect_shielded).
@@ -117,6 +118,15 @@ def _copy_row(label: str, value: str) -> QWidget:
 
 
 class WalletWindow(QMainWindow):
+    #: Never run the expensive `ui-snapshot` more often than this, even if the
+    #: tip moves every tick (it does, during sync). The real bound is twice the
+    #: measured duration of the last run; this is the floor for a chain so
+    #: small that the snapshot is nearly free.
+    MIN_SNAPSHOT_GAP = 5.0
+
+    #: Rows of transaction history instantiated at once. See `_fill_history`.
+    HISTORY_PAGE = 100
+
     def __init__(self, wallet: ChainWallet, node: NodeProcess):
         super().__init__()
         self.wallet = wallet
@@ -143,8 +153,18 @@ class WalletWindow(QMainWindow):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
+        # Refresh-cost bookkeeping — see `refresh` / `_snapshot_is_due`. The
+        # 4-second tick is now a CHEAP tick: it reads the node's published tip
+        # and only sometimes starts the expensive snapshot behind it.
+        self._snap_done_at = None       # monotonic time the last snapshot finished
+        self._snap_started = None       # monotonic time the running one started
+        self._snap_duration = 0.0       # how long the last one took, measured
+        self._snap_tip = None           # tip hash the running one was started for
+        self._last_seen_state = None    # (tip hash, mempool size) already reflected
+        self._history_all: list[dict] = []
+        self._history_page = 0
         self.timer.start(4000)
-        self.refresh()
+        self.refresh(force=True)
 
     # ---------- tabs ----------
 
@@ -179,6 +199,19 @@ class WalletWindow(QMainWindow):
         self.history.setEditTriggers(QTableWidget.NoEditTriggers)
         self.history.verticalHeader().hide()
         lay.addWidget(self.history, 1)
+        hist_nav = QWidget()
+        hist_nav_lay = QHBoxLayout(hist_nav)
+        hist_nav_lay.setContentsMargins(0, 0, 0, 0)
+        self.hist_prev_btn = QPushButton("← Newer")
+        self.hist_next_btn = QPushButton("Older →")
+        self.hist_prev_btn.clicked.connect(lambda: self._history_step(-1))
+        self.hist_next_btn.clicked.connect(lambda: self._history_step(1))
+        self.hist_page_lbl = QLabel("")
+        hist_nav_lay.addWidget(self.hist_prev_btn)
+        hist_nav_lay.addWidget(self.hist_next_btn)
+        hist_nav_lay.addStretch(1)
+        hist_nav_lay.addWidget(self.hist_page_lbl)
+        lay.addWidget(hist_nav)
         return w
 
     def _send_tab(self) -> QWidget:
@@ -334,7 +367,7 @@ class WalletWindow(QMainWindow):
             QMessageBox.critical(self, "Blockle", str(e))
             return
         QMessageBox.information(self, "Blockle", "Wallet unlocked for this session.")
-        self.refresh()
+        self.refresh(force=True)
 
     def _do_change_pass(self):
         if not self.snap.get("wallet", {}).get("encrypted"):
@@ -427,7 +460,7 @@ class WalletWindow(QMainWindow):
              "from. If it differs, the key was copied wrong — re-import before "
              "sending anything here.")
             if addr else "Wallet imported.")
-        self.refresh()
+        self.refresh(force=True)
 
     def _do_sign(self):
         msg, ok = QInputDialog.getMultiLineText(self, "Sign message", "Message to sign:")
@@ -502,19 +535,85 @@ class WalletWindow(QMainWindow):
 
     # ---------- refresh ----------
 
-    def refresh(self):
-        if self.worker is not None and self.worker.isRunning():
-            return
-        self.worker = SnapshotWorker(self.wallet)
-        self.worker.ready.connect(self._apply_snapshot)
-        self.worker.failed.connect(lambda e: self.status_lbl.setText(f"error: {e}"))
-        self.worker.start()
+    def refresh(self, force: bool = False):
+        """Refresh the UI, running the EXPENSIVE snapshot only when it is warranted.
+
+        `ui-snapshot` is a separate process that rebuilds the entire chain from
+        genesis — 39 s and ~1 GB on a 1.28 GB mainnet datadir. This method used
+        to start one unconditionally on a 4-second timer, so the wallet ran a
+        permanent back-to-back revalidation loop: one core pinned and a
+        gigabyte re-allocated for as long as it was open, forever, even with
+        nothing happening on chain. That was the real reason the wallet felt
+        heavy — not the storage format.
+
+        Two gates now stand in front of it:
+
+          * NOTHING CHANGED. The node publishes its tip in `explorer.json` from
+            its in-memory chain, so checking costs a few hundred bytes. At the
+            tip, blocks arrive ~every 10 minutes, so the snapshot runs ~every
+            10 minutes instead of continuously.
+          * NOT MORE THAN A THIRD OF THE TIME IT COSTS. During sync the tip
+            moves every batch, which would re-arm the first gate constantly, so
+            the next run also waits for twice the duration of the last one.
+            That self-tunes: a machine where the snapshot takes 40 s spends at
+            most a third of a core on it, and a small or regtest chain where it
+            takes 200 ms stays effectively instant.
+
+        A user action (send, import, unlock, encrypt) passes force=True, so
+        anything the user just did is reflected immediately regardless.
+        """
         if self.node.running:
             self.node_log.setPlainText("\n".join(self.node.log_tail()))
             sb = self.node_log.verticalScrollBar()
             sb.setValue(sb.maximum())
 
+        # The cheap read, every tick: keeps the height and mempool live even
+        # when the expensive snapshot is deliberately skipped.
+        tip = self.wallet.node_tip()
+        if tip is not None and tip.get("height") is not None:
+            self.height_lbl.setText(str(tip["height"]))
+
+        if self.worker is not None and self.worker.isRunning():
+            return
+        if not force and not self._snapshot_is_due(tip):
+            return
+
+        self._snap_started = time.monotonic()
+        self._snap_tip = (tip or {}).get("hash")
+        self.worker = SnapshotWorker(self.wallet)
+        self.worker.ready.connect(self._apply_snapshot)
+        self.worker.failed.connect(lambda e: self.status_lbl.setText(f"error: {e}"))
+        self.worker.start()
+
+    def _snapshot_is_due(self, tip: dict | None) -> bool:
+        """Is a full `ui-snapshot` worth its cost right now? See `refresh`."""
+        # Never run one at all yet — always do the first.
+        if self._snap_done_at is None:
+            return True
+        # Back off to twice the last run's duration, so the wallet can never
+        # spend more than about a third of a core on refreshing itself.
+        min_gap = max(self.MIN_SNAPSHOT_GAP, 2.0 * self._snap_duration)
+        if time.monotonic() - self._snap_done_at < min_gap:
+            return False
+        # With no node tip to compare (node not running, or nothing published
+        # yet) fall back to plain time-based polling.
+        if tip is None or not tip.get("hash"):
+            return True
+        # Something has to have actually changed.
+        return (tip.get("hash"), tip.get("mempool")) != self._last_seen_state
+
     def _apply_snapshot(self, snap: dict):
+        # Cost bookkeeping for the back-off in `_snapshot_is_due`. Measured,
+        # not guessed, so the wallet adapts to the machine it is running on
+        # rather than to the machine this was written on.
+        if self._snap_started is not None:
+            self._snap_duration = max(0.0, time.monotonic() - self._snap_started)
+        self._snap_done_at = time.monotonic()
+        chain_now = snap.get("chain", {}) or {}
+        self._last_seen_state = (
+            self._snap_tip or chain_now.get("tip"),
+            (self.wallet.node_tip() or {}).get("mempool"),
+        )
         self.snap = snap
         wal, chain = snap.get("wallet"), snap.get("chain", {})
         if wal:
@@ -528,7 +627,11 @@ class WalletWindow(QMainWindow):
             self.addr_row.findChild(QLineEdit).setText(wal["address"])
             self.zaddr_row.findChild(QLineEdit).setText(wal["zaddress"])
             self._fill_notes(wal.get("notes", []))
-        self.height_lbl.setText(str(chain.get("height", "—")))
+        # Only when there is no live node tip: the snapshot now runs far less
+        # often than the cheap tick, so its height can be the older of the two
+        # and writing it here would make the counter jump backwards.
+        if self.wallet.node_tip() is None:
+            self.height_lbl.setText(str(chain.get("height", "—")))
         self._fill_history(snap.get("history", []))
         if wal:
             if wal.get("encrypted"):
@@ -544,8 +647,27 @@ class WalletWindow(QMainWindow):
         self.node_btn.setText("Stop node" if self.node.running else "Start node")
 
     def _fill_history(self, items: list[dict]):
-        self.history.setRowCount(len(items))
-        for r, h in enumerate(items):
+        """Render ONE PAGE of history, newest first.
+
+        The whole history was previously built into the table on every refresh.
+        A long-lived wallet's list grows without bound, and every row is six
+        `QTableWidgetItem`s — so the UI thread's work grew with the account's
+        age even though a person only ever looks at the top of it. Paging keeps
+        the table a fixed size; `items` itself is still whatever the snapshot
+        returned, so nothing is hidden, just not all instantiated at once.
+        """
+        self._history_all = items
+        pages = max(1, (len(items) + self.HISTORY_PAGE - 1) // self.HISTORY_PAGE)
+        self._history_page = min(self._history_page, pages - 1)
+        start = self._history_page * self.HISTORY_PAGE
+        page = items[start:start + self.HISTORY_PAGE]
+        self.hist_page_lbl.setText(
+            f"{start + 1}–{start + len(page)} of {len(items)}" if items else "no transactions yet"
+        )
+        self.hist_prev_btn.setEnabled(self._history_page > 0)
+        self.hist_next_btn.setEnabled(self._history_page + 1 < pages)
+        self.history.setRowCount(len(page))
+        for r, h in enumerate(page):
             vals = [
                 "pending" if h["pending"] else str(h["height"]),
                 h["kind"],
@@ -559,6 +681,12 @@ class WalletWindow(QMainWindow):
                 if c == 2:
                     item.setForeground(Qt.red if h["net"] < 0 else Qt.green)
                 self.history.setItem(r, c, item)
+
+    def _history_step(self, delta: int):
+        """Page the history without re-running the snapshot behind it."""
+        pages = max(1, (len(self._history_all) + self.HISTORY_PAGE - 1) // self.HISTORY_PAGE)
+        self._history_page = max(0, min(self._history_page + delta, pages - 1))
+        self._fill_history(self._history_all)
 
     def _fill_notes(self, notes: list[dict]):
         self.notes.setRowCount(len(notes))
@@ -579,7 +707,9 @@ class WalletWindow(QMainWindow):
             QMessageBox.information(self, "Blockle", f"{success_msg}\n\ntxid: {result['txid']}")
         else:
             QMessageBox.information(self, "Blockle", success_msg)
-        self.refresh()
+        # force: the user just did something, so show it now rather than
+        # waiting for the cost gate.
+        self.refresh(force=True)
         return result
 
     def _block_security_ctx(self) -> dict:
@@ -777,7 +907,7 @@ class WalletWindow(QMainWindow):
             QMessageBox.critical(self, "Blockle", str(e))
             return
         QMessageBox.information(self, "Scan", report.strip() or "no new notes found")
-        self.refresh()
+        self.refresh(force=True)
 
     def _do_mine(self):
         self._guarded(lambda: {"out": self.wallet.mine(self.mine_n.value())} and {},
