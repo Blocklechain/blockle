@@ -380,7 +380,20 @@ class WalletWindow(QMainWindow):
     def _do_import_wallet(self):
         blob, ok = QInputDialog.getMultiLineText(
             self, "Import wallet",
-            "Paste an export string (blockleexport1…) or wallet.json contents:")
+            # Phone and extension users only ever have the PRIVATE KEY on their
+            # clipboard — neither wallet can emit a blockleexport1 blob, and
+            # their export screens do not show the public key. Naming the
+            # private key first is what makes a move from mobile possible, and
+            # the recovery-phrase line heads off the commonest mistake: the
+            # BIP-39 phrase controls the ETH/BTC/SOL side, never a BLOCK
+            # address (that key is generated independently of the seed).
+            "Paste ONE of:\n"
+            "  • a BLOCK private key (from the mobile/extension wallet's "
+            "\"Export private keys\" screen)\n"
+            "  • an export string (blockleexport1…)\n"
+            "  • the contents of a wallet.json\n\n"
+            "A recovery phrase will NOT work — it does not control a BLOCK "
+            "address.")
         if not ok or not blob.strip():
             return
         force = False
@@ -394,10 +407,27 @@ class WalletWindow(QMainWindow):
                 return
             force = True
         self.wallet.passphrase = None
-        result = self._guarded(
-            lambda: self.wallet.import_keys(blob.strip(), force=force), "Wallet imported.")
-        if result:
-            self.refresh()
+        try:
+            result = self.wallet.import_keys(blob.strip(), force=force)
+        except WalletError as e:
+            QMessageBox.critical(self, "Import failed", str(e))
+            return
+        # SHOW THE ADDRESS AND ASK THEM TO COMPARE IT.
+        # Any 2560 bytes parse as a valid ML-DSA-44 private key, so a single
+        # mistyped character imports cleanly into a DIFFERENT, empty address.
+        # The node refuses the import when the pasted material carries an
+        # address to check against, but a bare private key carries none — so
+        # there the user is the only check, and they can only make it if we put
+        # the address in front of them instead of a bare "imported".
+        addr = result.get("address") if isinstance(result, dict) else None
+        QMessageBox.information(
+            self, "Wallet imported",
+            (f"This machine now holds:\n\n{addr}\n\n"
+             "Check that against the address shown in the wallet you exported "
+             "from. If it differs, the key was copied wrong — re-import before "
+             "sending anything here.")
+            if addr else "Wallet imported.")
+        self.refresh()
 
     def _do_sign(self):
         msg, ok = QInputDialog.getMultiLineText(self, "Sign message", "Message to sign:")

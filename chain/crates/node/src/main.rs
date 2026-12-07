@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use blockle_chain::{mine_block, Chain, ChainParams};
-use blockle_core::keys::{decode_address, encode_address, Address, Keypair};
+use blockle_core::keys::{decode_address, encode_address, Address, Keypair, SECRET_KEY_LEN};
 use blockle_core::{display_hash, format_amount, parse_amount, Hash32, OutPoint, Transaction, TxInput, TxOutput};
 use serde_json::json;
 
@@ -2676,23 +2676,102 @@ fn wallet_cmd(datadir: &Path, cmd: WalletCmd) -> Result<()> {
                 source
             };
             let raw = raw.trim();
-            let parsed: serde_json::Value = if let Some(hexpart) = raw.strip_prefix(EXPORT_PREFIX) {
+            /*
+             * WHAT AN IMPORT MAY LOOK LIKE, AND WHY IT IS THIS WIDE.
+             *
+             * This used to accept exactly two things: a `blockleexport1…` blob
+             * and a desktop wallet.json. Neither can come out of the mobile or
+             * extension wallets — they have no code that emits the blob, and
+             * their export screen reveals the PRIVATE KEY and the address but
+             * not the public key (for secp256k1/ed25519 chains the public half
+             * derives trivially, so showing it would be noise). A phone user
+             * moving to the desktop therefore had nothing they could paste:
+             * the recovery phrase is not what controls a BLOCK address (the
+             * ML-DSA-44 key is generated independently of the BIP-39 seed), and
+             * a bare private key was rejected as "not an export blob".
+             *
+             * So a bare ML-DSA-44 secret key is now a complete import on its
+             * own — that is the one string every wallet's export screen can
+             * actually put on the clipboard. The public key is derived from it
+             * (`Keypair::from_secret_bytes`), and the field aliases below match
+             * the names the other wallets already use in the other direction
+             * (see blockle-app wallet_store.importFile), so a file written by
+             * any of them is understood here too.
+             *
+             * Nothing invalid became acceptable: every path still ends at
+             * `Keypair::from_bytes`, which parses both halves and rejects
+             * malformed key material exactly as before.
+             */
+            let is_bare_secret = raw.len() == SECRET_KEY_LEN * 2
+                && raw.bytes().all(|b| b.is_ascii_hexdigit());
+            let parsed: serde_json::Value = if is_bare_secret {
+                json!({ "secret_hex": raw })
+            } else if let Some(hexpart) = raw.strip_prefix(EXPORT_PREFIX) {
                 serde_json::from_slice(&hex::decode(hexpart.trim())?)?
             } else {
                 serde_json::from_str(raw).map_err(|_| {
-                    anyhow!("not an export blob (blockleexport1…) or wallet.json")
+                    anyhow!(
+                        "not a private key, an export blob (blockleexport1…) or wallet.json \
+                         (a recovery phrase does NOT control a BLOCK address — export the \
+                         BLOCK private key instead)"
+                    )
                 })?
             };
+            // The same value under any of the names our wallets write it as.
+            let first = |keys: &[&str]| -> String {
+                keys.iter()
+                    .filter_map(|k| parsed.get(*k).and_then(|v| v.as_str()))
+                    .find(|v| !v.is_empty())
+                    .unwrap_or("")
+                    .to_string()
+            };
             let get = |k: &str| parsed.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let secret = hex::decode(get("secret_hex"))
+            let secret = hex::decode(first(&["secret_hex", "secretKey", "secret", "sk"]))
                 .map_err(|_| anyhow!("import has no plaintext secret (decrypt-export it first)"))?;
             if secret.is_empty() {
-                bail!("import has no secret key material");
+                bail!(
+                    "import has no secret key material (an encrypted wallet file cannot be \
+                     imported — reveal the private key in the exporting wallet instead)"
+                );
             }
-            let public = hex::decode(get("public_hex"))?;
-            let kp = Keypair::from_bytes(&secret, &public)
-                .map_err(|_| anyhow!("import key material is invalid"))?;
+            let public_hex = first(&["public_hex", "publicKey", "public", "pk"]);
+            let kp = if public_hex.is_empty() {
+                // Secret-only: derive the public half rather than refuse.
+                Keypair::from_secret_bytes(&secret)
+                    .map_err(|_| anyhow!("import key material is invalid"))?
+            } else {
+                let public = hex::decode(public_hex)?;
+                Keypair::from_bytes(&secret, &public)
+                    .map_err(|_| anyhow!("import key material is invalid"))?
+            };
             let address = encode_address(&kp.address());
+            /*
+             * IF THE IMPORT CLAIMS AN ADDRESS, IT MUST BE THE ONE WE DERIVED.
+             *
+             * ML-DSA-44 has no structural redundancy to catch a typo: any 2560
+             * bytes parse as a private key, so a single mistyped hex character
+             * yields a perfectly valid key for a DIFFERENT address. Without
+             * this check that import "succeeds", shows a zero balance, and
+             * looks like a sync bug or stolen funds rather than a typo — the
+             * worst possible failure for someone moving a wallet between
+             * devices.
+             *
+             * Every wallet of ours writes the address next to the key, and the
+             * mobile export screen shows it, so checking it costs the user
+             * nothing and converts a silent wrong-wallet into a loud refusal.
+             * A bare key pasted alone carries no address to check against, so
+             * the imported address is printed for the user to compare.
+             */
+            let claimed = first(&["address", "block_address", "receive_address"]);
+            if !claimed.is_empty() && claimed != address {
+                bail!(
+                    "this key does not match the address in the import\n  \
+                     import says: {claimed}\n  \
+                     key derives: {address}\n\
+                     Nothing was written. Re-copy the private key — one wrong \
+                     character still produces a valid key for a different address."
+                );
+            }
             // A seed in the blob restores the whole derived family; one
             // without (an older export, or a wallet that never adopted a
             // seed) restores just the single key, which is what it is.
@@ -2707,7 +2786,7 @@ fn wallet_cmd(datadir: &Path, cmd: WalletCmd) -> Result<()> {
                 .min(u64::from(u32::MAX)) as u32;
             let wf = WalletFile {
                 secret_hex: hex::encode(&secret),
-                public_hex: hex::encode(&public),
+                public_hex: hex::encode(kp.public_bytes()),
                 address: address.clone(),
                 kem_public_hex: get("kem_public_hex"),
                 kem_secret_hex: get("kem_secret_hex"),
