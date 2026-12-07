@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "blockle-chain"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "blockle-core",
  "blockle-pow",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "blockle-core"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "bech32",
  "blake2b_simd",
@@ -215,10 +215,11 @@ dependencies = [
 
 [[package]]
 name = "blockle-node"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "anyhow",
  "bincode",
+ "blake2b_simd",
  "blockle-chain",
  "blockle-core",
  "blockle-pow",
@@ -236,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "blockle-pow"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "blake2",
  "blake2b_simd",
@@ -252,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "blockle-vm"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "blake2b_simd",
  "thiserror",
@@ -260,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "blockle-zk"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "rand",
  "thiserror",

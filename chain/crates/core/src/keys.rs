@@ -101,6 +101,26 @@ impl Keypair {
         Keypair { secret, public_bytes: public.into_bytes().to_vec() }
     }
 
+    /// Rebuild a keypair from the SECRET ALONE, deriving the public key.
+    ///
+    /// WHY THIS EXISTS: an ML-DSA-44 private key already contains rho, s1 and
+    /// s2, so t1 — and therefore the whole public key — is recomputable from
+    /// it. Every other wallet we ship reveals only the secret and the address
+    /// in its export UI (the public key is redundant everywhere else, because
+    /// secp256k1/ed25519 public keys derive trivially), which left an importer
+    /// that demanded `public_hex` with no way to be satisfied from a phone.
+    /// Deriving it here is what makes a secret-only import possible at all.
+    ///
+    /// The derived key is still parsed and round-tripped by `from_bytes`, so a
+    /// corrupt secret fails here exactly as it would with both halves given —
+    /// this is strictly more accepting of VALID input, never of invalid input.
+    pub fn from_secret_bytes(secret: &[u8]) -> Result<Self, KeyError> {
+        let sk: [u8; SECRET_KEY_LEN] = secret.try_into().map_err(|_| KeyError::InvalidKey)?;
+        let parsed = ml_dsa_44::PrivateKey::try_from_bytes(sk).map_err(|_| KeyError::InvalidKey)?;
+        let public_bytes = parsed.get_public_key().into_bytes().to_vec();
+        Self::from_bytes(secret, &public_bytes)
+    }
+
     pub fn from_bytes(secret: &[u8], public: &[u8]) -> Result<Self, KeyError> {
         let sk: [u8; SECRET_KEY_LEN] = secret.try_into().map_err(|_| KeyError::InvalidKey)?;
         let pk: [u8; PUBLIC_KEY_LEN] = public.try_into().map_err(|_| KeyError::InvalidKey)?;
@@ -167,6 +187,70 @@ pub fn decode_address(s: &str) -> Result<Address, KeyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------- secret-only reconstruction
+
+    #[test]
+    fn a_secret_alone_rebuilds_the_whole_keypair() {
+        // THE POINT: the mobile and extension wallets reveal only the private
+        // key and the address, so an import that demanded the public half had
+        // no way to be satisfied from a phone. The public key must come back
+        // byte-for-byte, or the restored wallet would compute a different
+        // address and the user's money would look gone.
+        for seed in [[0u8; MASTER_SEED_LEN], [9u8; MASTER_SEED_LEN], [255u8; MASTER_SEED_LEN]] {
+            let kp = Keypair::derive(&seed, 3);
+            let rebuilt = Keypair::from_secret_bytes(&kp.secret_bytes())
+                .expect("a valid secret rebuilds");
+            assert_eq!(rebuilt.public_bytes(), kp.public_bytes(), "public key differs");
+            assert_eq!(rebuilt.address(), kp.address(), "address differs");
+            assert_eq!(rebuilt.secret_bytes(), kp.secret_bytes(), "secret differs");
+        }
+        // Freshly generated keys too, not just derived ones.
+        let kp = Keypair::generate();
+        let rebuilt = Keypair::from_secret_bytes(&kp.secret_bytes()).unwrap();
+        assert_eq!(rebuilt.public_bytes(), kp.public_bytes());
+    }
+
+    #[test]
+    fn a_secret_only_keypair_can_actually_spend() {
+        // Recovering an address nobody can spend from is not a recovery.
+        let kp = Keypair::from_secret_bytes(&Keypair::generate().secret_bytes()).unwrap();
+        let msg = b"move the funds";
+        let sig = kp.sign(msg);
+        verify_signature(&kp.public_bytes(), msg, &sig).expect("rebuilt key signs");
+        assert!(verify_signature(&kp.public_bytes(), b"something else", &sig).is_err());
+    }
+
+    #[test]
+    fn a_wrong_length_secret_is_refused() {
+        // Truncated paste, or a key from some other scheme.
+        for n in [0usize, 1, 32, SECRET_KEY_LEN - 1, SECRET_KEY_LEN + 1] {
+            assert!(
+                Keypair::from_secret_bytes(&vec![7u8; n]).is_err(),
+                "a {n}-byte secret was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mistyped_secret_yields_a_different_address_not_an_error() {
+        /*
+         * This documents the property the IMPORTER has to compensate for, and
+         * fails loudly if it ever stops being true.
+         *
+         * ML-DSA-44 private keys carry no checksum: flip one byte and the
+         * result is still a parseable key — for a DIFFERENT address. So a
+         * mistyped key cannot be caught here, which is exactly why
+         * `wallet import` cross-checks the derived address against the address
+         * the import claims and refuses on a mismatch.
+         */
+        let kp = Keypair::generate();
+        let mut typo = kp.secret_bytes();
+        typo[0] ^= 0x01;
+        let other = Keypair::from_secret_bytes(&typo)
+            .expect("still a valid key — that is the hazard");
+        assert_ne!(other.address(), kp.address(), "a typo must not land on the same address");
+    }
 
     // ---------------------------------------------------------- derivation
 
