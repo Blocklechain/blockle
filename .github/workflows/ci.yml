@@ -220,6 +220,49 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The extension zip and the Android APK are NOT built by this workflow —
+      # the extension has no build step at all and the APK comes from
+      # android.yml. Historically both were uploaded by hand from a laptop, and
+      # the APK (260MB+) is exactly the upload that fails there with 408 "Upload
+      # body timed out". When a release does not change either component,
+      # copying them from the last complete release over GitHub's own network
+      # is both reliable and honest: identical bytes, same filename.
+      #
+      # ONLY these two may ever be carried. The three desktop zips are built by
+      # THIS run and carrying one would silently ship a stale wallet binary
+      # under a new version number — the one failure mode worth more than the
+      # convenience. They are named explicitly rather than filtered, so adding
+      # a new asset never opts it into carrying by accident.
+      - name: Carry forward components this release does not rebuild
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.release_tag }}"
+          CARRYABLE="BlockleWallet-extension.zip BlockleWallet-android.apk"
+          PREV=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name 2>/dev/null || echo "")
+          if [ -z "$PREV" ] || [ "$PREV" = "$TAG" ]; then
+            echo "no distinct previous release to carry from (prev='$PREV', tag='$TAG') — skipping"
+            exit 0
+          fi
+          HAVE=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          for a in $CARRYABLE; do
+            if echo "$HAVE" | grep -qx "$a"; then
+              echo "$a already attached to $TAG — leaving it alone"
+              continue
+            fi
+            echo "carrying $a forward from $PREV"
+            rm -rf carry && mkdir -p carry
+            if gh release download "$PREV" --repo "$GITHUB_REPOSITORY" -p "$a" -D carry; then
+              gh release upload "$TAG" "carry/$a" --repo "$GITHUB_REPOSITORY" --clobber
+              echo "::notice::$a carried forward from $PREV (unchanged in $TAG)"
+            else
+              echo "::warning::$PREV has no $a — the check below will report it missing"
+            fi
+          done
+          rm -rf carry
+
       - name: Mark release latest once all assets are attached
         shell: bash
         env:
