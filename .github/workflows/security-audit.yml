@@ -1,0 +1,46 @@
+name: Security audit
+
+# Scans the Rust dependency tree for known vulnerabilities (RustSec advisory DB)
+# and policy issues. Runs on every push/PR touching the code, weekly to catch
+# newly-disclosed advisories against unchanged deps, and on demand.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'   # Mondays, 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit + cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Prebuilt binaries (fast, no from-source compile).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: cargo audit — pool workspace
+        run: cargo audit
+
+      - name: cargo audit — chain workspace
+        working-directory: chain
+        run: cargo audit
+
+      # advisories/bans/sources only — the license check is intentionally left
+      # out here (cargo audit already covers vulns; licenses are noisy across a
+      # large dep tree and tracked separately).
+      - name: cargo deny — pool workspace
+        run: cargo deny check advisories bans sources
+
+      - name: cargo deny — chain workspace
+        working-directory: chain
+        run: cargo deny check advisories bans sources
