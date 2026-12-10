@@ -35,12 +35,12 @@ jobs:
         working-directory: chain
         run: cargo audit
 
-      # advisories/bans/sources only — the license check is intentionally left
+      # bans/sources only — cargo-audit owns vulnerability gating; the license check is left
       # out here (cargo audit already covers vulns; licenses are noisy across a
       # large dep tree and tracked separately).
       - name: cargo deny — pool workspace
-        run: cargo deny check advisories bans sources
+        run: cargo deny check bans sources
 
       - name: cargo deny — chain workspace
         working-directory: chain
-        run: cargo deny check advisories bans sources
+        run: cargo deny check bans sources
