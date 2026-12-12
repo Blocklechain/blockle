@@ -125,6 +125,8 @@ fn node_with(tag: &str, len: usize) -> (std::path::PathBuf, Arc<p2p::Node>, i64)
             pools: vec![],
             reorg_authority: false,
             selfcheck_reorg: false,
+            min_relay_fee: 0,
+            max_mempool_bytes: 0,
         },
         chain,
         vec![],

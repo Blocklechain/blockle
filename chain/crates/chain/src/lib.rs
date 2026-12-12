@@ -15,10 +15,10 @@ pub mod miner;
 pub mod params;
 pub mod pools;
 
-pub use chain::{Chain, ChainError, UtxoEntry};
+pub use chain::{Chain, ChainError, UtxoEntry, UtxoView};
 pub use mempool::{
-    ancestor_count, pending_spends, pending_view, spendable_with_pending, topo_order,
-    MAX_PENDING_CHAIN,
+    ancestor_count, fee_rates, leaf_indices, mempool_bytes, pending_spends, pending_view,
+    spendable_with_pending, topo_order, MempoolOverlay, MAX_PENDING_CHAIN,
 };
 pub use contracts::{contract_id, CallResult, ContractInfo};
 pub use miner::{build_template, build_template_split, mine_block, mine_block_cancellable};
