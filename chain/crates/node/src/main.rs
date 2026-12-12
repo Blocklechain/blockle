@@ -942,6 +942,13 @@ fn start(
             pools,
             reorg_authority,
             selfcheck_reorg,
+            // Relay/mempool policy — node-local, NOT consensus. The fee floor
+            // keeps zero-fee spam (and the unminable chained backlogs it
+            // produces) out of the mempool; the byte cap bounds memory under a
+            // flood, evicting the cheapest-per-byte transactions first. Tune
+            // for the network's real fee levels before relying on them.
+            min_relay_fee: 1_000, // 0.00001 BLOCK dust floor
+            max_mempool_bytes: 300_000_000, // 300 MB
         },
         chain,
         mempool,

@@ -1,11 +1,17 @@
 //! Block assembly and CPU mining.
 
+use std::collections::HashMap;
+
 use blockle_core::keys::Address;
 use blockle_core::{Block, BlockHeader, Transaction, TxOutput};
 use blockle_pow::difficulty::hash_meets_target;
 use blockle_pow::equihash;
 
 use crate::chain::{now_unix, Chain, ChainError};
+
+/// Bytes reserved in a block template for the coinbase transaction and header,
+/// so transaction selection stops short of the hard `max_block_size_at` limit.
+const TEMPLATE_SIZE_HEADROOM: usize = 4096;
 
 /// Assemble and mine the next block. See [`mine_block_cancellable`]; this
 /// variant never gives up.
@@ -44,26 +50,67 @@ pub fn build_template(
     let mut included_ids = Vec::new();
     let mut fees: u64 = 0;
     let mut gas_total: u64 = 0;
-    // IN DEPENDENCY ORDER. Selection validates each candidate against the
-    // scratch view and skips whatever does not apply, so a transaction
-    // spending another candidate's output is dropped if it is considered
-    // first. The mempool is usually already ordered — the parent was
-    // submitted earlier — but that breaks on reload from disk, on gossip
-    // arriving out of order, and after a reorg, and the failure is silent:
-    // the payment just does not appear in the block.
+    // HIGHEST FEE PER BYTE FIRST, within the dependency and size budget.
     //
-    // Note this changes WHICH valid transactions get selected, never which
-    // blocks are valid. A parent-before-child block has always been
-    // acceptable to every node, because connect_block applies each
-    // transaction's effects before validating the next, exactly as this does.
-    let order = crate::mempool::topo_order(candidates);
-    for tx in order.into_iter().map(|i| &candidates[i]) {
+    // A parent must precede its child (connect_block applies each tx's effects
+    // before validating the next), so selection cannot simply sort by fee
+    // rate. Instead it repeatedly takes the highest-fee-rate candidate whose
+    // mempool parents are already applied — a greedy package-aware order that
+    // keeps dependencies intact and fills the block with the most valuable
+    // transactions. Selection stops adding once the block approaches
+    // `max_block_size_at(height)` (reserving room for the coinbase + header),
+    // so a flood of low-fee transactions can no longer bloat a block or starve
+    // it of the fee-paying ones. None of this changes block VALIDITY — an old
+    // node accepts exactly these blocks; it only changes which valid
+    // transactions a miner chooses to include.
+    let rates = crate::mempool::fee_rates(chain, candidates);
+    let n = candidates.len();
+    let mut by_txid: HashMap<[u8; 32], usize> = HashMap::with_capacity(n);
+    for (i, t) in candidates.iter().enumerate() {
+        by_txid.insert(t.txid(), i);
+    }
+    let size_cap = chain
+        .params
+        .max_block_size_at(height)
+        .saturating_sub(TEMPLATE_SIZE_HEADROOM);
+    let mut size_total: usize = 0;
+    let mut applied = vec![false; n];
+    let mut done = vec![false; n];
+    loop {
+        // The highest-fee-rate candidate not yet handled whose in-mempool
+        // parents have all been applied.
+        let mut best: Option<usize> = None;
+        for i in 0..n {
+            if done[i] {
+                continue;
+            }
+            let ready = candidates[i].inputs.iter().all(|inp| {
+                match by_txid.get(&inp.prev.txid) {
+                    Some(&p) => applied[p],
+                    None => true,
+                }
+            });
+            if !ready {
+                continue;
+            }
+            if best.map_or(true, |b| rates[i] > rates[b]) {
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { break };
+        done[i] = true;
+        let tx = &candidates[i];
+        let sz = tx.serialized_size();
+        if size_total + sz > size_cap {
+            // Full enough; keep scanning for a smaller tx that still fits.
+            continue;
+        }
         let gas = tx.contract.as_ref().map(|a| a.gas_limit()).unwrap_or(0);
         if gas_total + gas > chain.params.block_gas_limit {
             continue;
         }
         // Skip candidates whose nullifiers are already used in this template.
-        if tx.nullifiers().iter().any(|n| nview.contains(n)) {
+        if tx.nullifiers().iter().any(|nn| nview.contains(nn)) {
             continue;
         }
         let fee = match chain.check_transaction(tx, &view, height) {
@@ -75,7 +122,9 @@ pub fn build_template(
             tx, &txid, height, &mut view, &mut cview, &mut sview, &mut pview, &mut nview,
             &mut lview, &mut iview, chain.params.intel_epoch_len,
         );
+        applied[i] = true;
         gas_total += gas;
+        size_total += sz;
         fees = fees.checked_add(fee).ok_or(ChainError::ValueOutOfRange)?;
         included.push(tx.clone());
         included_ids.push(txid);

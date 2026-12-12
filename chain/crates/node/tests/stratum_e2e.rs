@@ -84,6 +84,8 @@ fn run_pool_test(mode: &str, port_off: u16) -> (std::path::PathBuf, std::sync::A
             pools: vec![(stratum_addr.clone(), opts)],
             reorg_authority: false,
             selfcheck_reorg: false,
+            min_relay_fee: 0,
+            max_mempool_bytes: 0,
         },
         chain,
         vec![],

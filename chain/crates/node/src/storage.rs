@@ -21,8 +21,16 @@ pub fn wallet_path(datadir: &Path) -> PathBuf {
     datadir.join("wallet.json")
 }
 
+/// Legacy pretty-JSON mempool file. Still READ for backwards compatibility on
+/// first start after an upgrade, never written any more.
 pub fn mempool_path(datadir: &Path) -> PathBuf {
     datadir.join("mempool.json")
+}
+
+/// Current mempool file: a compact bincode blob, rewritten on a timer rather
+/// than on every admission.
+pub fn mempool_bin_path(datadir: &Path) -> PathBuf {
+    datadir.join("mempool.bin")
 }
 
 /// Load stored blocks; errors if the chain was never initialized.
@@ -669,16 +677,48 @@ pub fn load_chain_or_empty(datadir: &Path, params: ChainParams) -> Result<Chain>
 }
 
 pub fn load_mempool(datadir: &Path) -> Result<Vec<Transaction>> {
-    let path = mempool_path(datadir);
-    if !path.exists() {
-        return Ok(vec![]);
+    // Prefer the compact binary file. Fall back to the legacy pretty-JSON file
+    // written by older builds, so an upgrade keeps whatever was pending; the
+    // next save rewrites it in the new format and the JSON is left to be
+    // ignored thereafter. A corrupt/partial file is treated as empty rather
+    // than refusing to start — the mempool is ephemeral and refills from peers.
+    let bin = mempool_bin_path(datadir);
+    if bin.exists() {
+        return match fs::read(&bin).map_err(anyhow::Error::from).and_then(|b| {
+            bincode::deserialize::<Vec<Transaction>>(&b).map_err(anyhow::Error::from)
+        }) {
+            Ok(txs) => Ok(txs),
+            Err(e) => {
+                eprintln!("[storage] ignoring unreadable {}: {e}", bin.display());
+                Ok(vec![])
+            }
+        };
     }
-    Ok(serde_json::from_str(&fs::read_to_string(&path)?)?)
+    let json = mempool_path(datadir);
+    if json.exists() {
+        return match fs::read_to_string(&json)
+            .map_err(anyhow::Error::from)
+            .and_then(|s| serde_json::from_str::<Vec<Transaction>>(&s).map_err(anyhow::Error::from))
+        {
+            Ok(txs) => Ok(txs),
+            Err(e) => {
+                eprintln!("[storage] ignoring unreadable {}: {e}", json.display());
+                Ok(vec![])
+            }
+        };
+    }
+    Ok(vec![])
 }
 
 pub fn save_mempool(datadir: &Path, txs: &[Transaction]) -> Result<()> {
     fs::create_dir_all(datadir)?;
-    fs::write(mempool_path(datadir), serde_json::to_string_pretty(txs)?)?;
+    // Compact binary, written atomically (tmp + rename) so a crash mid-write
+    // can't leave a half-file that fails to load.
+    let bytes = bincode::serialize(txs)?;
+    let path = mempool_bin_path(datadir);
+    let tmp = path.with_extension("bin.tmp");
+    fs::write(&tmp, &bytes)?;
+    fs::rename(&tmp, &path)?;
     Ok(())
 }
 

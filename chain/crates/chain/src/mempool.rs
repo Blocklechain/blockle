@@ -50,7 +50,7 @@ use std::collections::{HashMap, HashSet};
 
 use blockle_core::{OutPoint, Transaction};
 
-use crate::chain::{Chain, UtxoEntry};
+use crate::chain::{Chain, UtxoEntry, UtxoView};
 
 /// How deep a chain of unconfirmed transactions a node will hold.
 ///
@@ -224,4 +224,222 @@ pub fn ancestor_count(mempool: &[Transaction], tx: &Transaction) -> usize {
         }
     }
     seen.len()
+}
+
+/// A non-cloning view of the UTXO set as it will be once the mempool confirms.
+///
+/// `pending_view` answers the same question by copying `chain.utxos` and
+/// mutating the copy — fine when the caller needs to *iterate* every output
+/// (e.g. listing a wallet's spendable coins), but wasteful on the hot path
+/// that only needs to *look up* the inputs of one transaction. This overlay
+/// borrows the confirmed set and records just the mempool's own spends
+/// (`removed`) and creations (`added`), so admission and pruning validate
+/// against it without copying the whole set per transaction.
+///
+/// Identical results to `pending_view` for `get`: an output the mempool
+/// created wins, an output the mempool spent reads as absent, everything else
+/// falls through to the confirmed set.
+pub struct MempoolOverlay<'a> {
+    base: &'a HashMap<OutPoint, UtxoEntry>,
+    added: HashMap<OutPoint, UtxoEntry>,
+    removed: HashSet<OutPoint>,
+}
+
+impl<'a> MempoolOverlay<'a> {
+    pub fn new(base: &'a HashMap<OutPoint, UtxoEntry>) -> Self {
+        Self { base, added: HashMap::new(), removed: HashSet::new() }
+    }
+
+    /// Fold one transaction's effect into the overlay: its inputs become spent
+    /// and its outputs become spendable. Apply in dependency order so a child
+    /// sees its parent's outputs.
+    pub fn apply(&mut self, tx: &Transaction, height: u64) {
+        let txid = tx.txid();
+        for inp in &tx.inputs {
+            self.added.remove(&inp.prev);
+            self.removed.insert(inp.prev);
+        }
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            let op = OutPoint { txid, vout: vout as u32 };
+            self.removed.remove(&op);
+            self.added
+                .insert(op, UtxoEntry { output: out.clone(), height, coinbase: false });
+        }
+    }
+
+    /// An overlay holding every mempool transaction's effect, in dependency
+    /// order — the view admission and pruning validate the next candidate
+    /// against.
+    pub fn of(chain: &'a Chain, mempool: &'a [Transaction]) -> MempoolOverlay<'a> {
+        let height = chain.blocks.len() as u64;
+        let mut ov = MempoolOverlay::new(&chain.utxos);
+        for i in topo_order(mempool) {
+            ov.apply(&mempool[i], height);
+        }
+        ov
+    }
+}
+
+impl<'a> UtxoView for MempoolOverlay<'a> {
+    fn get(&self, op: &OutPoint) -> Option<&UtxoEntry> {
+        if let Some(e) = self.added.get(op) {
+            return Some(e);
+        }
+        if self.removed.contains(op) {
+            return None;
+        }
+        self.base.get(op)
+    }
+}
+
+/// Total serialized bytes a mempool occupies — the quantity a byte cap bounds.
+pub fn mempool_bytes(mempool: &[Transaction]) -> usize {
+    mempool.iter().map(|t| t.serialized_size()).sum()
+}
+
+/// Fee rate (base units per byte) of every mempool transaction, by index.
+///
+/// Fee is `inputs - outputs` read from the pending view, so a chained child's
+/// fee resolves against its parent's pending output. Used to rank transactions
+/// for lowest-fee eviction and highest-fee-per-byte block selection.
+pub fn fee_rates(chain: &Chain, mempool: &[Transaction]) -> Vec<f64> {
+    // Value of every output the mempool creates, so a child's input resolves to
+    // its parent's (still-unconfirmed) output. Looking inputs up in
+    // `pending_view` would be wrong here: that view has already removed each
+    // transaction's own inputs, so a tx would appear to spend nothing.
+    let mut created: HashMap<OutPoint, u64> = HashMap::new();
+    for tx in mempool {
+        let txid = tx.txid();
+        for (vout, o) in tx.outputs.iter().enumerate() {
+            created.insert(OutPoint { txid, vout: vout as u32 }, o.amount);
+        }
+    }
+    mempool
+        .iter()
+        .map(|tx| {
+            let tin: u128 = tx
+                .inputs
+                .iter()
+                .map(|i| {
+                    chain
+                        .utxos
+                        .get(&i.prev)
+                        .map(|e| e.output.amount)
+                        .or_else(|| created.get(&i.prev).copied())
+                        .unwrap_or(0) as u128
+                })
+                .sum();
+            let tout: u128 = tx.outputs.iter().map(|o| o.amount as u128).sum();
+            let fee = tin.saturating_sub(tout) as f64;
+            fee / tx.serialized_size().max(1) as f64
+        })
+        .collect()
+}
+
+/// Indices of mempool "leaves" — transactions whose outputs no pending
+/// transaction spends. Evicting a leaf can never orphan another entry, so
+/// byte-cap eviction walks lowest-fee-rate leaves and keeps the set valid.
+pub fn leaf_indices(mempool: &[Transaction]) -> HashSet<usize> {
+    let mut by_txid: HashMap<[u8; 32], usize> = HashMap::new();
+    for (i, t) in mempool.iter().enumerate() {
+        by_txid.insert(t.txid(), i);
+    }
+    let mut has_child = vec![false; mempool.len()];
+    for t in mempool {
+        for inp in &t.inputs {
+            if let Some(&p) = by_txid.get(&inp.prev.txid) {
+                has_child[p] = true;
+            }
+        }
+    }
+    (0..mempool.len()).filter(|&i| !has_child[i]).collect()
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use crate::chain::Chain;
+    use crate::params::ChainParams;
+    use blockle_core::{TxInput, TxOutput};
+
+    fn op(txid: [u8; 32], vout: u32) -> OutPoint {
+        OutPoint { txid, vout }
+    }
+
+    fn spend(prev: OutPoint, recipient: [u8; 32], amount: u64) -> Transaction {
+        Transaction {
+            version: 1,
+            inputs: vec![TxInput { prev, pubkey: vec![], signature: vec![] }],
+            outputs: vec![TxOutput { recipient, amount }],
+            coinbase_data: vec![],
+            shielded: None,
+            contract: None,
+        }
+    }
+
+    /// The overlay must answer `get` identically to the cloning `pending_view`
+    /// for a chained mempool — that equivalence is the whole justification for
+    /// validating against it instead of copying the UTXO set.
+    #[test]
+    fn overlay_matches_pending_view() {
+        let mut chain = Chain::new(ChainParams::testnet());
+        let addr = [9u8; 32];
+        let funding = op([1u8; 32], 0);
+        chain.utxos.insert(
+            funding,
+            UtxoEntry { output: TxOutput { recipient: addr, amount: 1000 }, height: 0, coinbase: false },
+        );
+
+        // parent spends the confirmed output; child spends the parent's change.
+        let parent = spend(funding, addr, 900);
+        let child = spend(op(parent.txid(), 0), addr, 800);
+        let mempool = vec![parent.clone(), child.clone()];
+
+        let view = pending_view(&chain, &mempool);
+        let overlay = MempoolOverlay::of(&chain, &mempool);
+
+        let points = [
+            funding,                 // spent by parent -> absent in both
+            op(parent.txid(), 0),    // spent by child  -> absent in both
+            op(child.txid(), 0),     // created by child -> present in both
+            op([7u8; 32], 0),        // unrelated        -> absent in both
+        ];
+        for p in points {
+            assert_eq!(
+                overlay.get(&p).map(|e| e.output.amount),
+                UtxoView::get(&view, &p).map(|e| e.output.amount),
+                "overlay and pending_view disagree on {p:?}"
+            );
+        }
+        // The one spendable output is the child's 800 change.
+        assert_eq!(overlay.get(&op(child.txid(), 0)).map(|e| e.output.amount), Some(800));
+    }
+
+    #[test]
+    fn leaves_and_bytes() {
+        let mut chain = Chain::new(ChainParams::testnet());
+        let addr = [9u8; 32];
+        let funding = op([1u8; 32], 0);
+        chain.utxos.insert(
+            funding,
+            UtxoEntry { output: TxOutput { recipient: addr, amount: 1000 }, height: 0, coinbase: false },
+        );
+        let parent = spend(funding, addr, 900);
+        let child = spend(op(parent.txid(), 0), addr, 800);
+        let mempool = vec![parent.clone(), child.clone()];
+
+        // Only the chain tip (child, index 1) is a leaf; evicting it orphans nothing.
+        let leaves = leaf_indices(&mempool);
+        assert!(leaves.contains(&1) && !leaves.contains(&0), "child is the only leaf");
+
+        assert_eq!(
+            mempool_bytes(&mempool),
+            parent.serialized_size() + child.serialized_size()
+        );
+
+        // Fee rate is positive for the parent (1000 -> 900, fee 100) and
+        // resolves for the child against the parent's pending output.
+        let rates = fee_rates(&chain, &mempool);
+        assert!(rates[0] > 0.0 && rates[1] > 0.0);
+    }
 }

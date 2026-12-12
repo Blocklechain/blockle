@@ -60,6 +60,8 @@ fn node(tag: &str) -> (std::path::PathBuf, Arc<p2p::Node>, Keypair) {
             pools: vec![],
             reorg_authority: false,
             selfcheck_reorg: false,
+            min_relay_fee: 0,
+            max_mempool_bytes: 0,
         },
         chain,
         vec![],

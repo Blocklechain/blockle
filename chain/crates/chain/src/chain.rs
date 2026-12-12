@@ -84,6 +84,29 @@ pub struct UtxoEntry {
     pub coinbase: bool,
 }
 
+/// Read-only UTXO lookup.
+///
+/// Lets validation run against the confirmed set (`&chain.utxos`), a cloned
+/// map, or a non-cloning overlay (`mempool::MempoolOverlay`) interchangeably —
+/// the results are identical, so this is NOT a consensus change: every
+/// existing caller passes a `HashMap`, which still satisfies the bound, and
+/// `check_transaction` reads the view only through `get`.
+///
+/// Why it exists: admission and pruning validated every incoming transaction
+/// against `chain.utxos.clone()` — a full copy of the UTXO set per tx. The
+/// overlay borrows the confirmed set and layers only the mempool's own
+/// spends/creations on top, so the hot path stops copying millions of entries
+/// to inspect one.
+pub trait UtxoView {
+    fn get(&self, op: &OutPoint) -> Option<&UtxoEntry>;
+}
+
+impl UtxoView for HashMap<OutPoint, UtxoEntry> {
+    fn get(&self, op: &OutPoint) -> Option<&UtxoEntry> {
+        HashMap::get(self, op)
+    }
+}
+
 /// Fully-validated chain plus its UTXO set. Prototype scope: the whole chain
 /// lives in memory and persistence is the caller's job.
 #[derive(Clone)]
@@ -1098,10 +1121,10 @@ impl Chain {
 
     /// Stateless + contextual checks on a non-coinbase transaction against the
     /// provided UTXO view. Returns the fee.
-    pub fn check_transaction(
+    pub fn check_transaction<V: UtxoView + ?Sized>(
         &self,
         tx: &Transaction,
-        view: &HashMap<OutPoint, UtxoEntry>,
+        view: &V,
         height: u64,
     ) -> Result<u64, ChainError> {
         self.check_shielded(tx)?;
