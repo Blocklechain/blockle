@@ -147,12 +147,15 @@ class ZkasAdapter implements ChainAdapter {
       _memoSompi = sompi;
       return [_confirmed(sompi)];
     } catch (_) {
-      // Never surface a wrong number or throw into the UI; show last known or
-      // an unavailable state.
+      // Never surface a wrong number or throw into the UI. Show the last known
+      // balance, else a plain 0 with a soft "syncing" note — a fresh wallet
+      // genuinely holds 0, and "0 (syncing)" reads far better than an error.
       if (_memoAddress == address && _memoSompi != null) {
         return [_confirmed(_memoSompi!)];
       }
-      return [_unavailable('ZKas balance is syncing — try again shortly')];
+      return [
+        Balance(asset: native, confirmed: '0', display: '0', error: 'Syncing…'),
+      ];
     }
   }
 

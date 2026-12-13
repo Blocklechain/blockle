@@ -90,9 +90,14 @@ class ZkasFfi {
     }
     if (Platform.isAndroid) return DynamicLibrary.open('libzkas_mobile_ffi.so');
     if (Platform.isIOS) {
-      // Dynamic framework embedded in the app bundle's Frameworks dir (loaded
-      // via @rpath). A previous static-lib build was dead-stripped out of the
-      // Runner binary, so its symbols never reached the process image.
+      // The engine is a LINKED dynamic framework, so its symbols are in the
+      // process image from launch. Prefer process() — it is isolate-safe (the
+      // balance scan runs on a spawned isolate, where resolving the @rpath
+      // framework PATH is unreliable, so loading by path there fails and the
+      // scan showed "unavailable"). Fall back to the path only if process()
+      // somehow lacks the symbols.
+      final p = DynamicLibrary.process();
+      if (p.providesSymbol('zkas_address_from_root_seed')) return p;
       return DynamicLibrary.open('ZkasMobile.framework/ZkasMobile');
     }
     // macOS host tests / desktop: symbols in the process image.
