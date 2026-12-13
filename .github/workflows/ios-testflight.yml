@@ -24,31 +24,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select newest Xcode (27 or later)
+      - name: Select newest Xcode (26 or later)
         run: |
           set -eo pipefail
-          # Pick the NEWEST installed Xcode whose major version is >= 27.
+          # Pick the NEWEST installed Xcode whose major version is >= 26.
           #
-          # Floor is 27, not 26: Xcode 27 ships the iOS 27 SDK, and Apple's
-          # ITMS-90725 rejects uploads built with older than the iOS 27 SDK from
-          # April 2027 — so building on 26.x (e.g. 26.5) is no longer acceptable.
-          # 27 is the FLOOR (iOS 26 CryptoKit for ML-KEM/ML-DSA is still present
-          # on 27), never a ceiling; a newer Xcode is preferred when the runner
-          # has one. Fail loudly if the runner has nothing >= 27 so the image can
-          # be bumped rather than silently shipping 26.
+          # 26 is the FLOOR (the PQ crypto needs iOS 26 CryptoKit for
+          # ML-KEM/ML-DSA); we take the newest 26.x the runner offers (26.6 at
+          # time of writing). Xcode 27 is preferred once GitHub's images carry
+          # it — Apple's ITMS-90725 will require the iOS 27 SDK for uploads from
+          # April 2027 — but GitHub-hosted runners top out at 26.x today, so 27
+          # is not yet a hard floor. Bump this to 27 when the image has it.
           XC=""
           for cand in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V -r); do
             ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
                    "$cand/Contents/version.plist" 2>/dev/null || true)"
             [ -z "$ver" ] && continue
-            if [ "${ver%%.*}" -ge 27 ] 2>/dev/null; then
+            if [ "${ver%%.*}" -ge 26 ] 2>/dev/null; then
               XC="$cand"; echo "selected Xcode $ver -> $cand"; break
             fi
           done
           # Fail loudly rather than the old `|| true`, which fell back to the
           # runner default and produced a confusing failure much later.
           if [ -z "$XC" ]; then
-            echo "::error::No Xcode 27 or newer on this runner (26.5 is not acceptable — needs the iOS 27 SDK)."
+            echo "::error::No Xcode 26 or newer on this runner."
             ls -d /Applications/Xcode*.app || true
             exit 1
           fi
