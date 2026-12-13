@@ -20,10 +20,18 @@ Pod::Spec.new do |s|
   s.vendored_frameworks = 'ZkasMobile.xcframework'
 
   # The FFI symbols are only referenced at RUNTIME (DynamicLibrary.process()),
-  # so with static linkage the linker would dead-strip them. -force_load keeps
-  # the whole archive's symbols in the app binary. CocoaPods stages the active
-  # slice at ${PODS_XCFRAMEWORKS_BUILD_DIR}/zkas_mobile_ffi/libzkas_mobile_ffi.a.
-  _force = '-force_load "${PODS_XCFRAMEWORKS_BUILD_DIR}/zkas_mobile_ffi/libzkas_mobile_ffi.a"'
-  s.user_target_xcconfig = { 'OTHER_LDFLAGS' => _force }
+  # so with static linkage the linker would dead-strip them. CocoaPods already
+  # links the archive (-l"zkas_mobile_ffi"); we keep the exported symbols by
+  # marking each as a required (undefined) symbol with -u. This avoids the
+  # -force_load-on-the-extracted-slice approach, which Xcode rejected as an
+  # undeclared build input ("Build input file cannot be found ...
+  # XCFrameworkIntermediates/zkas_mobile_ffi/libzkas_mobile_ffi.a").
+  _keep = [
+    '-Wl,-u,_zkas_address_from_seed',
+    '-Wl,-u,_zkas_address_from_root_seed',
+    '-Wl,-u,_zkas_kaspa_address_from_root_seed',
+    '-Wl,-u,_zkas_string_free',
+  ].join(' ')
+  s.user_target_xcconfig = { 'OTHER_LDFLAGS' => _keep }
   s.pod_target_xcconfig  = { 'DEFINES_MODULE' => 'YES' }
 end
