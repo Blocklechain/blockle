@@ -149,7 +149,9 @@ class _LiquidityScreenState extends State<LiquidityScreen> {
   @override
   void initState() {
     super.initState();
-    _loadBalance();
+    // Wait for the first frame so the BLOCK signer bridge / controller is ready;
+    // reading in initState could fetch before the wallet is wired and show 0.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _loadBalance());
   }
 
   @override

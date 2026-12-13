@@ -589,13 +589,13 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
   }
 
-  /// BLOCK is not on MoonPay, and with Blockle Liquidity retired there is no
-  /// in-app swap for it either. Say so plainly rather than offer a route that
-  /// no longer exists — this notice used to point at the treasury swap, which
-  /// would now send someone to a page that is gone, or to an empty pool.
+  /// BLOCK is not on MoonPay (no card purchase), but Blockle Liquidity is back,
+  /// so there IS an in-app swap: convert BLOCK to/from the MoonPay coins on the
+  /// Liquidity page. You can also mine it or receive it.
   Widget _blockBuyNote() => const BkNotice(
-        message: 'BLOCK cannot be bought with a card, and there is no in-app '
-            'swap for it. You can mine it, or receive it from someone who has.',
+        message: 'BLOCK can’t be bought with a card, but you can swap it in-app '
+            '— convert BLOCK to or from other coins on the Liquidity page. You '
+            'can also mine it or receive it from someone.',
         icon: Icons.info_outline_rounded,
       );
 
