@@ -13,10 +13,14 @@ import 'zkas_ffi.dart';
 
 class KaspaAdapter implements ChainAdapter {
   KaspaAdapter({ZkasFfi? ffi, HttpGetFn? httpGet})
-      : _ffi = ffi ?? ZkasFfi.instance,
+      : _ffiOverride = ffi,
         _httpGet = httpGet;
 
-  final ZkasFfi _ffi;
+  // LAZY: never open the native lib at construction (see ZkasAdapter) — the
+  // registry builds every adapter at startup, so a load failure here would
+  // white-screen every registry-backed page.
+  final ZkasFfi? _ffiOverride;
+  ZkasFfi get _ffi => _ffiOverride ?? ZkasFfi.instance;
   final HttpGetFn? _httpGet;
 
   @override

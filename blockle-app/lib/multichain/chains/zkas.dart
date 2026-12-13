@@ -20,10 +20,13 @@ import 'chain_adapter.dart';
 import 'zkas_ffi.dart';
 
 class ZkasAdapter implements ChainAdapter {
-  ZkasAdapter({ZkasFfi? ffi, this.explorerBase = ''})
-      : _ffi = ffi ?? ZkasFfi.instance;
+  ZkasAdapter({ZkasFfi? ffi, this.explorerBase = ''}) : _ffiOverride = ffi;
 
-  final ZkasFfi _ffi;
+  // LAZY: never touch the native lib at construction (the registry builds every
+  // adapter at startup; a load/lookup failure here would throw and white-screen
+  // every registry-backed page). Resolved only when derivation actually runs.
+  final ZkasFfi? _ffiOverride;
+  ZkasFfi get _ffi => _ffiOverride ?? ZkasFfi.instance;
 
   /// Config-driven explorer base (no secret). Empty => no deep-link.
   final String explorerBase;
