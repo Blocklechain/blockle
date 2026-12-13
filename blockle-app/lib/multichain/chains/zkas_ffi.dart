@@ -89,7 +89,13 @@ class ZkasFfi {
       return DynamicLibrary.open(override);
     }
     if (Platform.isAndroid) return DynamicLibrary.open('libzkas_mobile_ffi.so');
-    // iOS/macOS: statically linked into the executable image.
+    if (Platform.isIOS) {
+      // Dynamic framework embedded in the app bundle's Frameworks dir (loaded
+      // via @rpath). A previous static-lib build was dead-stripped out of the
+      // Runner binary, so its symbols never reached the process image.
+      return DynamicLibrary.open('ZkasMobile.framework/ZkasMobile');
+    }
+    // macOS host tests / desktop: symbols in the process image.
     return DynamicLibrary.process();
   }
 
