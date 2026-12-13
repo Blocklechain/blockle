@@ -8,19 +8,36 @@
 // device and no viewing key is handed to a server.
 //
 // Phased rollout:
-//   * Phase 1/2 (this build): receive — derive the `zkas:` address from the
-//     wallet's root seed via the native engine (Derivation A, frozen in Rust).
-//   * Phase 3: on-device note scan → spendable balance.
+//   * Phase 1/2: receive — derive the `zkas:` address from the wallet's root
+//     seed via the native engine (Derivation A, frozen in Rust).
+//   * Phase 3 (this build): on-device note scan → confirmed balance. The device
+//     fetches the signed manifest + hash-checked segments from the public
+//     chain-files host and trial-decrypts them natively with the wallet's
+//     viewing key — which never leaves the device. Still non-custodial.
 //   * Phase 4: on-device Halo 2 spend proving → send.
-// Until Phase 3/4 land, balance reads as unknown and send is disabled rather
-// than faked.
+// Send stays disabled (not faked) until Phase 4.
+import 'dart:convert';
+import 'dart:isolate';
 import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+import 'package:pointycastle/digests/sha256.dart';
 
 import 'chain_adapter.dart';
 import 'zkas_ffi.dart';
 
+/// Runs on a background isolate: builds a scanner for [rootSeed] and sums the
+/// confirmed balance (sompi) over [segments]. CPU-heavy (O(chain)), so it must
+/// not touch the UI isolate.
+int _scanInIsolate((Uint8List, List<ZkasSegment>) arg) =>
+    ZkasFfi.instance.scanConfirmedBalanceSompi(arg.$1, arg.$2);
+
 class ZkasAdapter implements ChainAdapter {
-  ZkasAdapter({ZkasFfi? ffi, this.explorerBase = ''}) : _ffiOverride = ffi;
+  ZkasAdapter({
+    ZkasFfi? ffi,
+    this.explorerBase = '',
+    this.chainFilesBase = 'https://zkas.info/shielded-chain',
+  }) : _ffiOverride = ffi;
 
   // LAZY: never touch the native lib at construction (the registry builds every
   // adapter at startup; a load/lookup failure here would throw and white-screen
@@ -31,10 +48,18 @@ class ZkasAdapter implements ChainAdapter {
   /// Config-driven explorer base (no secret). Empty => no deep-link.
   final String explorerBase;
 
-  // Held for Phase 4 (on-device Halo 2 spend proving); receive/derive don't
-  // need session state.
-  // ignore: unused_field
+  /// Public shielded chain-files host (signed manifest + hash-checked
+  /// segments). No secret; ciphertext only.
+  final String chainFilesBase;
+
+  // Held to derive the viewing key for scanning and (Phase 4) spend proving.
   RootSecret? _root;
+
+  // Memoized scan: re-scan only when the wallet or the published chain tip
+  // (last segment file) changes. Scanning is expensive (fetch + O(chain)).
+  String? _memoAddress;
+  String? _memoTip;
+  int? _memoSompi;
 
   @override
   ChainId get id => 'zkas';
@@ -73,16 +98,88 @@ class ZkasAdapter implements ChainAdapter {
 
   @override
   Future<List<Balance>> getBalance(String address, {List<AssetRef>? tokens}) async {
-    // Phase 3 wires on-device note scanning. Until then, report the balance as
-    // not-yet-available rather than a fake zero, and never throw into the UI.
-    return [
-      Balance(
+    final seed = _root?.seed;
+    if (seed == null || seed.isEmpty) {
+      // No root available (locked, or a single-key import). Not a fake zero.
+      return [_unavailable('Unlock a mnemonic wallet to scan ZKas')];
+    }
+    try {
+      final mfResp = await http
+          .get(Uri.parse('$chainFilesBase/manifest-v2.json'))
+          .timeout(const Duration(seconds: 20));
+      if (mfResp.statusCode != 200) {
+        throw StateError('manifest HTTP ${mfResp.statusCode}');
+      }
+      final mf = jsonDecode(mfResp.body) as Map<String, dynamic>;
+      final segs = (mf['segments'] as List).cast<Map<String, dynamic>>();
+      final tip = segs.isEmpty ? '' : segs.last['file'] as String;
+
+      // Serve a memoized result if nothing changed.
+      if (_memoAddress == address && _memoTip == tip && _memoSompi != null) {
+        return [_confirmed(_memoSompi!)];
+      }
+
+      // Fetch + integrity-check each segment (sha256 from the signed manifest).
+      final loaded = <ZkasSegment>[];
+      for (final s in segs) {
+        final file = s['file'] as String;
+        final index = (s['index'] as num).toInt();
+        final want = (s['sha256'] as String).toLowerCase();
+        final resp = await http
+            .get(Uri.parse('$chainFilesBase/$file'))
+            .timeout(const Duration(seconds: 90));
+        if (resp.statusCode != 200) {
+          throw StateError('segment $index HTTP ${resp.statusCode}');
+        }
+        final bytes = resp.bodyBytes;
+        if (_sha256hex(bytes) != want) {
+          throw StateError('segment $index failed its manifest hash');
+        }
+        loaded.add(ZkasSegment(index, bytes));
+      }
+
+      // Trial-decrypt on a background isolate so the UI never blocks.
+      final sompi = await Isolate.run(
+          () => _scanInIsolate((Uint8List.fromList(seed), loaded)));
+
+      _memoAddress = address;
+      _memoTip = tip;
+      _memoSompi = sompi;
+      return [_confirmed(sompi)];
+    } catch (_) {
+      // Never surface a wrong number or throw into the UI; show last known or
+      // an unavailable state.
+      if (_memoAddress == address && _memoSompi != null) {
+        return [_confirmed(_memoSompi!)];
+      }
+      return [_unavailable('ZKas balance is syncing — try again shortly')];
+    }
+  }
+
+  Balance _confirmed(int sompi) => Balance(
         asset: native,
-        confirmed: '0',
-        display: '0',
-        error: 'ZKas balance scan arrives in a later build',
-      ),
-    ];
+        confirmed: sompi.toString(),
+        display: _fmtSompi(sompi),
+      );
+
+  Balance _unavailable(String why) =>
+      Balance(asset: native, confirmed: '0', display: '0', error: why);
+
+  static String _sha256hex(Uint8List bytes) {
+    final d = SHA256Digest().process(bytes);
+    final sb = StringBuffer();
+    for (final b in d) {
+      sb.write(b.toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
+
+  static String _fmtSompi(int sompi) {
+    final whole = sompi ~/ 100000000;
+    final frac = sompi % 100000000;
+    if (frac == 0) return '$whole';
+    final f = frac.toString().padLeft(8, '0').replaceAll(RegExp(r'0+$'), '');
+    return '$whole.$f';
   }
 
   @override

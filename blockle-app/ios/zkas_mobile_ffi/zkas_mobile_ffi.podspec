@@ -31,6 +31,12 @@ Pod::Spec.new do |s|
     '-Wl,-u,_zkas_address_from_root_seed',
     '-Wl,-u,_zkas_kaspa_address_from_root_seed',
     '-Wl,-u,_zkas_string_free',
+    # On-device balance scanner (resolved at runtime via DynamicLibrary.process).
+    '-Wl,-u,_zkas_scanner_new_from_root',
+    '-Wl,-u,_zkas_scanner_ingest_segment',
+    '-Wl,-u,_zkas_scanner_ingest_page',
+    '-Wl,-u,_zkas_scanner_balance',
+    '-Wl,-u,_zkas_scanner_free',
   ].join(' ')
   s.user_target_xcconfig = { 'OTHER_LDFLAGS' => _keep }
   s.pod_target_xcconfig  = { 'DEFINES_MODULE' => 'YES' }
