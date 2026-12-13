@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   testflight:
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -29,12 +29,12 @@ jobs:
           set -eo pipefail
           # Pick the NEWEST installed Xcode whose major version is >= 26.
           #
-          # This used to glob Xcode_26*.app, which pinned the build to 26 even on
-          # a runner that had something newer. Apple's ITMS-90725 says uploads
-          # built with older than the iOS 27 SDK are rejected from April 2027, so
-          # a hard pin would have quietly kept shipping 26 right up to the day
-          # uploads started failing. 26 is the FLOOR (the PQ crypto needs iOS 26
-          # CryptoKit for ML-KEM/ML-DSA), never the target.
+          # 26 is the FLOOR (the PQ crypto needs iOS 26 CryptoKit for
+          # ML-KEM/ML-DSA); we take the newest 26.x the runner offers (26.6 at
+          # time of writing). Xcode 27 is preferred once GitHub's images carry
+          # it — Apple's ITMS-90725 will require the iOS 27 SDK for uploads from
+          # April 2027 — but GitHub-hosted runners top out at 26.x today, so 27
+          # is not yet a hard floor. Bump this to 27 when the image has it.
           XC=""
           for cand in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V -r); do
             ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
@@ -54,6 +54,25 @@ jobs:
           sudo xcode-select -s "$XC/Contents/Developer"
           xcodebuild -version
           xcodebuild -showsdks | grep -i "iphoneos" || true
+
+      # The ZKas shielded + Kaspa native engine (zkas-mobile-ffi). Its Rust
+      # source lives outside this repo, so CI consumes the prebuilt xcframework
+      # published as a release asset (rebuild via
+      # blockle-app/ios/zkas_mobile_ffi/build-zkas-xcframework.sh). The ZKas
+      # pod (referenced in the Podfile) vendors it; pod install needs it present
+      # before `flutter build ios`.
+      - name: Fetch ZKas/Kaspa native engine (xcframework)
+        working-directory: blockle-app/ios/zkas_mobile_ffi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          gh release download v1.1.11 --repo "$GITHUB_REPOSITORY" \
+            --pattern 'ZkasMobile.xcframework.zip' --clobber
+          rm -rf ZkasMobile.xcframework
+          ditto -x -k ZkasMobile.xcframework.zip .
+          test -d ZkasMobile.xcframework/ios-arm64 || { echo "::error::xcframework missing after unzip"; exit 1; }
+          echo "ZkasMobile.xcframework ready"
 
       - uses: subosito/flutter-action@v2
         with:
