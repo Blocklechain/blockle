@@ -21,6 +21,10 @@ dependencies:
   # Receipts are verified server-side (accounts service /iap/*), which is the source of truth.
   # Multi-chain crypto (secp256k1/keccak/ripemd160/sha/hmac/scrypt). Pure Dart.
   pointycastle: ^3.9.1
+  # dart:ffi helpers (malloc/Utf8) for the native ZKas shielded engine — the one
+  # chain whose Orchard/Halo2 crypto can't be done in Dart and runs on-device via
+  # a Rust static lib (see lib/multichain/chains/zkas_ffi.dart).
+  ffi: ^2.1.0
   # OS-level banners (iOS UNUserNotificationCenter + Android notifications) so a
   # bot's realized-profit ping reaches the user even with the app backgrounded.
   flutter_local_notifications: ^17.2.3

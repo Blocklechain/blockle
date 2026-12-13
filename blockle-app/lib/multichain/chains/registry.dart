@@ -14,9 +14,11 @@ import 'solana.dart';
 import 'stellar.dart';
 import 'tezos.dart';
 import 'ton.dart';
+import 'kaspa.dart';
 import 'tron.dart';
 import 'utxo.dart';
 import 'xrp.dart';
+import 'zkas.dart';
 
 export 'custom_network.dart';
 
@@ -460,7 +462,9 @@ class ChainRegistry {
             'xrp',
             'stellar',
             'tezos',
-            'cardano'
+            'cardano',
+            'kaspa',
+            'zkas'
           ]),
       'block', // BLOCK is always enabled
     };
@@ -560,6 +564,14 @@ class ChainRegistry {
         esplora: ep['bitcoincash']?.esplora,
         httpGet: getFor(ep['bitcoincash']?.esplora),
         httpPost: postFor(ep['bitcoincash']?.esplora));
+    // ZKas — shielded (Orchard/Halo2), crypto runs on-device via the native
+    // zkas-mobile-ffi lib. Receive is live; scan/send land in later phases.
+    adapters['zkas'] = ZkasAdapter(explorerBase: ep['zkas']?.api ?? '');
+    // Kaspa (KAS) — transparent parent chain. Address via the same native lib;
+    // balance from the public Kaspa REST indexer. Send lands in a later phase.
+    adapters['kaspa'] = KaspaAdapter(
+      httpGet: getFor(ep['kaspa']?.api ?? 'https://api.kaspa.org'),
+    );
     // The Blockle-listed small PoW coins. Same adapter, same dialect — the
     // only thing that differs per coin is the base URL and the chain params
     // in utxo.dart.
