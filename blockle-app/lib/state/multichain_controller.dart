@@ -62,6 +62,8 @@ const List<String> kDisplayChains = [
   'stellar',
   'tezos',
   'cardano',
+  'kaspa',
+  'zkas',
 ];
 
 /// The EVM networks — all share one secp256k1 address (m/44'/60') + the same
@@ -108,6 +110,8 @@ const Map<String, String> kChainLabels = {
   'stellar': 'Stellar',
   'tezos': 'Tezos',
   'cardano': 'Cardano',
+  'kaspa': 'Kaspa',
+  'zkas': 'ZKas',
 };
 
 const Map<String, String> kChainTickers = {
@@ -131,6 +135,8 @@ const Map<String, String> kChainTickers = {
   'stellar': 'XLM',
   'tezos': 'XTZ',
   'cardano': 'ADA',
+  'kaspa': 'KAS',
+  'zkas': 'ZKAS',
 };
 
 class MultichainController extends ChangeNotifier {
