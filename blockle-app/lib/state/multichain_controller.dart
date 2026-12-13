@@ -43,6 +43,10 @@ import '../state/app_state.dart';
 /// the only post-quantum chain) then the HD-derived chains.
 const List<String> kDisplayChains = [
   'block',
+  // The Blockle-family coins sit directly under BLOCK: ZKas (the shielded
+  // coin) and Kaspa (its parent chain).
+  'zkas',
+  'kaspa',
   'ethereum',
   'base',
   'arbitrum',
@@ -62,8 +66,6 @@ const List<String> kDisplayChains = [
   'stellar',
   'tezos',
   'cardano',
-  'kaspa',
-  'zkas',
 ];
 
 /// The EVM networks — all share one secp256k1 address (m/44'/60') + the same
