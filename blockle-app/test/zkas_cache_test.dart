@@ -35,4 +35,28 @@ void main() {
     final segs = _segs(['AA', 'Bb']);
     expect(zkasMissingSegments(segs, {'aa', 'bb'}), isEmpty);
   });
+
+  group('ZkasScanProgress (the loading-bar contract)', () {
+    test('fraction and percent track done/total', () {
+      const p = ZkasScanProgress('Scanning', 3, 4);
+      expect(p.fraction, 0.75);
+      expect(p.percent, 75);
+      expect(p.phase, 'Scanning');
+      expect(p.toString(), 'Scanning 3/4');
+    });
+
+    test('zero/empty total is 0, never a divide-by-zero or NaN', () {
+      const p = ZkasScanProgress('Downloading', 0, 0);
+      expect(p.fraction, 0);
+      expect(p.percent, 0);
+    });
+
+    test('fraction is clamped to 0..1', () {
+      // Defensive: done should never exceed total, but if it did the bar must
+      // not overflow past full.
+      const over = ZkasScanProgress('Scanning', 9, 4);
+      expect(over.fraction, 1.0);
+      expect(over.percent, 100);
+    });
+  });
 }
