@@ -66,7 +66,7 @@ const Map<String, ChainBrand> kChainBrands = {
   // Kaspa — its brand teal. ZKas is shielded Kaspa, so it sits in the same
   // family but a shade deeper to stay distinct from KAS at a glance.
   'kaspa': ChainBrand(Color(0xFF70C7BA), 'K', fg: Color(0xFF06312C)),
-  'zkas': ChainBrand(Color(0xFF0E7C6B), 'Z'),
+  'zkas': ChainBrand(Color(0xFF0B1312), 'Z', fg: Color(0xFF3EE0C6)),
 };
 
 /// The brand-color for [chainId], or null for an unknown / custom network.
@@ -178,23 +178,25 @@ const String _mBnb =
 const String _mHype =
     '<path d="M8.5 7v10M15.5 7v10" fill="none" stroke="#06312c" stroke-width="1.8" stroke-linecap="round"/>'
     '<path d="M8.5 12.2c2-2.4 5-2.4 7 0" fill="none" stroke="#06312c" stroke-width="1.8" stroke-linecap="round"/>';
-// Kaspa — a blockDAG cluster: rounded "block" nodes in a loose rotational
-// spiral around a center block, Kaspa's identity. Drawn in dark teal for
-// contrast on the light-teal disc (same choice as the Hyperliquid mark above).
-// ORIGINAL geometric drawing, not a copy of Kaspa's logo artwork.
+// Kaspa — the OFFICIAL Kaspa symbol: the white "K" starburst on the brand teal
+// disc. The glyph is Kaspa's own logo polygon (kaspa.org/kaspa-logo.svg),
+// transformed from its native 291.78×133.6 artboard into this 0–24 disc.
 const String _mKaspa =
-    '<rect x="10.6" y="10.6" width="2.9" height="2.9" rx="0.8" fill="#06312c"/>'
-    '<rect x="10.7" y="5.7" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>'
-    '<rect x="14.9" y="8.7" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>'
-    '<rect x="14.3" y="13.8" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>'
-    '<rect x="6.5" y="13.1" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>';
-// ZKas — shielded Kaspa (Orchard/Halo 2). A protective SHIELD enclosing a single
-// block node: "a shielded block(DAG)". Ties it to Kaspa while reading as privacy.
-// ORIGINAL drawing.
+    '<path d="M15.46 5.33 L12.98 5.70 L13.69 10.50 L8.49 6.50 L6.97 8.50 '
+    'L11.52 12.01 L6.97 15.51 L8.50 17.51 L13.69 13.51 L12.98 18.31 '
+    'L15.46 18.68 L16.45 12.01 Z" fill="#ffffff"/>';
+// ZKas — the OFFICIAL ZKas coin (zkas.info/logo-192.png): a dark medallion with
+// a teal inner ring and the "ZK" monogram — a teal Z with a white K laid over
+// its right side. Recreated with this renderer's primitives (no gradients); the
+// "ZKAS" wordmark under the monogram is dropped at badge size. The disc itself
+// is the dark coin (see kChainLogos), so this body is ring + Z + K only.
 const String _mZkas =
-    '<path d="M12 5.4l5 1.8v4.1c0 3.6-2.3 5.7-5 6.7-2.7-1-5-3.1-5-6.7V7.2z" '
-    'fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>'
-    '<rect x="10.3" y="9.9" width="3.4" height="3.4" rx="0.9" fill="#ffffff"/>';
+    '<circle cx="12" cy="12" r="10.1" fill="none" stroke="#2fd9c2" stroke-width="0.7"/>'
+    '<path d="M7 7.6 L12.8 7.6 L7 15.4 L12.8 15.4" fill="none" stroke="#3ee0c6" '
+    'stroke-width="2.3" stroke-linejoin="miter"/>'
+    '<path d="M13.7 6.9 L13.7 17.3" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="square"/>'
+    '<path d="M13.7 12 L18.2 6.9" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="square"/>'
+    '<path d="M13.7 12 L18.2 17.3" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="square"/>';
 // The Blockle mark (native BLOCK + every BLOCK-20 token).
 const String _mBlock =
     '<path d="M12 5.2l6.5 3.65v7.3L12 19.8l-6.5-3.65v-7.3z" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/>'
@@ -214,7 +216,7 @@ final Map<String, BrandMark> kChainLogos = {
   'meowcoin': BrandMark('brand:meowcoin', _disc('#7a3e9d', _mMewc)),
   'perbug': BrandMark('brand:perbug', _disc('#5a4ae3', _mPerbug)),
   'kaspa': BrandMark('brand:kaspa', _disc('#70c7ba', _mKaspa)),
-  'zkas': BrandMark('brand:zkas', _disc('#0e7c6b', _mZkas)),
+  'zkas': BrandMark('brand:zkas', _disc('#0b1312', _mZkas)),
   'solana': BrandMark('brand:solana', _disc('#9945ff', _mSol)),
   'tron': BrandMark('brand:tron', _disc('#ef0027', _mTron)),
   'ton': BrandMark('brand:ton', _disc('#0098ea', _mTon)),
