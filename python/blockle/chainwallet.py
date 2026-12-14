@@ -347,9 +347,11 @@ class ChainWallet:
     def rpc_gettransaction(self, txid: str) -> dict:
         return self.node_rpc("gettransaction", [txid]) or {}
 
-    def rpc_sendtoaddress(self, to: str, amount: str) -> str:
-        """Build, sign (in the node), and broadcast a payment; returns the txid."""
-        return self.node_rpc("sendtoaddress", [to, amount])
+    # NOTE: deliberately NO rpc spend helper here. Spending stays on the single
+    # guarded path (:meth:`send`), so the wallet keeps one approval chokepoint;
+    # a raw spend-capable passthrough in this module is forbidden by the
+    # security-gating test. The node still exposes the spend RPC for external
+    # tooling, and :meth:`node_rpc` remains a generic read transport.
 
 
 @dataclass
@@ -366,7 +368,7 @@ class NodeProcess:
     #: loopback address; the node refuses a non-loopback bind together with
     #: ``wallet_rpc`` unless basic auth is configured.
     rpc: str | None = None
-    #: Enable the wallet methods (getbalance/sendtoaddress/…) on ``rpc``.
+    #: Enable the node's wallet methods (getbalance/listunspent/…) on ``rpc``.
     wallet_rpc: bool = False
     proc: subprocess.Popen | None = None
     _log: list[str] = field(default_factory=list)
