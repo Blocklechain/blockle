@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use blockle_chain::{mine_block, Chain, ChainParams};
 use blockle_core::keys::{decode_address, encode_address, Address, Keypair, SECRET_KEY_LEN};
-use blockle_core::{display_hash, format_amount, parse_amount, Hash32, OutPoint, Transaction, TxInput, TxOutput};
+use blockle_core::{display_hash, format_amount, parse_amount, Hash32, Transaction, TxOutput};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -122,6 +122,14 @@ enum Cmd {
         /// HTTP basic-auth password for --rpc (optional).
         #[arg(long, default_value = "")]
         rpc_password: String,
+        /// Enable wallet JSON-RPC methods on the --rpc server: getbalance,
+        /// sendtoaddress, listtransactions, gettransaction, listunspent. OFF by
+        /// default. sendtoaddress spends from THIS node's wallet, so --wallet
+        /// requires --rpc bound to loopback (127.0.0.1) unless HTTP basic auth
+        /// (--rpc-user/--rpc-password) is set. Encrypted wallets need
+        /// BLOCKLE_WALLET_PASSPHRASE in the node's environment to send.
+        #[arg(long)]
+        wallet: bool,
         /// Dedicated direct BLOCK pool for one parent algorithm:
         /// "algo=listen" (repeatable), e.g. sha256d=0.0.0.0:3340.
         #[arg(long = "stratum-direct")]
@@ -638,10 +646,10 @@ fn main() -> Result<()> {
             println!("{}", encode_address(&kp.address()));
             Ok(())
         }
-        Cmd::Start { listen, connect, mine, mine_blocks, address, stratum, stratum_pplns, pool_fee, pplns_window, pool_host, aux_http, rpc, rpc_user, rpc_password, stratum_direct, stratum_direct_pplns, mine_interval, reorg_authority, selfcheck_reorg } => start(
+        Cmd::Start { listen, connect, mine, mine_blocks, address, stratum, stratum_pplns, pool_fee, pplns_window, pool_host, aux_http, rpc, rpc_user, rpc_password, wallet, stratum_direct, stratum_direct_pplns, mine_interval, reorg_authority, selfcheck_reorg } => start(
             &datadir, params, listen, connect, mine, mine_blocks, address, stratum,
             stratum_pplns, pool_fee, pplns_window, pool_host, aux_http, rpc, rpc_user,
-            rpc_password, stratum_direct, stratum_direct_pplns, mine_interval,
+            rpc_password, wallet, stratum_direct, stratum_direct_pplns, mine_interval,
             reorg_authority, selfcheck_reorg,
         ),
         Cmd::Mine { blocks, address } => mine_cmd(&datadir, params, blocks, address),
@@ -684,6 +692,14 @@ fn write_wallet_file(datadir: &Path, wf: &WalletFile) -> Result<()> {
     // scratch file, or one renames the other's half-written bytes.
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     fs::write(&tmp, serde_json::to_string_pretty(wf)?)?;
+    // Owner-only: an unencrypted wallet holds the raw spending key in the
+    // clear, so the file must never be world/group readable. Set before the
+    // rename so the live file is never briefly readable with a wider mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
     fs::rename(&tmp, &path)?;
     Ok(())
 }
@@ -811,6 +827,7 @@ fn start(
     rpc: Option<String>,
     rpc_user: String,
     rpc_password: String,
+    wallet: bool,
     stratum_direct: Vec<String>,
     stratum_direct_pplns: Vec<String>,
     mine_interval: Option<u64>,
@@ -942,6 +959,13 @@ fn start(
             pools,
             reorg_authority,
             selfcheck_reorg,
+            // Relay/mempool policy — node-local, NOT consensus. The fee floor
+            // keeps zero-fee spam (and the unminable chained backlogs it
+            // produces) out of the mempool; the byte cap bounds memory under a
+            // flood, evicting the cheapest-per-byte transactions first. Tune
+            // for the network's real fee levels before relying on them.
+            min_relay_fee: 1_000, // 0.00001 BLOCK dust floor
+            max_mempool_bytes: 300_000_000, // 300 MB
         },
         chain,
         mempool,
@@ -982,7 +1006,24 @@ fn start(
     if let Some(rpc_addr) = rpc {
         let auth = (!rpc_user.is_empty() || !rpc_password.is_empty())
             .then(|| blockle_node::rpc::RpcAuth { user: rpc_user, pass: rpc_password });
-        blockle_node::rpc::serve(node.clone(), rpc_addr, auth);
+        // Wallet RPC (which can SPEND via sendtoaddress) is opt-in and fails
+        // closed: it will not be served on a non-loopback bind unless HTTP
+        // basic auth is in front of it. This is the one network-exposure gate.
+        let wallet_ctx = if wallet {
+            if !blockle_node::wallet::is_loopback_bind(&rpc_addr) && auth.is_none() {
+                bail!(
+                    "--wallet enables spending RPC (sendtoaddress) but --rpc is bound to {rpc_addr}, \
+                     which is not loopback, and no --rpc-user/--rpc-password is set. Refusing to \
+                     expose a spending wallet to the network. Bind --rpc to 127.0.0.1, or set basic auth."
+                );
+            }
+            Some(blockle_node::wallet::WalletCtx { datadir: datadir.to_path_buf() })
+        } else {
+            None
+        };
+        blockle_node::rpc::serve(node.clone(), rpc_addr, auth, wallet_ctx);
+    } else if wallet {
+        bail!("--wallet requires --rpc <addr>: the wallet methods are served on the JSON-RPC port");
     }
     if run_payouts {
         let kp = kp.expect("pool implies wallet");
@@ -1189,6 +1230,10 @@ fn validate(datadir: &Path, params: ChainParams) -> Result<()> {
 
 /// Fund, sign, and sanity-check a transaction paying `outputs` plus `fee`
 /// (and any contract value) from the wallet's spendable utxos.
+///
+/// The implementation now lives in the node library (`blockle_node::wallet`)
+/// so this CLI and the wallet JSON-RPC share ONE funding/signing path; this
+/// wrapper keeps the CLI's existing call sites unchanged.
 fn build_funded_tx(
     kp: &Keypair,
     chain: &Chain,
@@ -1198,120 +1243,7 @@ fn build_funded_tx(
     contract: Option<blockle_core::ContractAction>,
     shielded: Option<blockle_core::ShieldedBundle>,
 ) -> Result<Transaction> {
-    let pay: u64 = outputs.iter().map(|o| o.amount).sum();
-    let value = contract.as_ref().map(|a| a.value()).unwrap_or(0);
-    let z_out: u64 = shielded
-        .as_ref()
-        .map(|b| b.outputs.iter().map(|o| o.value).sum())
-        .unwrap_or(0);
-    let needed = pay
-        .checked_add(fee)
-        .and_then(|v| v.checked_add(value))
-        .and_then(|v| v.checked_add(z_out))
-        .ok_or_else(|| anyhow!("amount overflow"))?;
-
-    // SPEND OWN UNCONFIRMED CHANGE.
-    //
-    // This drew inputs from chain.spendable_utxos() — confirmed outputs only
-    // — and then excluded anything a pending transaction already spent. After
-    // one send that is everything: the coins are spent by the pending tx and
-    // the change it creates exists only in the mempool, so a second send
-    // reported "insufficient spendable funds" for money the wallet plainly
-    // had. One payment per block, which is not a rule anyone wrote.
-    //
-    // The pending view includes mempool-created outputs and removes
-    // mempool-spent ones, so chained sends fund correctly. Confirmed coins
-    // are offered first (see spendable_with_pending), which keeps the
-    // unconfirmed chain as short as it can be.
-
-    // Cap inputs per tx so a many-coin payment can't build a transaction larger than a block
-    // can hold (post-quantum signatures are ~13KB each). The cap scales with the block-size
-    // ceiling in force at the next height, so the height-gated bump (2MB -> 10MB at 19000)
-    // automatically allows larger consolidations/bonds. Over the cap → a clear error.
-    let next_height = chain.height().unwrap_or(0).saturating_add(1);
-    let block_cap = chain.params.max_block_size_at(next_height);
-    // ~13KB/input; reserve ~100KB for outputs/header/overhead.
-    let max_funding_inputs = (block_cap.saturating_sub(100_000) / 13_000).max(1);
-    let mut selected = Vec::new();
-    let mut total: u64 = 0;
-    for (outpoint, entry, _confirmed) in
-        blockle_chain::spendable_with_pending(chain, mempool, &kp.address())
-    {
-        total += entry.output.amount;
-        selected.push(outpoint);
-        if total >= needed {
-            break;
-        }
-        if selected.len() >= max_funding_inputs {
-            bail!(
-                "this payment needs more than {} coins as inputs — the transaction would exceed the {}-byte block limit. Consolidate your coins in smaller batches (each ≤ {} inputs) first.",
-                max_funding_inputs, block_cap, max_funding_inputs
-            );
-        }
-    }
-    if total < needed {
-        // Reported from the SAME view the funding used, including pending
-        // change, or the error names a figure that disagrees with the
-        // refusal — which reads as the node being confused about the balance.
-        let available: Vec<(OutPoint, blockle_chain::UtxoEntry, bool)> =
-            blockle_chain::spendable_with_pending(chain, mempool, &kp.address());
-        let settled: u64 = available
-            .iter()
-            .filter(|(_, _, c)| *c)
-            .map(|(_, e, _)| e.output.amount)
-            .sum();
-        let unconfirmed: u64 = available
-            .iter()
-            .filter(|(_, _, c)| !*c)
-            .map(|(_, e, _)| e.output.amount)
-            .sum();
-        let immature = chain.balance(&kp.address()).saturating_sub(settled);
-        let mut notes: Vec<String> = Vec::new();
-        if unconfirmed > 0 {
-            notes.push(format!("{} unconfirmed change", format_amount(unconfirmed)));
-        }
-        if immature > 0 {
-            notes.push(format!("{} immature", format_amount(immature)));
-        }
-        bail!(
-            "insufficient spendable funds: have {} spendable{}, need {} (coinbase rewards mature after {} blocks)",
-            format_amount(total),
-            if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) },
-            format_amount(needed),
-            chain.params.coinbase_maturity
-        );
-    }
-
-    let mut outputs = outputs;
-    let change = total - needed;
-    if change > 0 {
-        outputs.push(TxOutput { recipient: kp.address(), amount: change });
-    }
-    if outputs.is_empty() {
-        bail!("transaction needs at least one output; add funds for change");
-    }
-    let mut tx = Transaction {
-        version: 1,
-        inputs: selected
-            .iter()
-            .map(|op| TxInput { prev: *op, pubkey: kp.public_bytes(), signature: vec![] })
-            .collect(),
-        outputs,
-        coinbase_data: vec![],
-        shielded,
-        contract,
-    };
-    let sighash = tx.sighash();
-    let signature = kp.sign(&sighash);
-    for input in &mut tx.inputs {
-        input.signature = signature.clone();
-    }
-
-    let next_height = chain.blocks.len() as u64;
-    chain
-        .check_transaction(&tx, &chain.utxos, next_height)
-        .map_err(|e| anyhow!("transaction rejected: {e}"))?;
-    Ok(tx)
+    blockle_node::wallet::build_funded_tx(kp, chain, mempool, outputs, fee, contract, shielded)
 }
 
 /// Drop mempool entries the chain has already absorbed.

@@ -1394,6 +1394,40 @@ fn network_stats(reg: &Registry) -> Value {
     })
 }
 
+/// Per-lane join of operator-reported pool stats, keyed by canonical algorithm
+/// (the lane key). ONLY online pools contribute. Returns
+/// `(miners, workers, pool_hashrate, pool_count)` per lane. Mirrors the
+/// aggregation in `network_stats`/`chains_json`, and reads `ReportedStats`
+/// fields directly (not the Value-feed `stat_*` helpers, which prefer the
+/// "workers" key and exist for JSON feeds). The `native` lane is never covered
+/// here — no pool registers algorithm "native"; native equihash miners register
+/// "equihash" and join the equihash lane.
+fn explorer_pool_by_lane(reg: &Registry) -> std::collections::HashMap<String, (u64, u64, f64, u32)> {
+    let mut m = std::collections::HashMap::new();
+    for p in reg.pools.values().filter(|p| p.online()) {
+        let mut key = canonical_algo(&p.algorithm);
+        if key == "kaspa" {
+            key = "kheavyhash".into(); // Kaspa shares the kheavyhash lane
+        }
+        let e = m.entry(key).or_insert((0u64, 0u64, 0.0f64, 0u32));
+        e.0 += p.stats.miners;
+        e.1 += p.stats.workers;
+        e.2 += p.stats.pool_hashrate.max(0.0);
+        e.3 += 1;
+    }
+    m
+}
+
+/// Unit-correct hashrate formatter: equihash/native lanes report solutions per
+/// second, every other lane raw hashes per second.
+fn lane_rate(lane: &str, v: f64) -> String {
+    if lane == "equihash" || lane == "native" {
+        fmt_sols(v)
+    } else {
+        fmt_hashrate(v)
+    }
+}
+
 fn chains_json(reg: &Registry) -> Value {
     let mut by_chain: HashMap<&str, Vec<&PoolRecord>> = HashMap::new();
     for p in reg.pools.values() {
@@ -1439,6 +1473,8 @@ const CSS: &str = r#"
   --good:#0ca30c; --warn:#fab219; --crit:#d03b3b;
   --mono:ui-monospace,'SF Mono','Cascadia Code',Menlo,monospace;
   --r:12px; --r-sm:8px;
+  /* per-lane wayfinding dots — fixed mid-lightness hues readable on --surface in both themes (decorative, paired with text; share bar itself uses --accent) */
+  --lane-native:#8b5cf6;--lane-sha256d:#3987e5;--lane-scrypt:#0ca30c;--lane-x11:#e5679a;--lane-blake2b:#fab219;--lane-blake2s:#d98a1f;--lane-blake3:#14b8c4;--lane-eaglesong:#d03b3b;--lane-kheavyhash:#6d5ae5;--lane-equihash:#2a9d8f;
   color-scheme:dark;
 }
 /* Light theme — tokens only, so every component (which uses var()) follows along.
@@ -1545,6 +1581,15 @@ main{max-width:1120px;margin:0 auto;padding:2.2rem clamp(1rem,4vw,2.5rem) 3rem}
 .card .v{font-size:1.5rem;font-weight:700;letter-spacing:-.02em;line-height:1.2}
 .card .k{color:var(--muted);font-size:.72rem;font-weight:600;text-transform:uppercase;
   letter-spacing:.08em;margin-top:.3rem}
+/* explorer: provenance tag inside a stat card */
+.card .tag{display:inline-block;margin-top:.35rem;font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);border:1px solid var(--border2);border-radius:5px;padding:.05rem .4rem}
+/* explorer: per-lane share bar (single visual axis = block share; fill uses --accent token, only the width is inline) */
+.lbar{position:relative;height:10px;min-width:60px;background:var(--bg2);border:1px solid var(--border);border-radius:5px;overflow:hidden}
+.lbar>i{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:0 4px 4px 0;min-width:2px;display:block}
+td.barcell{width:34%;min-width:150px}
+/* explorer: lane color dot (decorative wayfinding, paired with the text label) */
+.ldot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:.45rem;vertical-align:middle;background:var(--accent)}
+.lcell{white-space:nowrap}
 
 .features{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:.9rem;margin:1.4rem 0}
 .feature{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
@@ -2920,6 +2965,12 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.caret{opacity:1}}
 </style></head><body>
+<a class="airdrop-banner" id="airdrop-banner" href="https://animica.org" style="display:none;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;text-align:center;padding:10px 44px 10px 16px;background:linear-gradient(100deg,#8b7bff,#43e5d0);color:#07070d;text-decoration:none;font-weight:600;font-size:14px;position:relative">
+<span>&#127873; Held <b>ANM</b> on Animica? Claim your pro-rata share of the <b>210,000 BLOCK</b> premine</span>
+<span style="font-weight:800;white-space:nowrap">Claim at animica.org &rarr;</span>
+<button type="button" id="airdrop-banner-x" aria-label="Dismiss" style="position:absolute;right:12px;top:50%;transform:translateY(-50%);background:transparent;border:none;color:#07070d;font-size:20px;line-height:1;cursor:pointer;padding:4px">&times;</button>
+</a>
+<script>(function(){try{var b=document.getElementById('airdrop-banner');if(localStorage.getItem('airdrop_banner_dismissed')!=='1'){b.style.display='flex';}document.getElementById('airdrop-banner-x').addEventListener('click',function(e){e.preventDefault();e.stopPropagation();b.style.display='none';try{localStorage.setItem('airdrop_banner_dismissed','1');}catch(_){}});}catch(_){}})();</script>
 <header class="bar"><div class="wrap">
 <a class="brand" href="/"><img class="mark" src="/logo-mark.png" alt="">Blockle</a>
 <nav class="top"><a href="/copilot" style="color:var(--accent);font-weight:700">Alien</a><a href="/wallet">Wallet</a><a href="/dex">DEX</a><a href="/bridge">Bridge</a><a href="/faucet">Faucet</a><a href="/explorer">Explorer</a><a href="/network">Mining</a><a href="#blocklings">Game</a><a href="#download">Get it</a></nav>
@@ -5466,18 +5517,46 @@ fn human_diff(d: f64) -> String {
     }
 }
 
-fn page_explorer(_reg: &Registry) -> String {
+fn page_explorer(reg: &Registry) -> String {
     let body = match chain_snapshot() {
         Some(c) => {
             let card = |k: &str, v: String| format!(r#"<div class="card"><div class="v">{v}</div><div class="k">{k}</div></div>"#);
-            let lanes: String = c["lanes"].as_array().map(|ls| ls.iter().map(|l| format!(
-                r#"<tr><td class="mono">{}</td><td class="mono">{}</td><td class="mono">{}</td></tr>"#,
-                l["lane"].as_str().unwrap_or("?"),
-                l["blocks"].as_u64().unwrap_or(0),
-                human_diff(l["next_difficulty"].as_f64().unwrap_or(0.0)),
-            )).collect()).unwrap_or_default();
+            // A stat card that carries a provenance tag under its key (operator-reported figures).
+            let card_tag = |k: &str, v: String, tag: &str| format!(
+                r#"<div class="card"><div class="v">{v}</div><div class="k">{k}</div><span class="tag">{tag}</span></div>"#);
+
+            // --- operator-reported pool aggregation (ONLY source of miner counts / pool hashrate) ---
+            let by_lane = explorer_pool_by_lane(reg);
+            let online: Vec<&PoolRecord> = reg.pools.values().filter(|p| p.online()).collect();
+            let online_count = online.len();
+            let miners_reported: u64 = online.iter().map(|p| p.stats.miners).sum();
+
+            // --- chain-truth lane data ---
+            let lane_arr = c["lanes"].as_array().cloned().unwrap_or_default();
+            let total_blocks: u64 = lane_arr.iter().map(|l| l["blocks"].as_u64().unwrap_or(0)).sum();
+
+            // Lanes sorted DESCENDING by blocks so the longest share bar is on top.
+            let mut sorted = lane_arr.clone();
+            sorted.sort_by(|a, b| b["blocks"].as_u64().unwrap_or(0).cmp(&a["blocks"].as_u64().unwrap_or(0)));
+
+            let lanes: String = sorted.iter().map(|l| {
+                let lane = l["lane"].as_str().unwrap_or("?");
+                let blocks = l["blocks"].as_u64().unwrap_or(0);
+                let pct = if total_blocks > 0 { blocks as f64 / total_blocks as f64 * 100.0 } else { 0.0 };
+                let diff = l["next_difficulty"].as_f64().unwrap_or(0.0);
+                let diff_s = human_diff(diff);
+                // Operator-reported pool aggregate; "—" (never 0) when no online pool.
+                let (miners_cell, poolhr_cell) = match by_lane.get(lane) {
+                    Some(t) => (t.0.to_string(), lane_rate(lane, t.2)),
+                    None => ("—".to_string(), "—".to_string()),
+                };
+                format!(
+                    r#"<tr><td class="lcell"><span class="ldot" style="background:var(--lane-{lane}, var(--accent))"></span>{lane}</td><td class="barcell"><div class="lbar" title="{lane}: {blocks} blocks · {pct:.1}% of chain"><i style="width:{pct:.2}%"></i></div></td><td class="mono">{blocks} · {pct:.1}%</td><td class="mono">{diff_s}</td><td class="mono">{miners_cell}</td><td class="mono">{poolhr_cell}</td></tr>"#
+                )
+            }).collect();
+
             let blocks: String = c["blocks"].as_array().map(|bs| bs.iter().map(|b| format!(
-                r#"<tr><td class="mono"><a href="/explorer/block/{h}">{h}</a></td><td class="mono"><a href="/explorer/block/{hash}">{hshort}…</a></td><td class="mono">{lane}</td><td class="mono">{diff}</td><td class="mono">{txs}</td><td class="mono">{reward}</td><td class="mono"><a href="/explorer/address/{miner}">{mshort}…</a></td></tr>"#,
+                r#"<tr><td class="mono"><a href="/explorer/block/{h}">{h}</a></td><td class="mono"><a href="/explorer/block/{hash}">{hshort}…</a></td><td class="mono"><span class="ldot" style="background:var(--lane-{lane}, var(--accent))"></span>{lane}</td><td class="mono">{diff}</td><td class="mono">{txs}</td><td class="mono">{reward}</td><td class="mono"><a href="/explorer/address/{miner}">{mshort}…</a></td></tr>"#,
                 h = b["height"].as_u64().unwrap_or(0),
                 hash = b["hash"].as_str().unwrap_or(""),
                 hshort = &b["hash"].as_str().unwrap_or("")[..16.min(b["hash"].as_str().unwrap_or("").len())],
@@ -5492,10 +5571,11 @@ fn page_explorer(_reg: &Registry) -> String {
                 r##"<h1>BLOCK Explorer</h1>
 <p class="sub">Live from this site's own <span class="mono">blockle-chain</span> node. Search any height, block hash, transaction id, or address.</p>
 {search}
-<div class="cards">{c1}{c2}{c3}{c4}</div>
+<div class="cards">{c1}{c2}{c3}{c4}{c6}{c7}</div>
 <h2>Proof-of-work lanes</h2>
 <p class="sub">Since block 53,000 every lane retargets from <b>one shared base difficulty</b>, scaled by that lane's benchmark energy-per-hash — so the numbers below differ because the hardware differs in power draw, not because the lanes retarget on their own. Each lane spends the same real energy per block. <a href="/fork">How the coupling works</a>.</p>
-<table><tr><th>lane</th><th>blocks</th><th>difficulty</th></tr>{lanes}</table>
+<p class="sub">Blocks, share and difficulty are chain-verified; the share bar is each lane's portion of recent blocks (BLOCK's lanes retarget on energy-coupled difficulty, so a per-lane hashrate can't be honestly derived from difficulty — share is the fair cross-lane comparator). Miners and pool hashrate are operator-reported by online pools and not independently verified; a lane with no online pool shows —.</p>
+<table><tr><th>lane</th><th>share</th><th>blocks</th><th>difficulty</th><th>miners <span class="badge">pool-reported</span></th><th>pool hashrate <span class="badge">pool-reported</span></th></tr>{lanes}</table>
 <h2>Recent blocks</h2>
 <table><tr><th>height</th><th>hash</th><th>lane</th><th>difficulty</th><th>txs</th><th>reward</th><th>miner</th></tr>{blocks}</table>"##,
                 search = explorer_search_box(),
@@ -5503,6 +5583,10 @@ fn page_explorer(_reg: &Registry) -> String {
                 c2 = card("Supply", format!("{} BLOCK", fmt_block(c["supply"].as_u64().unwrap_or(0)))),
                 c3 = card("Mempool", c["mempool"].as_u64().unwrap_or(0).to_string()),
                 c4 = card("Premine", format!("{} BLOCK", fmt_block(c["premine"].as_u64().unwrap_or(0)))),
+                c6 = card_tag("Active miners",
+                    if online_count == 0 { "—".to_string() } else { miners_reported.to_string() },
+                    "pool-reported"),
+                c7 = card_tag("Pools online", format!("{} / {}", online_count, reg.pools.len()), "pool-reported"),
                 lanes = lanes,
                 blocks = blocks,
             )

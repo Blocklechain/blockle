@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.request
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -122,6 +123,10 @@ class ChainWallet:
     node: str | None = None
     #: Session passphrase for an encrypted wallet (never written to disk).
     passphrase: str | None = None
+    #: Loopback address of a node started with ``--rpc --wallet`` (e.g.
+    #: ``127.0.0.1:8645``). When set, the bitcoin-compatible wallet RPC can be
+    #: used instead of shelling out. Keys still never leave the node.
+    rpc_endpoint: str | None = None
 
     def _run(self, *args: str, json_mode: bool = False, timeout: float = 600) -> str:
         cmd = [find_chain_binary(), "--datadir", str(self.datadir), "--network", self.network]
@@ -298,6 +303,54 @@ class ChainWallet:
     def mine(self, blocks: int = 1) -> str:
         return self._run("mine", "--blocks", str(blocks))
 
+    # ---- node wallet JSON-RPC (bitcoin-compatible, node v1.1.12+) ----
+    #
+    # These call a RUNNING node's wallet RPC rather than spawning a fresh
+    # process per read (the subprocess ``ui-snapshot`` rebuilds the chain from
+    # genesis). Keys and signing stay in the node exactly as before — the node
+    # holds the wallet, this is just the transport. Requires a node started with
+    # ``--rpc <loopback> --wallet`` and :attr:`rpc_endpoint` pointed at it.
+
+    def node_rpc(self, method: str, params: list | None = None, timeout: float = 30):
+        if not self.rpc_endpoint:
+            raise WalletError("no node RPC endpoint configured (start a node with --rpc --wallet)")
+        url = self.rpc_endpoint
+        if not url.startswith("http"):
+            url = f"http://{url}/"
+        payload = json.dumps(
+            {"jsonrpc": "1.0", "id": "qt", "method": method, "params": params or []}
+        ).encode()
+        req = urllib.request.Request(
+            url, data=payload, headers={"content-type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (loopback only)
+                doc = json.loads(resp.read().decode())
+        except (OSError, ValueError) as exc:
+            raise WalletError(f"node RPC {method} failed: {exc}") from exc
+        if doc.get("error"):
+            err = doc["error"]
+            raise WalletError(err.get("message", str(err)) if isinstance(err, dict) else str(err))
+        return doc.get("result")
+
+    def rpc_getbalance(self, minconf: int = 1) -> int:
+        """Spendable balance in base units (via the node wallet RPC)."""
+        block = float(self.node_rpc("getbalance", ["*", minconf]))
+        return round(block * UNITS_PER_BLOCK)
+
+    def rpc_listunspent(self, minconf: int = 1, maxconf: int = 9_999_999) -> list:
+        return self.node_rpc("listunspent", [minconf, maxconf]) or []
+
+    def rpc_listtransactions(self, count: int = 10, skip: int = 0) -> list:
+        return self.node_rpc("listtransactions", ["*", count, skip]) or []
+
+    def rpc_gettransaction(self, txid: str) -> dict:
+        return self.node_rpc("gettransaction", [txid]) or {}
+
+    def rpc_sendtoaddress(self, to: str, amount: str) -> str:
+        """Build, sign (in the node), and broadcast a payment; returns the txid."""
+        return self.node_rpc("sendtoaddress", [to, amount])
+
 
 @dataclass
 class NodeProcess:
@@ -309,6 +362,12 @@ class NodeProcess:
     listen: str = "127.0.0.1:18444"
     peers: list[str] = field(default_factory=list)
     mine: bool = False
+    #: When set, also serve the bitcoin-compatible JSON-RPC here. MUST be a
+    #: loopback address; the node refuses a non-loopback bind together with
+    #: ``wallet_rpc`` unless basic auth is configured.
+    rpc: str | None = None
+    #: Enable the wallet methods (getbalance/sendtoaddress/…) on ``rpc``.
+    wallet_rpc: bool = False
     proc: subprocess.Popen | None = None
     _log: list[str] = field(default_factory=list)
     _log_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -325,6 +384,10 @@ class NodeProcess:
                 cmd += ["--connect", p.strip()]
         if self.mine:
             cmd.append("--mine")
+        if self.rpc:
+            cmd += ["--rpc", self.rpc]
+            if self.wallet_rpc:
+                cmd.append("--wallet")
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **no_window_kwargs()
         )
@@ -348,6 +411,11 @@ class NodeProcess:
     @property
     def p2p_address(self) -> str:
         return self.listen
+
+    @property
+    def rpc_address(self) -> str | None:
+        """The wallet-RPC endpoint this node serves, if any."""
+        return self.rpc if (self.rpc and self.wallet_rpc) else None
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:

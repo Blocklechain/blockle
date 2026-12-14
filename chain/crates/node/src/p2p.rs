@@ -190,6 +190,15 @@ pub struct NodeConfig {
     /// which at height 82,000 is ~17 minutes, so it is strictly a break-glass
     /// setting and not a hardening measure.
     pub reorg_authority: bool,
+    /// Minimum fee (base units) a transaction must pay to be relayed and held
+    /// in the mempool. Node-local relay policy, NOT consensus: a block may
+    /// still contain a lower-fee transaction and stays valid. Zero disables the
+    /// floor (pre-1.1.11 behaviour).
+    pub min_relay_fee: u64,
+    /// Soft ceiling (bytes) on total mempool size. When admission would exceed
+    /// it, the lowest-fee-rate transactions are evicted to make room; an
+    /// incoming transaction cheaper than everything already held is rejected.
+    pub max_mempool_bytes: usize,
     /// CANARY: on every bounded reorg, ALSO build the candidate from genesis
     /// and refuse the adoption unless the two agree on every byte of state.
     ///
@@ -235,6 +244,10 @@ struct SharedState {
     /// `Chain::blocks` is `Vec<Arc<Block>>`; as `Vec<Block>` each snapshot
     /// would have pinned ~954 MB of block bodies.
     snaps: VecDeque<Arc<Chain>>,
+    /// Set when the mempool changed since the last disk flush. Flushed on the
+    /// heartbeat timer rather than on every admission, so a burst of incoming
+    /// transactions no longer rewrites the whole mempool file each time.
+    mempool_dirty: bool,
 }
 
 struct PeerHandle {
@@ -381,6 +394,7 @@ impl Node {
                     }
                     q
                 },
+                mempool_dirty: false,
             }),
             peers: Mutex::new(HashMap::new()),
             syncs: Mutex::new(HashMap::new()),
@@ -500,6 +514,17 @@ impl Node {
             self.broadcast(Message::GetTip, None);
             self.broadcast(Message::GetAddr, None);
             self.autoconnect();
+
+            // Flush the mempool to disk only when it changed since the last
+            // tick, instead of rewriting the whole file on every admission.
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.mempool_dirty {
+                    if storage::save_mempool(&self.config.datadir, &st.mempool).is_ok() {
+                        st.mempool_dirty = false;
+                    }
+                }
+            }
 
             // One line an operator can watch, because the previous answer to
             // "is it stuck?" was silence. Printed only when the picture
@@ -1675,16 +1700,71 @@ impl Node {
             return false;
         }
         let height = st.chain.blocks.len() as u64;
-        // VALIDATED AGAINST THE MEMPOOL'S VIEW, not the confirmed set alone.
-        // Against the confirmed set a child's input simply does not exist yet,
-        // so the transaction is rejected as spending nothing.
-        let view = blockle_chain::pending_view(&st.chain, &st.mempool);
-        if let Err(e) = st.chain.check_transaction(&tx, &view, height) {
-            println!("[mempool] rejected tx {}: {e}", display_hash(&txid));
+        // VALIDATED AGAINST THE MEMPOOL'S VIEW via a non-cloning overlay: the
+        // confirmed set is borrowed, with only the pending spends/creations
+        // laid on top. Against the confirmed set alone a child's input does not
+        // exist yet; cloning the whole UTXO set per admission is exactly what
+        // the overlay spares.
+        let overlay = blockle_chain::MempoolOverlay::of(&st.chain, &st.mempool);
+        let fee = match st.chain.check_transaction(&tx, &overlay, height) {
+            Ok(fee) => fee,
+            Err(e) => {
+                println!("[mempool] rejected tx {}: {e}", display_hash(&txid));
+                return false;
+            }
+        };
+        drop(overlay);
+        // Relay-fee floor — node policy, NOT consensus (a block carrying a
+        // cheaper tx is still valid). Stops zero-fee spam, including the kind
+        // that chained into an unminable backlog.
+        if fee < self.config.min_relay_fee {
+            println!(
+                "[mempool] rejected tx {}: fee {} below min relay fee {}",
+                display_hash(&txid),
+                fee,
+                self.config.min_relay_fee
+            );
             return false;
         }
+        // Byte cap with lowest-fee-rate eviction. If admitting this tx would
+        // push the mempool past its ceiling, evict the cheapest-per-byte LEAF
+        // transactions (a leaf has no pending child, so evicting it can never
+        // orphan another entry) until it fits. A tx cheaper per byte than
+        // everything evictable is refused rather than displacing richer ones.
+        let tx_size = tx.serialized_size();
+        let cap = self.config.max_mempool_bytes;
+        if cap > 0 && blockle_chain::mempool_bytes(&st.mempool) + tx_size > cap {
+            let incoming_rate = fee as f64 / tx_size.max(1) as f64;
+            while blockle_chain::mempool_bytes(&st.mempool) + tx_size > cap {
+                let rates = blockle_chain::fee_rates(&st.chain, &st.mempool);
+                let victim = blockle_chain::leaf_indices(&st.mempool)
+                    .into_iter()
+                    .min_by(|&a, &b| {
+                        rates[a].partial_cmp(&rates[b]).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                match victim {
+                    Some(v) if rates[v] < incoming_rate => {
+                        let vid = st.mempool[v].txid();
+                        println!(
+                            "[mempool] evicted tx {} (fee rate {:.4}/byte) for a higher-fee tx",
+                            display_hash(&vid),
+                            rates[v]
+                        );
+                        st.mempool.remove(v);
+                        st.mempool_dirty = true;
+                    }
+                    _ => {
+                        println!(
+                            "[mempool] rejected tx {}: mempool full, fee rate not above the cheapest held",
+                            display_hash(&txid)
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
         st.mempool.push(tx.clone());
-        let _ = storage::save_mempool(&self.config.datadir, &st.mempool);
+        st.mempool_dirty = true;
         println!("[mempool] accepted tx {} ({} pending)", display_hash(&txid), st.mempool.len());
         drop(st);
         self.broadcast(Message::NewTx { tx }, from);
@@ -1701,34 +1781,26 @@ impl Node {
     fn prune_mempool(&self, st: &mut SharedState) {
         let height = st.chain.blocks.len() as u64;
         let order = blockle_chain::topo_order(&st.mempool);
-        let mut view = st.chain.utxos.clone();
+        // Non-cloning overlay: borrow the confirmed set, grow only the pending
+        // diff as surviving transactions are applied.
+        let mut overlay = blockle_chain::MempoolOverlay::new(&st.chain.utxos);
         let mut keep: Vec<Transaction> = Vec::with_capacity(st.mempool.len());
         for i in order {
             let tx = st.mempool[i].clone();
-            if st.chain.check_transaction(&tx, &view, height).is_err() {
-                // Dropped, and its outputs never enter the view — so anything
-                // that depended on it is dropped on this same pass rather
-                // than lingering as an orphan.
+            if st.chain.check_transaction(&tx, &overlay, height).is_err() {
+                // Dropped, and its outputs never enter the overlay — so
+                // anything that depended on it is dropped on this same pass
+                // rather than lingering as an orphan.
                 continue;
             }
-            let txid = tx.txid();
-            for inp in &tx.inputs {
-                view.remove(&inp.prev);
-            }
-            for (vout, out) in tx.outputs.iter().enumerate() {
-                view.insert(
-                    blockle_core::OutPoint { txid, vout: vout as u32 },
-                    blockle_chain::UtxoEntry {
-                        output: out.clone(),
-                        height,
-                        coinbase: false,
-                    },
-                );
-            }
+            overlay.apply(&tx, height);
             keep.push(tx);
         }
+        drop(overlay);
+        if keep.len() != st.mempool.len() {
+            st.mempool_dirty = true;
+        }
         st.mempool = keep;
-        let _ = storage::save_mempool(&self.config.datadir, &st.mempool);
     }
 
     fn mining_loop(self: Arc<Self>, address: Address) {

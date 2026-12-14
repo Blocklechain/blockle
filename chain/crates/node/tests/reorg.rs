@@ -175,6 +175,8 @@ fn node_with_opts(
             pools: vec![],
             reorg_authority,
             selfcheck_reorg,
+            min_relay_fee: 0,
+            max_mempool_bytes: 0,
         },
         chain,
         vec![],

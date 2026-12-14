@@ -15,6 +15,7 @@ const COINGECKO_IDS = {
   BCH: 'bitcoin-cash', SOL: 'solana', TRX: 'tron', TON: 'the-open-network',
   XRP: 'ripple', XLM: 'stellar', XTZ: 'tezos', ADA: 'cardano', BNB: 'binancecoin',
   AVAX: 'avalanche-2', POL: 'matic-network', MATIC: 'matic-network', HYPE: 'hyperliquid',
+  DOT: 'polkadot', ATOM: 'cosmos', NEAR: 'near', ALGO: 'algorand', KAS: 'kaspa',
 };
 const COINGECKO_PLATFORMS = {
   ethereum: 'ethereum', base: 'base', arbitrum: 'arbitrum-one',
@@ -36,8 +37,9 @@ const numOf = (v) => {
   return Number.isFinite(n) && n > 0 ? n : null;
 };
 
-export function makePrices({ ttlMs = 60_000, fetchFn = fetch } = {}) {
+export function makePrices({ ttlMs = 60_000, staleMs = 24 * 60 * 60_000, fetchFn = fetch } = {}) {
   const cache = new Map(); // key -> { usd, at }
+  const STALE_MS = staleMs; // how long a last-known price may be served on upstream failure
   const now = () => Date.now();
 
   async function getJson(url) {
@@ -137,6 +139,18 @@ export function makePrices({ ttlMs = 60_000, fetchFn = fetch } = {}) {
     // DeFiLlama covers natives + tokens in one call; CoinGecko fills the rest.
     await run(fromLlama);
     await run(fromCoingecko);
+
+    // Stale-while-error: if both upstreams were down/rate-limited just now, an
+    // asset we've priced BEFORE still has a cache entry (past its TTL). Serve
+    // that last-known value rather than dropping it — a brief upstream blip must
+    // not blank out every price in the wallet. Bounded so we never serve an
+    // ancient price.
+    for (const a of pending) {
+      const key = priceKey(a);
+      if (key in out) continue;
+      const c = cache.get(key);
+      if (c && numOf(c.usd) && t - c.at < STALE_MS) out[key] = c.usd;
+    }
     return out;
   }
 
