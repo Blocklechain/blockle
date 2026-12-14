@@ -21,6 +21,7 @@ import 'package:provider/provider.dart';
 
 import '../multichain/chains/chain_adapter.dart';
 import '../multichain/chains/registry.dart' show CustomNetwork, slugifyNetworkName;
+import '../multichain/chains/zkas.dart' show ZkasAdapter, ZkasScanProgress;
 import '../multichain/prices.dart';
 import '../multichain/security.dart' as sec;
 import '../services/moonpay.dart';
@@ -346,6 +347,14 @@ class _AccountsScreenState extends State<AccountsScreen> {
                 ),
             ],
           ),
+          // ZKas is shielded: its balance can only be computed by downloading
+          // the chain's ciphertext and trial-decrypting every note on-device,
+          // which is slow the first time. Show a real progress bar + percentage
+          // instead of an opaque spinner so the wait reads as progress.
+          if (loading && chain == 'zkas') ...[
+            BkSpace.gapSm,
+            const _ZkasScanBar(),
+          ],
           BkSpace.gapMd,
           if (addr.isEmpty)
             Text(
@@ -822,6 +831,57 @@ class _AccountsScreenState extends State<AccountsScreen> {
 
   void _snack(String m, {BkTone tone = BkTone.neutral, String? fix}) {
     if (mounted) bkSnack(context, m, tone: tone, fix: fix);
+  }
+}
+
+/// A real loading bar + percentage for the ZKas shielded scan. Subscribes to
+/// [ZkasAdapter.scanProgressStream] so it advances live as segments download
+/// then decrypt, independent of the card's own refresh future. Falls back to a
+/// slim indeterminate bar before the first progress event lands.
+class _ZkasScanBar extends StatelessWidget {
+  const _ZkasScanBar();
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<ZkasScanProgress?>(
+      stream: ZkasAdapter.scanProgressStream,
+      initialData: ZkasAdapter.scanProgress,
+      builder: (context, snap) {
+        final p = snap.data;
+        final label = p == null ? 'Preparing…' : '${p.phase}…';
+        final pct = p == null ? null : '${p.percent}%';
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(label, style: BkType.labelSm),
+                if (pct != null)
+                  Text(
+                    pct,
+                    style: BkType.labelSm.copyWith(
+                      color: Bk.accent2,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: BkSpace.xs),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                // Null value => indeterminate (only until the first event).
+                value: p?.fraction,
+                minHeight: 6,
+                backgroundColor: Bk.border,
+                valueColor: const AlwaysStoppedAnimation<Color>(Bk.accent2),
+              ),
+            ),
+          ],
+        );
+      },
+    );
   }
 }
 

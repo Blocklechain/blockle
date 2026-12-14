@@ -31,6 +31,7 @@
 // old in-memory-only behaviour, never an error in the UI.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -42,11 +43,99 @@ import 'package:pointycastle/digests/sha256.dart';
 import 'chain_adapter.dart';
 import 'zkas_ffi.dart';
 
-/// Runs on a background isolate: builds a scanner for [rootSeed] and sums the
-/// confirmed balance (sompi) over [segments]. CPU-heavy (O(chain)), so it must
-/// not touch the UI isolate.
-int _scanInIsolate((Uint8List, List<ZkasSegment>) arg) =>
-    ZkasFfi.instance.scanConfirmedBalanceSompi(arg.$1, arg.$2);
+/// Progress of the active ZKas shielded scan, surfaced to the UI as a real
+/// loading bar + percentage. A shielded balance can only be computed by pulling
+/// the chain's ciphertext and trial-decrypting it on-device, which is slow the
+/// first time — so we report exactly where we are instead of an opaque spinner.
+class ZkasScanProgress {
+  const ZkasScanProgress(this.phase, this.done, this.total);
+
+  /// Human phase label: 'Downloading' (fetching new segments) then 'Scanning'
+  /// (trial-decrypting notes).
+  final String phase;
+  final int done;
+  final int total;
+
+  /// 0.0–1.0 for a [LinearProgressIndicator]; 0 when the total isn't known yet.
+  double get fraction =>
+      total <= 0 ? 0 : (done / total).clamp(0.0, 1.0).toDouble();
+
+  int get percent => (fraction * 100).round();
+
+  @override
+  String toString() => '$phase $done/$total';
+}
+
+/// Broadcast bus for [ZkasScanProgress]. Flutter-free (the adapter layer must
+/// not import widgets) — the UI subscribes via [ZkasAdapter.scanProgressStream]
+/// with a [StreamBuilder]. The latest value is cached so a widget that rebuilds
+/// mid-scan sees the current progress immediately as `initialData`.
+class _ZkasProgressBus {
+  final _ctrl = StreamController<ZkasScanProgress?>.broadcast();
+  ZkasScanProgress? _last;
+
+  ZkasScanProgress? get value => _last;
+  Stream<ZkasScanProgress?> get stream => _ctrl.stream;
+
+  void emit(ZkasScanProgress? p) {
+    _last = p;
+    if (_ctrl.hasListener) _ctrl.add(p);
+  }
+}
+
+final _ZkasProgressBus _progress = _ZkasProgressBus();
+
+// ---- streaming scan isolate -------------------------------------------------
+//
+// A long-lived worker isolate owns the native scanner for one scan. Segments
+// are TRANSFERRED in one at a time (zero-copy, so they are never duplicated
+// across the isolate boundary the way Isolate.run would copy them), ingested,
+// and freed — capping memory at ~one segment. This replaces the old
+// "load every segment into a list, then copy the whole list into the scan
+// isolate" path that OOM-crashed the app on a long chain.
+//
+// Wire protocol (List-tagged messages, all sendable):
+//   worker → main : SendPort (first), ['ready'] | ['ingested'] | ['balance', n]
+//                   | ['error', msg]
+//   main → worker : ['init', Uint8List seed] | ['ingest', TransferableTypedData,
+//                   int index] | ['finish']
+void _zkasScanIsolate(SendPort toMain) {
+  final fromMain = ReceivePort();
+  toMain.send(fromMain.sendPort);
+  Pointer<Void>? handle;
+  ZkasFfi? ffi;
+  fromMain.listen((msg) {
+    final m = msg as List;
+    try {
+      switch (m[0] as String) {
+        case 'init':
+          ffi = ZkasFfi.instance;
+          handle = ffi!.newScanner(m[1] as Uint8List);
+          toMain.send(const ['ready']);
+        case 'ingest':
+          final bytes =
+              (m[1] as TransferableTypedData).materialize().asUint8List();
+          ffi!.ingestSegment(handle!, bytes, m[2] as int);
+          toMain.send(const ['ingested']);
+        case 'finish':
+          final bal = ffi!.scannerBalance(handle!);
+          ffi!.freeScanner(handle!);
+          handle = null;
+          toMain.send(['balance', bal]);
+          fromMain.close();
+      }
+    } catch (e) {
+      if (handle != null && ffi != null) {
+        try {
+          ffi!.freeScanner(handle!);
+        } catch (_) {}
+        handle = null;
+      }
+      toMain.send(['error', '$e']);
+      fromMain.close();
+    }
+  });
+}
 
 /// Indices of [segs] whose ciphertext must be fetched from the network because
 /// their sha256 is not already present in [cachedHashes]. Pure + unit-tested —
@@ -69,6 +158,14 @@ class ZkasAdapter implements ChainAdapter {
     Future<Directory?> Function()? cacheRoot,
   })  : _ffiOverride = ffi,
         _cacheRootOverride = cacheRoot;
+
+  /// Live progress of the active shielded scan (null when idle). The UI shows a
+  /// real loading bar + percentage by listening here. See [ZkasScanProgress].
+  static Stream<ZkasScanProgress?> get scanProgressStream => _progress.stream;
+
+  /// The most recent progress value, for a widget's `initialData` so it renders
+  /// correctly the instant it mounts mid-scan.
+  static ZkasScanProgress? get scanProgress => _progress.value;
 
   // LAZY: never touch the native lib at construction (the registry builds every
   // adapter at startup; a load/lookup failure here would throw and white-screen
@@ -169,52 +266,82 @@ class ZkasAdapter implements ChainAdapter {
 
       final dir = await _cacheDirectory();
 
-      // Fetch + integrity-check each segment, reusing disk-cached ciphertext
-      // for any segment whose manifest sha256 we already hold. Only the missing
-      // (new) segments touch the network; they are fetched in parallel.
+      // Which segments must be fetched (sha256 not already on disk). Only these
+      // touch the network; everything else is served from the cache.
       final cached = dir == null ? <String>{} : await _listCachedHashes(dir);
-      final missing = zkasMissingSegments(segs, cached).toSet();
+      final missing = zkasMissingSegments(segs, cached);
 
-      final loaded = List<ZkasSegment?>.filled(segs.length, null);
-      final queue = List<int>.generate(segs.length, (i) => i);
+      // When there's no disk cache (host tests / locked-down sandbox) we must
+      // hold the freshly-fetched bytes in memory to feed the scanner.
+      final mem = <int, Uint8List>{};
 
-      Future<void> worker() async {
-        while (queue.isNotEmpty) {
-          final i = queue.removeLast(); // sync — no interleave with other workers
-          final s = segs[i];
-          final file = s['file'] as String;
-          final index = (s['index'] as num).toInt();
-          final want = (s['sha256'] as String).toLowerCase();
-
-          Uint8List? bytes;
-          if (!missing.contains(i) && dir != null) {
-            bytes = await _readSegment(dir, want); // integrity re-checked inside
-          }
-          if (bytes == null) {
+      // ---- Phase 1: download the missing segments (bounded parallel) --------
+      if (missing.isNotEmpty) {
+        _progress.emit(ZkasScanProgress('Downloading', 0, missing.length));
+        final queue = List<int>.from(missing);
+        var fetched = 0;
+        Future<void> dl() async {
+          while (queue.isNotEmpty) {
+            final si = queue.removeLast(); // sync — no interleave with peers
+            final s = segs[si];
+            final index = (s['index'] as num).toInt();
+            final want = (s['sha256'] as String).toLowerCase();
             final resp = await http
-                .get(Uri.parse('$chainFilesBase/$file'))
+                .get(Uri.parse('$chainFilesBase/${s['file']}'))
                 .timeout(const Duration(seconds: 90));
             if (resp.statusCode != 200) {
               throw StateError('segment $index HTTP ${resp.statusCode}');
             }
-            final fetched = resp.bodyBytes;
-            if (_sha256hex(fetched) != want) {
+            final bytes = resp.bodyBytes;
+            if (_sha256hex(bytes) != want) {
               throw StateError('segment $index failed its manifest hash');
             }
-            bytes = fetched;
-            if (dir != null) await _writeSegment(dir, want, fetched);
+            if (dir != null) {
+              await _writeSegment(dir, want, bytes);
+            } else {
+              mem[si] = bytes;
+            }
+            // Single-threaded isolate: ++fetched and emit are atomic w.r.t. peers.
+            _progress.emit(
+                ZkasScanProgress('Downloading', ++fetched, missing.length));
           }
-          loaded[i] = ZkasSegment(index, bytes);
         }
+
+        await Future.wait([for (var k = 0; k < _fetchConcurrency; k++) dl()]);
       }
 
-      await Future.wait(
-          [for (var k = 0; k < _fetchConcurrency; k++) worker()]);
-      final segList = [for (final s in loaded) s!]; // manifest order preserved
-
-      // Trial-decrypt on a background isolate so the UI never blocks.
-      final sompi = await Isolate.run(
-          () => _scanInIsolate((Uint8List.fromList(seed), segList)));
+      // ---- Phase 2: stream-scan in manifest order (bounded memory) ----------
+      // One segment crosses into the scan isolate at a time; the old path copied
+      // the ENTIRE chain into the isolate at once, which OOM-crashed long chains.
+      _progress.emit(ZkasScanProgress('Scanning', 0, segs.length));
+      final sompi = await _scanStreaming(
+        seed: Uint8List.fromList(seed),
+        total: segs.length,
+        indexOf: (i) => (segs[i]['index'] as num).toInt(),
+        bytesOf: (i) async {
+          final s = segs[i];
+          final want = (s['sha256'] as String).toLowerCase();
+          Uint8List? b = dir != null ? await _readSegment(dir, want) : mem[i];
+          if (b == null) {
+            // Self-heal: a cached file vanished between phases — refetch it.
+            final index = (s['index'] as num).toInt();
+            final resp = await http
+                .get(Uri.parse('$chainFilesBase/${s['file']}'))
+                .timeout(const Duration(seconds: 90));
+            if (resp.statusCode != 200) {
+              throw StateError('segment $index HTTP ${resp.statusCode}');
+            }
+            b = resp.bodyBytes;
+            if (_sha256hex(b) != want) {
+              throw StateError('segment $index failed its manifest hash');
+            }
+            if (dir != null) await _writeSegment(dir, want, b);
+          }
+          return b;
+        },
+        onProgress: (done) =>
+            _progress.emit(ZkasScanProgress('Scanning', done, segs.length)),
+      );
 
       _memoAddress = address;
       _memoTip = tip;
@@ -235,6 +362,67 @@ class ZkasAdapter implements ChainAdapter {
       return [
         Balance(asset: native, confirmed: '0', display: '0', error: 'Syncing…'),
       ];
+    } finally {
+      _progress.emit(null); // clear the bar on success or failure
+    }
+  }
+
+  /// Drive the scan isolate: init the scanner, stream [total] segments through
+  /// it one at a time (fetched/read lazily via [bytesOf], ingested at
+  /// [indexOf]), then read the balance. Each segment is TRANSFERRED (zero-copy)
+  /// so memory stays bounded. [onProgress] fires after each ingest.
+  Future<int> _scanStreaming({
+    required Uint8List seed,
+    required int total,
+    required int Function(int i) indexOf,
+    required Future<Uint8List> Function(int i) bytesOf,
+    required void Function(int done) onProgress,
+  }) async {
+    final fromWorker = ReceivePort();
+    final isolate = await Isolate.spawn(_zkasScanIsolate, fromWorker.sendPort);
+
+    // Turn the port into awaitable messages, in order.
+    final pending = <dynamic>[];
+    final waiters = <Completer<dynamic>>[];
+    final sub = fromWorker.listen((m) {
+      if (waiters.isNotEmpty) {
+        waiters.removeAt(0).complete(m);
+      } else {
+        pending.add(m);
+      }
+    });
+    Future<dynamic> next() {
+      if (pending.isNotEmpty) return Future.value(pending.removeAt(0));
+      final c = Completer<dynamic>();
+      waiters.add(c);
+      return c.future;
+    }
+
+    try {
+      final toWorker = await next() as SendPort;
+      toWorker.send(['init', seed]);
+      final ready = await next() as List;
+      if (ready[0] == 'error') throw StateError('${ready[1]}');
+
+      for (var i = 0; i < total; i++) {
+        final bytes = await bytesOf(i);
+        // fromList TRANSFERS ownership — `bytes` must not be reused after this
+        // (it isn't: bytesOf returns a fresh buffer each call).
+        toWorker.send(
+            ['ingest', TransferableTypedData.fromList([bytes]), indexOf(i)]);
+        final r = await next() as List;
+        if (r[0] == 'error') throw StateError('${r[1]}');
+        onProgress(i + 1);
+      }
+
+      toWorker.send(const ['finish']);
+      final b = await next() as List;
+      if (b[0] == 'error') throw StateError('${b[1]}');
+      return b[1] as int;
+    } finally {
+      await sub.cancel();
+      fromWorker.close();
+      isolate.kill(priority: Isolate.immediate);
     }
   }
 

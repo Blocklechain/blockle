@@ -152,35 +152,74 @@ class ZkasFfi {
     }
   }
 
+  // ---- streaming scan API --------------------------------------------------
+  //
+  // The scan is INCREMENTAL by design so the device never holds the whole
+  // shielded chain in memory at once (that was the OOM/crash on long chains):
+  //   newScanner → ingestSegment × N (each native buffer freed immediately)
+  //            → scannerBalance → freeScanner.
+  // The caller streams one hash-checked segment at a time into a background
+  // isolate, so peak memory is ~one segment plus the scanner's own note set —
+  // not O(chain). The viewing key is derived inside the native lib from the
+  // root; it never surfaces in Dart.
+
+  /// Create a native scanner for the wallet whose viewing key derives from
+  /// [rootSeed]. The caller MUST pair this with [freeScanner]. CPU/memory-heavy
+  /// work happens in [ingestSegment]; run the whole lifecycle on a background
+  /// isolate. Throws if the seed is rejected.
+  Pointer<Void> newScanner(Uint8List rootSeed) {
+    final rootBuf = malloc<Uint8>(rootSeed.length);
+    try {
+      rootBuf.asTypedList(rootSeed.length).setAll(0, rootSeed);
+      final handle = _scannerNewFromRoot(rootBuf, rootSeed.length);
+      if (handle == nullptr) {
+        throw StateError('ZKas scanner init failed (invalid root seed)');
+      }
+      return handle;
+    } finally {
+      malloc.free(rootBuf);
+    }
+  }
+
+  /// Feed ONE hash-checked segment (manifest order) into [handle]. The native
+  /// copy is freed the instant the native call returns, so Dart holds at most
+  /// one segment's ciphertext at a time — this is what keeps a long-chain scan
+  /// from exhausting device memory. Throws on a non-zero native rc.
+  void ingestSegment(Pointer<Void> handle, Uint8List bytes, int index) {
+    final buf = malloc<Uint8>(bytes.length);
+    try {
+      buf.asTypedList(bytes.length).setAll(0, bytes);
+      final rc = _scannerIngestSegment(handle, buf, bytes.length, index);
+      if (rc != 0) {
+        // -1 null handle, -2 decode/network/index mismatch.
+        throw StateError('ZKas segment $index rejected (rc=$rc)');
+      }
+    } finally {
+      malloc.free(buf);
+    }
+  }
+
+  /// The confirmed balance (sompi) accumulated so far by [handle].
+  int scannerBalance(Pointer<Void> handle) => _scannerBalance(handle);
+
+  /// Release a scanner created by [newScanner]. Safe to call once.
+  void freeScanner(Pointer<Void> handle) => _scannerFree(handle);
+
   /// Scan the shielded chain for the wallet whose ZKas address derives from
   /// [rootSeed], returning the confirmed balance in sompi (1 ZKAS = 1e8).
   ///
-  /// SYNCHRONOUS and CPU-heavy (trial-decrypts every note; O(chain)) — callers
-  /// run it on a background isolate. [segments] are the hash-checked segment
-  /// files in manifest order. The viewing key is derived inside the native lib
-  /// from the root; it never surfaces in Dart.
+  /// Convenience wrapper over the streaming API for callers that already hold
+  /// every segment in memory (host tests). SYNCHRONOUS and CPU-heavy
+  /// (trial-decrypts every note; O(chain)) — run it on a background isolate.
   int scanConfirmedBalanceSompi(Uint8List rootSeed, List<ZkasSegment> segments) {
-    final rootBuf = malloc<Uint8>(rootSeed.length);
-    rootBuf.asTypedList(rootSeed.length).setAll(0, rootSeed);
-    final handle = _scannerNewFromRoot(rootBuf, rootSeed.length);
-    malloc.free(rootBuf);
-    if (handle == nullptr) {
-      throw StateError('ZKas scanner init failed (invalid root seed)');
-    }
+    final handle = newScanner(rootSeed);
     try {
       for (final seg in segments) {
-        final buf = malloc<Uint8>(seg.bytes.length);
-        buf.asTypedList(seg.bytes.length).setAll(0, seg.bytes);
-        final rc = _scannerIngestSegment(handle, buf, seg.bytes.length, seg.index);
-        malloc.free(buf);
-        if (rc != 0) {
-          // -1 null handle, -2 decode/network/index mismatch.
-          throw StateError('ZKas segment ${seg.index} rejected (rc=$rc)');
-        }
+        ingestSegment(handle, seg.bytes, seg.index);
       }
-      return _scannerBalance(handle);
+      return scannerBalance(handle);
     } finally {
-      _scannerFree(handle);
+      freeScanner(handle);
     }
   }
 }
