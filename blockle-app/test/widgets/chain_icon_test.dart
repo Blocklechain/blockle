@@ -35,6 +35,8 @@ void main() {
       'avalanche',
       'hyperliquid',
       'block',
+      'kaspa',
+      'zkas',
     ]) {
       expect(kChainLogos[id], isNotNull, reason: '$id must have a brand mark');
       expect(kChainLogos[id]!.svg, contains('<circle'),
@@ -48,6 +50,8 @@ void main() {
     expect(canonChain('xlm', null), 'stellar');
     expect(canonChain('matic', null), 'polygon');
     expect(canonChain('bsc', null), 'bnb');
+    expect(canonChain('kas', null), 'kaspa');
+    expect(canonChain('zkas', null), 'zkas'); // canonical already
     expect(canonChain('some-custom-net', null), 'some-custom-net');
   });
 
