@@ -51,10 +51,20 @@ class _AccountsScreenState extends State<AccountsScreen> {
   final PriceService _priceSvc = PriceService(serverBase: 'https://blockle.org');
   final Map<String, double> _usd = {};
 
+  // Quick asset search (matches chain name or ticker).
+  final TextEditingController _search = TextEditingController();
+  String _query = '';
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadAll());
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
   }
 
   Future<void> _loadAll() async {
@@ -89,10 +99,21 @@ class _AccountsScreenState extends State<AccountsScreen> {
   @override
   Widget build(BuildContext context) {
     final c = context.watch<MultichainController>();
-    final chains = [
+    final q = _query.trim().toLowerCase();
+    final visible = [
       for (final chain in c.displayChains())
         if (chain == 'block' || c.vaultUnlocked) chain,
     ];
+    final chains = q.isEmpty
+        ? visible
+        : [
+            for (final chain in visible)
+              if (c.chainLabel(chain).toLowerCase().contains(q) ||
+                  c.chainTicker(chain).toLowerCase().contains(q))
+                chain,
+          ];
+    // Show the search box once there's enough to scroll through.
+    final showSearch = visible.length > 6;
     return BkScaffold.slivers(
       title: 'Accounts',
       subtitle: 'Every chain you hold, with its address and balance.',
@@ -114,11 +135,48 @@ class _AccountsScreenState extends State<AccountsScreen> {
               child: _vaultCard(c),
             ),
           ),
-        SliverList.separated(
-          itemCount: chains.length,
-          separatorBuilder: (_, __) => BkSpace.gapLg,
-          itemBuilder: (_, i) => _chainCard(c, chains[i]),
-        ),
+        if (showSearch)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: BkSpace.lg),
+              child: BkField(
+                label: 'Search assets',
+                hintText: 'Search by name or ticker — e.g. ZKas, SOL',
+                icon: Icons.search_rounded,
+                controller: _search,
+                textInputAction: TextInputAction.search,
+                trailing: _query.isEmpty
+                    ? null
+                    : BkIconButton(
+                        icon: Icons.close_rounded,
+                        tooltip: 'Clear search',
+                        color: Bk.textSecondary,
+                        onPressed: () {
+                          _search.clear();
+                          setState(() => _query = '');
+                        },
+                      ),
+                onChanged: (v) => setState(() => _query = v),
+              ),
+            ),
+          ),
+        if (chains.isEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: BkSpace.xl),
+              child: Text(
+                'No asset matches “${_query.trim()}”.',
+                style: BkType.bodySm,
+                textAlign: TextAlign.center,
+              ),
+            ),
+          )
+        else
+          SliverList.separated(
+            itemCount: chains.length,
+            separatorBuilder: (_, __) => BkSpace.gapLg,
+            itemBuilder: (_, i) => _chainCard(c, chains[i]),
+          ),
         const SliverToBoxAdapter(child: BkSpace.gapXl),
       ],
     );
@@ -290,7 +348,10 @@ class _AccountsScreenState extends State<AccountsScreen> {
           ),
           BkSpace.gapMd,
           if (addr.isEmpty)
-            const Text('Address unavailable — unlock the wallet to see it.',
+            Text(
+                c.vaultUnlocked
+                    ? 'Address unavailable — tap refresh to try again.'
+                    : 'Unlock the wallet to see this address.',
                 style: BkType.bodySm)
           else
             BkPressable(
@@ -528,13 +589,13 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
   }
 
-  /// BLOCK is not on MoonPay, and with Blockle Liquidity retired there is no
-  /// in-app swap for it either. Say so plainly rather than offer a route that
-  /// no longer exists — this notice used to point at the treasury swap, which
-  /// would now send someone to a page that is gone, or to an empty pool.
+  /// BLOCK is not on MoonPay (no card purchase), but Blockle Liquidity is back,
+  /// so there IS an in-app swap: convert BLOCK to/from the MoonPay coins on the
+  /// Liquidity page. You can also mine it or receive it.
   Widget _blockBuyNote() => const BkNotice(
-        message: 'BLOCK cannot be bought with a card, and there is no in-app '
-            'swap for it. You can mine it, or receive it from someone who has.',
+        message: 'BLOCK can’t be bought with a card, but you can swap it in-app '
+            '— convert BLOCK to or from other coins on the Liquidity page. You '
+            'can also mine it or receive it from someone.',
         icon: Icons.info_outline_rounded,
       );
 

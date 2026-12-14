@@ -8,6 +8,7 @@ import '../ui/tokens.dart';
 import 'wallet_tab.dart';
 import 'accounts_screen.dart';
 import 'bots_screen.dart';
+import 'liquidity_screen.dart';
 import 'browser_tab.dart';
 import 'settings.dart';
 import 'wallet/wallet_screen.dart';
@@ -51,6 +52,7 @@ class HomeScreen extends StatelessWidget {
     WalletScreen(), // 5  (Portfolio)
     BlockshotScreen(), // 6  (Blockshot — launch + trade BLOCK-20s)
     AlienChatScreen(), // 7  (Blockle Alien chat — on-device/hosted AI)
+    LiquidityScreen(), // 8  (Blockle Liquidity — swap BLOCK vs the treasury pools)
   ];
 
   static const _dests = <_Dest>[
@@ -70,6 +72,8 @@ class HomeScreen extends StatelessWidget {
         'Launch and trade BLOCK-20 tokens'),
     _Dest(Icons.auto_awesome_outlined, Icons.auto_awesome, 'Alien',
         'Ask the in-app AI about anything here'),
+    _Dest(Icons.water_drop_outlined, Icons.water_drop, 'Liquidity',
+        'Swap BLOCK against the treasury pools'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
@@ -82,7 +86,7 @@ class HomeScreen extends StatelessWidget {
   /// was 7 or 8 had to move with them; getting that wrong is how a menu entry
   /// silently opens the wrong page, or an out-of-range index crashes the app.
   static const _groups = <_Group>[
-    _Group('Your money', [0, 5]),
+    _Group('Your money', [0, 5, 8]),
     _Group('Trade & build', [2, 6, 7]),
     _Group('Explore', [3, 1]),
     _Group('This app', [4]),
