@@ -63,6 +63,10 @@ const Map<String, ChainBrand> kChainBrands = {
   'dingocoin': ChainBrand(Color(0xFFB05C2E), 'D'),
   'meowcoin': ChainBrand(Color(0xFF7A3E9D), 'M'),
   'perbug': ChainBrand(Color(0xFF5A4AE3), 'P'),
+  // Kaspa — its brand teal. ZKas is shielded Kaspa, so it sits in the same
+  // family but a shade deeper to stay distinct from KAS at a glance.
+  'kaspa': ChainBrand(Color(0xFF70C7BA), 'K', fg: Color(0xFF06312C)),
+  'zkas': ChainBrand(Color(0xFF0E7C6B), 'Z'),
 };
 
 /// The brand-color for [chainId], or null for an unknown / custom network.
@@ -174,6 +178,23 @@ const String _mBnb =
 const String _mHype =
     '<path d="M8.5 7v10M15.5 7v10" fill="none" stroke="#06312c" stroke-width="1.8" stroke-linecap="round"/>'
     '<path d="M8.5 12.2c2-2.4 5-2.4 7 0" fill="none" stroke="#06312c" stroke-width="1.8" stroke-linecap="round"/>';
+// Kaspa — a blockDAG cluster: rounded "block" nodes in a loose rotational
+// spiral around a center block, Kaspa's identity. Drawn in dark teal for
+// contrast on the light-teal disc (same choice as the Hyperliquid mark above).
+// ORIGINAL geometric drawing, not a copy of Kaspa's logo artwork.
+const String _mKaspa =
+    '<rect x="10.6" y="10.6" width="2.9" height="2.9" rx="0.8" fill="#06312c"/>'
+    '<rect x="10.7" y="5.7" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>'
+    '<rect x="14.9" y="8.7" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>'
+    '<rect x="14.3" y="13.8" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>'
+    '<rect x="6.5" y="13.1" width="2.6" height="2.6" rx="0.7" fill="#06312c"/>';
+// ZKas — shielded Kaspa (Orchard/Halo 2). A protective SHIELD enclosing a single
+// block node: "a shielded block(DAG)". Ties it to Kaspa while reading as privacy.
+// ORIGINAL drawing.
+const String _mZkas =
+    '<path d="M12 5.4l5 1.8v4.1c0 3.6-2.3 5.7-5 6.7-2.7-1-5-3.1-5-6.7V7.2z" '
+    'fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>'
+    '<rect x="10.3" y="9.9" width="3.4" height="3.4" rx="0.9" fill="#ffffff"/>';
 // The Blockle mark (native BLOCK + every BLOCK-20 token).
 const String _mBlock =
     '<path d="M12 5.2l6.5 3.65v7.3L12 19.8l-6.5-3.65v-7.3z" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/>'
@@ -192,6 +213,8 @@ final Map<String, BrandMark> kChainLogos = {
   'dingocoin': BrandMark('brand:dingocoin', _disc('#b05c2e', _mDingo)),
   'meowcoin': BrandMark('brand:meowcoin', _disc('#7a3e9d', _mMewc)),
   'perbug': BrandMark('brand:perbug', _disc('#5a4ae3', _mPerbug)),
+  'kaspa': BrandMark('brand:kaspa', _disc('#70c7ba', _mKaspa)),
+  'zkas': BrandMark('brand:zkas', _disc('#0e7c6b', _mZkas)),
   'solana': BrandMark('brand:solana', _disc('#9945ff', _mSol)),
   'tron': BrandMark('brand:tron', _disc('#ef0027', _mTron)),
   'ton': BrandMark('brand:ton', _disc('#0098ea', _mTon)),
@@ -283,6 +306,8 @@ String canonChain(String chainId, String? symbol) {
     'neox': 'neoxa',
     'dingo': 'dingocoin',
     'mewc': 'meowcoin',
+    'kas': 'kaspa',
+    // ZKAS is both the chain id and the ticker, like PERBUG below — no alias.
     // PERBUG is both the chain id and the ticker, so no alias is needed — it
     // is listed here only so the next reader does not go looking for one.
   };
