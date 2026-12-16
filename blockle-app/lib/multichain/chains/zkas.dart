@@ -36,6 +36,8 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:pointycastle/digests/sha256.dart';
@@ -85,6 +87,45 @@ class _ZkasProgressBus {
 
 final _ZkasProgressBus _progress = _ZkasProgressBus();
 
+/// Thrown when a persisted checkpoint cannot be restored (format changed across
+/// an app update, or the blob is corrupt). The caller catches it and rescans the
+/// whole chain — a resume is never allowed to degrade into a wrong balance.
+class _RestoreFailed implements Exception {
+  const _RestoreFailed();
+}
+
+/// Thrown when a wallet "birthday" frontier can't seed the scanner (the manifest
+/// frontier was inconsistent). The caller catches it and scans from genesis — a
+/// birthday is an optimisation and is never allowed to degrade into a wrong
+/// balance by starting at the wrong position.
+class _BirthdayFailed implements Exception {
+  const _BirthdayFailed();
+}
+
+/// A note-commitment tree frontier at a segment boundary, taken from the signed
+/// manifest's `to` field. Seeds a scanner at a wallet birthday so the history
+/// before it is never downloaded, decrypted, or hashed. [leaf] is null only for
+/// the empty tree ([size] 0 = genesis, i.e. no birthday).
+class ZkasFrontier {
+  const ZkasFrontier(
+      {required this.size, required this.leaf, required this.ommers});
+  final int size;
+  final Uint8List? leaf;
+  final List<Uint8List> ommers;
+}
+
+/// Outcome of a background watch-only sync: the balance before and after, so the
+/// background task can fire a local notification only when it actually changed.
+class ZkasBackgroundResult {
+  const ZkasBackgroundResult(
+      {required this.address, required this.before, required this.after});
+  final String address;
+  final int? before;
+  final int after;
+
+  bool get changed => before == null || before != after;
+}
+
 // ---- streaming scan isolate -------------------------------------------------
 //
 // A long-lived worker isolate owns the native scanner for one scan. Segments
@@ -94,11 +135,24 @@ final _ZkasProgressBus _progress = _ZkasProgressBus();
 // "load every segment into a list, then copy the whole list into the scan
 // isolate" path that OOM-crashed the app on a long chain.
 //
+// RESUME: instead of re-ingesting the whole chain from segment 0 every refresh
+// (the old path — it re-trial-decrypted every historical note), the worker can
+// RESTORE a persisted checkpoint and ingest only the new segments. It can also
+// SNAPSHOT its state mid-scan (after the complete segments, before the growing
+// tail) so the next refresh resumes from there. The snapshot NEVER includes the
+// last (growing) segment, so a re-cut tail can't double-count.
+//
 // Wire protocol (List-tagged messages, all sendable):
-//   worker → main : SendPort (first), ['ready'] | ['ingested'] | ['balance', n]
-//                   | ['error', msg]
-//   main → worker : ['init', Uint8List seed] | ['ingest', TransferableTypedData,
-//                   int index] | ['finish']
+//   worker → main : SendPort (first), ['ready'] | ['ingested']
+//                   | ['snapshot', TransferableTypedData cp, int treeSize, Uint8List? leaf]
+//                   | ['balance', n] | ['error', msg]
+//   main → worker : ['init', Uint8List cred, bool isFvk]
+//                   | ['restore', Uint8List cred, TransferableTypedData cp, bool isFvk]
+//                   | ['ingest', TransferableTypedData, int index]
+//                   | ['snapshot'] | ['finish']
+//
+// `cred` is the wallet ROOT seed (isFvk=false, foreground — can scan + later
+// spend) or the 96-byte FULL VIEWING KEY (isFvk=true, background — watch-only).
 void _zkasScanIsolate(SendPort toMain) {
   final fromMain = ReceivePort();
   toMain.send(fromMain.sendPort);
@@ -110,13 +164,62 @@ void _zkasScanIsolate(SendPort toMain) {
       switch (m[0] as String) {
         case 'init':
           ffi = ZkasFfi.instance;
-          handle = ffi!.newScanner(m[1] as Uint8List);
-          toMain.send(const ['ready']);
+          final cred = m[1] as Uint8List;
+          final isFvk = m[2] as bool;
+          final h = isFvk ? ffi!.newScannerFromFvk(cred) : ffi!.newScanner(cred);
+          if (h == null) {
+            toMain.send(const ['error', 'scanner init failed']);
+            fromMain.close();
+          } else {
+            handle = h;
+            toMain.send(const ['ready']);
+          }
+        case 'init_frontier':
+          // Start at a wallet BIRTHDAY: seed the note-commitment tree from the
+          // signed manifest frontier so the device skips all history before it.
+          ffi = ZkasFfi.instance;
+          final cred = m[1] as Uint8List;
+          final isFvk = m[2] as bool;
+          final size = m[3] as int;
+          final leaf = m[4] as Uint8List?;
+          final ommers = (m[5] as List).cast<Uint8List>();
+          final h = isFvk
+              ? ffi!.newScannerFromFvkFrontier(cred, size, leaf, ommers)
+              : ffi!.newScannerFromRootFrontier(cred, size, leaf, ommers);
+          if (h == null) {
+            // Inconsistent birthday frontier — tell main to fall back to a full
+            // genesis scan rather than ever trust a wrong start / balance.
+            toMain.send(const ['birthday_failed']);
+          } else {
+            handle = h;
+            toMain.send(const ['ready']);
+          }
+        case 'restore':
+          ffi = ZkasFfi.instance;
+          final cp = (m[2] as TransferableTypedData).materialize().asUint8List();
+          final isFvk = m[3] as bool;
+          final h = isFvk
+              ? ffi!.newScannerFromFvkCheckpoint(m[1] as Uint8List, cp)
+              : ffi!.newScannerFromCheckpoint(m[1] as Uint8List, cp);
+          if (h == null) {
+            // Incompatible/corrupt blob — tell main so it falls back to a full
+            // rescan. Not an error: a wrong balance is the only thing we refuse.
+            toMain.send(const ['restore_failed']);
+          } else {
+            handle = h;
+            toMain.send(const ['ready']);
+          }
         case 'ingest':
           final bytes =
               (m[1] as TransferableTypedData).materialize().asUint8List();
           ffi!.ingestSegment(handle!, bytes, m[2] as int);
           toMain.send(const ['ingested']);
+        case 'snapshot':
+          final cp = ffi!.checkpointScanner(handle!);
+          final ts = ffi!.scannerTreeSize(handle!);
+          final leaf = ffi!.scannerFrontierLeaf(handle!);
+          toMain.send(
+              ['snapshot', TransferableTypedData.fromList([cp]), ts, leaf]);
         case 'finish':
           final bal = ffi!.scannerBalance(handle!);
           ffi!.freeScanner(handle!);
@@ -185,8 +288,9 @@ class ZkasAdapter implements ChainAdapter {
   final Future<Directory?> Function()? _cacheRootOverride;
 
   /// Max concurrent segment downloads. Bounded so a long chain doesn't open
-  /// hundreds of sockets at once.
-  static const int _fetchConcurrency = 4;
+  /// hundreds of sockets at once, but high enough to saturate a phone's link on
+  /// the multi-GB first sync (each segment is several MB).
+  static const int _fetchConcurrency = 8;
 
   // Held to derive the viewing key for scanning and (Phase 4) spend proving.
   RootSecret? _root;
@@ -199,6 +303,19 @@ class ZkasAdapter implements ChainAdapter {
   String? _memoTip;
   int? _memoSompi;
   bool _memoLoaded = false;
+
+  // Resume state. The scanner's serialized checkpoint (on disk as `scan.cp`)
+  // captures every segment up to and INCLUDING [_cpUptoIndex] — never the
+  // growing tail. [_cpTreeSize]/[_cpLeaf] are that boundary's note-commitment
+  // frontier; we re-check them against the current manifest before resuming, so
+  // a reorg or a rebuilt manifest can never resume onto a mismatched history.
+  int _cpUptoIndex = -1;
+  int? _cpTreeSize;
+  String? _cpLeaf;
+
+  // Conditional-GET validator for the manifest, so an unchanged chain costs a
+  // 304 with no body instead of re-downloading the whole manifest.
+  String? _manifestEtag;
 
   Directory? _cacheDir;
 
@@ -246,111 +363,14 @@ class ZkasAdapter implements ChainAdapter {
       return [_unavailable('Unlock a mnemonic wallet to scan ZKas')];
     }
     await _loadMemo();
+    final seedBytes = Uint8List.fromList(seed);
+    // Persist the WATCH-ONLY viewing key (derived from the root) so a background
+    // task can refresh this balance while the device is locked, without the
+    // spending seed. Best-effort, fail-soft, and off the scan's critical path.
+    unawaited(_persistFvk(address, seedBytes));
     try {
-      final mfResp = await http
-          .get(Uri.parse('$chainFilesBase/manifest-v2.json'))
-          .timeout(const Duration(seconds: 20));
-      if (mfResp.statusCode != 200) {
-        throw StateError('manifest HTTP ${mfResp.statusCode}');
-      }
-      final mf = jsonDecode(mfResp.body) as Map<String, dynamic>;
-      final segs = (mf['segments'] as List).cast<Map<String, dynamic>>();
-      final tip = segs.isEmpty ? '' : segs.last['file'] as String;
-
-      // Serve a memoized result if nothing changed. After _loadMemo this also
-      // fires on the FIRST call of a fresh launch, so an unchanged chain tip
-      // costs a single manifest GET instead of a full re-download + re-scan.
-      if (_memoAddress == address && _memoTip == tip && _memoSompi != null) {
-        return [_confirmed(_memoSompi!)];
-      }
-
-      final dir = await _cacheDirectory();
-
-      // Which segments must be fetched (sha256 not already on disk). Only these
-      // touch the network; everything else is served from the cache.
-      final cached = dir == null ? <String>{} : await _listCachedHashes(dir);
-      final missing = zkasMissingSegments(segs, cached);
-
-      // When there's no disk cache (host tests / locked-down sandbox) we must
-      // hold the freshly-fetched bytes in memory to feed the scanner.
-      final mem = <int, Uint8List>{};
-
-      // ---- Phase 1: download the missing segments (bounded parallel) --------
-      if (missing.isNotEmpty) {
-        _progress.emit(ZkasScanProgress('Downloading', 0, missing.length));
-        final queue = List<int>.from(missing);
-        var fetched = 0;
-        Future<void> dl() async {
-          while (queue.isNotEmpty) {
-            final si = queue.removeLast(); // sync — no interleave with peers
-            final s = segs[si];
-            final index = (s['index'] as num).toInt();
-            final want = (s['sha256'] as String).toLowerCase();
-            final resp = await http
-                .get(Uri.parse('$chainFilesBase/${s['file']}'))
-                .timeout(const Duration(seconds: 90));
-            if (resp.statusCode != 200) {
-              throw StateError('segment $index HTTP ${resp.statusCode}');
-            }
-            final bytes = resp.bodyBytes;
-            if (_sha256hex(bytes) != want) {
-              throw StateError('segment $index failed its manifest hash');
-            }
-            if (dir != null) {
-              await _writeSegment(dir, want, bytes);
-            } else {
-              mem[si] = bytes;
-            }
-            // Single-threaded isolate: ++fetched and emit are atomic w.r.t. peers.
-            _progress.emit(
-                ZkasScanProgress('Downloading', ++fetched, missing.length));
-          }
-        }
-
-        await Future.wait([for (var k = 0; k < _fetchConcurrency; k++) dl()]);
-      }
-
-      // ---- Phase 2: stream-scan in manifest order (bounded memory) ----------
-      // One segment crosses into the scan isolate at a time; the old path copied
-      // the ENTIRE chain into the isolate at once, which OOM-crashed long chains.
-      _progress.emit(ZkasScanProgress('Scanning', 0, segs.length));
-      final sompi = await _scanStreaming(
-        seed: Uint8List.fromList(seed),
-        total: segs.length,
-        indexOf: (i) => (segs[i]['index'] as num).toInt(),
-        bytesOf: (i) async {
-          final s = segs[i];
-          final want = (s['sha256'] as String).toLowerCase();
-          Uint8List? b = dir != null ? await _readSegment(dir, want) : mem[i];
-          if (b == null) {
-            // Self-heal: a cached file vanished between phases — refetch it.
-            final index = (s['index'] as num).toInt();
-            final resp = await http
-                .get(Uri.parse('$chainFilesBase/${s['file']}'))
-                .timeout(const Duration(seconds: 90));
-            if (resp.statusCode != 200) {
-              throw StateError('segment $index HTTP ${resp.statusCode}');
-            }
-            b = resp.bodyBytes;
-            if (_sha256hex(b) != want) {
-              throw StateError('segment $index failed its manifest hash');
-            }
-            if (dir != null) await _writeSegment(dir, want, b);
-          }
-          return b;
-        },
-        onProgress: (done) =>
-            _progress.emit(ZkasScanProgress('Scanning', done, segs.length)),
-      );
-
-      _memoAddress = address;
-      _memoTip = tip;
-      _memoSompi = sompi;
-      await _saveMemo();
-      if (dir != null) {
-        await _pruneSegments(
-            dir, {for (final s in segs) (s['sha256'] as String).toLowerCase()});
-      }
+      final sompi =
+          await _scanToBalance(address: address, cred: seedBytes, isFvk: false);
       return [_confirmed(sompi)];
     } catch (_) {
       // Never surface a wrong number or throw into the UI. Show the last known
@@ -367,16 +387,290 @@ class ZkasAdapter implements ChainAdapter {
     }
   }
 
-  /// Drive the scan isolate: init the scanner, stream [total] segments through
-  /// it one at a time (fetched/read lazily via [bytesOf], ingested at
-  /// [indexOf]), then read the balance. Each segment is TRANSFERRED (zero-copy)
-  /// so memory stays bounded. [onProgress] fires after each ingest.
-  Future<int> _scanStreaming({
-    required Uint8List seed,
-    required int total,
-    required int Function(int i) indexOf,
+  /// The core scan→balance flow, shared by the foreground (seed) and background
+  /// (watch-only FVK) paths. [cred] is the root seed when [isFvk] is false, else
+  /// the 96-byte full viewing key. Returns the confirmed balance in sompi and
+  /// updates the persisted memo/checkpoint. Throws on a hard failure (the caller
+  /// falls back to the last-known balance).
+  Future<int> _scanToBalance({
+    required String address,
+    required Uint8List cred,
+    required bool isFvk,
+  }) async {
+    final dir = await _cacheDirectory();
+    final mf = await _fetchManifest(dir);
+    final segs = (mf['segments'] as List).cast<Map<String, dynamic>>();
+    final tip = segs.isEmpty ? '' : segs.last['file'] as String;
+
+    // Serve a memoized result if nothing changed. After _loadMemo this also
+    // fires on the FIRST call of a fresh launch, so an unchanged chain tip costs
+    // a single (conditional) manifest GET instead of any scan.
+    if (_memoAddress == address && _memoTip == tip && _memoSompi != null) {
+      return _memoSompi!;
+    }
+
+    // In-memory segment fallback when there's no disk cache (host tests).
+    final mem = <int, Uint8List>{};
+
+    // ---- resume decision ----------------------------------------------------
+    // Resume from the persisted checkpoint iff it is for THIS wallet AND the
+    // current manifest still agrees with the frontier it captured (nothing at or
+    // before the checkpoint boundary was reorged / rebuilt). The checkpoint file
+    // is SELF-DESCRIBING — its boundary identity (address, index, frontier) is
+    // written in the same atomic file as the blob — so a crash can never leave
+    // the blob and its boundary out of sync. That is what lets us snapshot often
+    // and resume EXACTLY where a kill left off. Otherwise: full rescan.
+    Uint8List? restoreCp;
+    var startIdx = 0;
+    if (dir != null) {
+      final cpFile = File('${dir.path}/scan.cp');
+      if (await cpFile.exists()) {
+        final cp = _decodeCheckpointFile(await cpFile.readAsBytes());
+        final to = (cp != null && cp.uptoIndex >= 0 && cp.uptoIndex < segs.length)
+            ? segs[cp.uptoIndex]['to'] as Map<String, dynamic>?
+            : null;
+        final usable = cp != null &&
+            cp.address == address &&
+            to != null &&
+            (to['size'] as num).toInt() == cp.treeSize &&
+            (to['leaf'] as String).toLowerCase() == cp.leaf;
+        if (usable) {
+          restoreCp = cp.blob;
+          startIdx = cp.uptoIndex + 1;
+          _cpUptoIndex = cp.uptoIndex;
+          _cpTreeSize = cp.treeSize;
+          _cpLeaf = cp.leaf;
+        } else {
+          // Stale (reorg / rebuilt manifest) or a different wallet — the blob is
+          // unusable; drop it so a fresh checkpoint is written during this scan.
+          try {
+            await cpFile.delete();
+          } catch (_) {}
+        }
+      }
+    }
+    if (restoreCp == null) _clearCheckpointMemo();
+
+    // ---- birthday (fast-sync start) -----------------------------------------
+    // With no usable checkpoint, start at the wallet's birthday frontier (if one
+    // is stored) so the device skips ALL history before it — the single biggest
+    // sync cost on this ~2.5 GB / ~22 M-output chain. The birthday is persisted as
+    // a DAA score; find the last COMPLETE segment whose signed end-frontier is at
+    // or before it and seed there, scanning only birthday→tip. The balance is
+    // identical to a full genesis scan (engine-guaranteed): the seeded frontier
+    // supplies every left sibling a later witness needs.
+    ZkasFrontier? birthday;
+    if (restoreCp == null) {
+      final bDaa = await _readBirthdayDaa(address);
+      if (bDaa != null && bDaa > 0) {
+        var startSeg = -1;
+        for (var i = 0; i < segs.length - 1; i++) {
+          // never the growing tail
+          final toDaa = ((segs[i]['to'] as Map)['daa'] as num).toInt();
+          if (toDaa <= bDaa) {
+            startSeg = i;
+          } else {
+            break;
+          }
+        }
+        if (startSeg >= 0) {
+          final to = segs[startSeg]['to'] as Map<String, dynamic>;
+          birthday = ZkasFrontier(
+            size: (to['size'] as num).toInt(),
+            leaf: _hexToBytes(to['leaf'] as String),
+            ommers: ((to['ommers'] as List).cast<String>())
+                .map(_hexToBytes)
+                .toList(),
+          );
+          startIdx = startSeg + 1;
+        }
+      }
+    }
+
+    // One scan pass over [from .. last]. Snapshots the scanner at a ~1% cadence
+    // (and always after the last COMPLETE segment) — always BEFORE the growing
+    // tail, so the tail is never folded into a checkpoint (a re-cut tail can't
+    // double-count on resume). Progress is reported over the WHOLE chain, so a
+    // resumed scan shows the percent it left off at instead of restarting at 0%.
+    Future<int> scan(int from, Uint8List? cp, ZkasFrontier? bday) async {
+      final positions = [for (var i = from; i < segs.length; i++) i];
+      final lastCompleteIdx = segs.length - 2;
+      final snapshotAt = lastCompleteIdx >= from ? lastCompleteIdx : -1;
+      // PIPELINE: prefetch segments into the cache (bounded parallel) WHILE the
+      // scanner decrypts, so the multi-GB download overlaps CPU instead of
+      // blocking it. bytesOf() reads the cache and self-heals (re-fetches) any
+      // segment the prefetch hasn't reached yet, so a swallowed prefetch failure
+      // resurfaces exactly where that segment is actually needed.
+      final prefetch =
+          _downloadMissing(segs, positions, dir, mem).catchError((Object _) {});
+      _progress.emit(ZkasScanProgress('Scanning', from, segs.length));
+      try {
+        return await _runScan(
+          cred: cred,
+          isFvk: isFvk,
+          restoreCp: cp,
+          birthday: bday,
+          positions: positions,
+          snapshotAt: snapshotAt,
+          segIndexOf: (i) => (segs[i]['index'] as num).toInt(),
+          bytesOf: (i) => _segBytes(segs, i, dir, mem),
+          onIngest: (done) => _progress
+              .emit(ZkasScanProgress('Scanning', from + done, segs.length)),
+          onSnapshot: (uptoIndex, cpBytes, treeSize, leaf) => _persistCheckpoint(
+              dir, address, segs, uptoIndex, cpBytes, treeSize, leaf),
+        );
+      } finally {
+        await prefetch; // let the prefetcher settle before the pass returns
+      }
+    }
+
+    int sompi;
+    try {
+      sompi = await scan(startIdx, restoreCp, birthday);
+    } on _RestoreFailed {
+      // Checkpoint unusable (format changed across an app update, or corrupt).
+      // Discard it and rescan the whole chain — never serve a partial balance.
+      mem.clear();
+      _clearCheckpointMemo();
+      sompi = await scan(0, null, null);
+    } on _BirthdayFailed {
+      // The birthday frontier didn't seed (inconsistent manifest frontier).
+      // Scan from genesis — correct, just slower — never a wrong balance.
+      mem.clear();
+      _clearCheckpointMemo();
+      sompi = await scan(0, null, null);
+    }
+
+    _memoAddress = address;
+    _memoTip = tip;
+    _memoSompi = sompi;
+    await _saveMemo();
+    if (dir != null) {
+      await _pruneSegments(
+          dir, {for (final s in segs) (s['sha256'] as String).toLowerCase()});
+    }
+    return sompi;
+  }
+
+  /// WATCH-ONLY background refresh: resume-scan the shielded balance using the
+  /// stored full viewing key (no spending seed), for a background task running
+  /// while the app is backgrounded/locked. Returns the new balance in sompi, or
+  /// null when it can't run yet (never scanned in the foreground, so no memo /
+  /// no stored FVK). Fail-soft — never throws.
+  Future<int?> syncWatchOnly() async {
+    await _loadMemo();
+    final address = _memoAddress;
+    if (address == null) return null;
+    final fvk = await _readFvk(address);
+    if (fvk == null) return null;
+    try {
+      return await _scanToBalance(address: address, cred: fvk, isFvk: true);
+    } catch (_) {
+      return _memoSompi; // keep the last known balance on any failure
+    } finally {
+      _progress.emit(null);
+    }
+  }
+
+  /// Entry point for the background task: refresh the persisted ZKas balance
+  /// watch-only and report what changed, so the task can notify on a change.
+  /// Null when there's nothing to sync (no foreground scan has happened yet).
+  static Future<ZkasBackgroundResult?> backgroundSync() async {
+    final a = ZkasAdapter();
+    await a._loadMemo();
+    final address = a._memoAddress;
+    if (address == null) return null;
+    final before = a._memoSompi;
+    final after = await a.syncWatchOnly();
+    if (after == null) return null;
+    return ZkasBackgroundResult(address: address, before: before, after: after);
+  }
+
+  /// Download the segments at [positions] whose ciphertext isn't already cached
+  /// (bounded parallel). Writes to disk when [dir] is available, else into [mem].
+  Future<void> _downloadMissing(List<Map<String, dynamic>> segs,
+      List<int> positions, Directory? dir, Map<int, Uint8List> mem) async {
+    final cached = dir == null ? <String>{} : await _listCachedHashes(dir);
+    final need = [
+      for (final i in positions)
+        if (!cached.contains((segs[i]['sha256'] as String).toLowerCase())) i
+    ];
+    if (need.isEmpty) return;
+    // No progress emitted here: the caller runs this prefetch concurrently with
+    // the scan, and the single 'Scanning' bar (segments decrypted / whole chain)
+    // is the sync signal. Download order is ascending so the scan cursor, which
+    // consumes in ascending order, finds each segment already cached.
+    final queue = List<int>.from(need.reversed); // removeLast() pops ascending
+    Future<void> dl() async {
+      while (queue.isNotEmpty) {
+        final si = queue.removeLast(); // ascending — just ahead of the scan
+        final s = segs[si];
+        final index = (s['index'] as num).toInt();
+        final want = (s['sha256'] as String).toLowerCase();
+        final resp = await http
+            .get(Uri.parse('$chainFilesBase/${s['file']}'))
+            .timeout(const Duration(seconds: 90));
+        if (resp.statusCode != 200) {
+          throw StateError('segment $index HTTP ${resp.statusCode}');
+        }
+        final bytes = resp.bodyBytes;
+        if (_sha256hex(bytes) != want) {
+          throw StateError('segment $index failed its manifest hash');
+        }
+        if (dir != null) {
+          await _writeSegment(dir, want, bytes);
+        } else {
+          mem[si] = bytes;
+        }
+      }
+    }
+
+    await Future.wait([for (var k = 0; k < _fetchConcurrency; k++) dl()]);
+  }
+
+  /// The ciphertext of segment position [i], from the disk cache or [mem],
+  /// self-healing (re-fetch) if a cached file vanished between phases.
+  Future<Uint8List> _segBytes(List<Map<String, dynamic>> segs, int i,
+      Directory? dir, Map<int, Uint8List> mem) async {
+    final s = segs[i];
+    final want = (s['sha256'] as String).toLowerCase();
+    Uint8List? b = dir != null ? await _readSegment(dir, want) : mem[i];
+    if (b == null) {
+      final index = (s['index'] as num).toInt();
+      final resp = await http
+          .get(Uri.parse('$chainFilesBase/${s['file']}'))
+          .timeout(const Duration(seconds: 90));
+      if (resp.statusCode != 200) {
+        throw StateError('segment $index HTTP ${resp.statusCode}');
+      }
+      b = resp.bodyBytes;
+      if (_sha256hex(b) != want) {
+        throw StateError('segment $index failed its manifest hash');
+      }
+      if (dir != null) await _writeSegment(dir, want, b);
+    }
+    return b;
+  }
+
+  /// Drive the scan isolate for one pass: either start fresh ([restoreCp] null)
+  /// or RESUME from a checkpoint blob, then stream [positions] through the scanner
+  /// one segment at a time (each TRANSFERRED zero-copy, so memory stays bounded).
+  /// After ingesting the segment at position [snapshotAt] — and before the tail —
+  /// it asks the worker to snapshot and hands the blob to [onSnapshot]. Finally it
+  /// reads the balance. Throws [_RestoreFailed] if the checkpoint can't be restored.
+  Future<int> _runScan({
+    required Uint8List cred,
+    required bool isFvk,
+    required Uint8List? restoreCp,
+    ZkasFrontier? birthday,
+    required List<int> positions,
+    required int snapshotAt,
+    required int Function(int i) segIndexOf,
     required Future<Uint8List> Function(int i) bytesOf,
-    required void Function(int done) onProgress,
+    required void Function(int done) onIngest,
+    required Future<void> Function(
+            int uptoIndex, Uint8List cp, int treeSize, Uint8List? leaf)
+        onSnapshot,
   }) async {
     final fromWorker = ReceivePort();
     final isolate = await Isolate.spawn(_zkasScanIsolate, fromWorker.sendPort);
@@ -400,19 +694,61 @@ class ZkasAdapter implements ChainAdapter {
 
     try {
       final toWorker = await next() as SendPort;
-      toWorker.send(['init', seed]);
+      if (restoreCp != null) {
+        toWorker.send([
+          'restore',
+          cred,
+          TransferableTypedData.fromList([restoreCp]),
+          isFvk,
+        ]);
+      } else if (birthday != null) {
+        toWorker.send([
+          'init_frontier',
+          cred,
+          isFvk,
+          birthday.size,
+          birthday.leaf,
+          birthday.ommers,
+        ]);
+      } else {
+        toWorker.send(['init', cred, isFvk]);
+      }
       final ready = await next() as List;
+      if (ready[0] == 'restore_failed') throw const _RestoreFailed();
+      if (ready[0] == 'birthday_failed') throw const _BirthdayFailed();
       if (ready[0] == 'error') throw StateError('${ready[1]}');
 
-      for (var i = 0; i < total; i++) {
+      // Snapshot every `step` complete segments (~1% of the chain, capped near
+      // 100 snapshots) AND always at the last complete segment. A snapshot only
+      // ever lands on a COMPLETE segment (i <= snapshotAt), never the growing
+      // tail — so an interrupted scan resumes from close to where it stopped.
+      final fromPos = positions.isEmpty ? 0 : positions.first;
+      final completeInPass = snapshotAt < 0 ? 0 : (snapshotAt - fromPos + 1);
+      final step = completeInPass <= 100 ? 1 : ((completeInPass + 99) ~/ 100);
+
+      var done = 0;
+      var sinceSnap = 0;
+      for (final i in positions) {
         final bytes = await bytesOf(i);
         // fromList TRANSFERS ownership — `bytes` must not be reused after this
         // (it isn't: bytesOf returns a fresh buffer each call).
         toWorker.send(
-            ['ingest', TransferableTypedData.fromList([bytes]), indexOf(i)]);
+            ['ingest', TransferableTypedData.fromList([bytes]), segIndexOf(i)]);
         final r = await next() as List;
         if (r[0] == 'error') throw StateError('${r[1]}');
-        onProgress(i + 1);
+        onIngest(++done);
+        sinceSnap++;
+
+        final isComplete = snapshotAt >= 0 && i <= snapshotAt;
+        if (isComplete && (i == snapshotAt || sinceSnap >= step)) {
+          sinceSnap = 0;
+          toWorker.send(const ['snapshot']);
+          final snap = await next() as List;
+          if (snap[0] == 'error') throw StateError('${snap[1]}');
+          final cp =
+              (snap[1] as TransferableTypedData).materialize().asUint8List();
+          await onSnapshot(i, cp, snap[2] as int, snap[3] as Uint8List?);
+        }
       }
 
       toWorker.send(const ['finish']);
@@ -460,6 +796,10 @@ class ZkasAdapter implements ChainAdapter {
       _memoAddress = j['address'] as String?;
       _memoTip = j['tip'] as String?;
       _memoSompi = (j['sompi'] as num?)?.toInt();
+      _cpUptoIndex = (j['cpUptoIndex'] as num?)?.toInt() ?? -1;
+      _cpTreeSize = (j['cpTreeSize'] as num?)?.toInt();
+      _cpLeaf = (j['cpLeaf'] as String?)?.toLowerCase();
+      _manifestEtag = j['manifestEtag'] as String?;
     } catch (_) {
       // Corrupt/partial cache: ignore and re-scan.
     }
@@ -475,10 +815,363 @@ class ZkasAdapter implements ChainAdapter {
         'address': _memoAddress,
         'tip': _memoTip,
         'sompi': _memoSompi,
+        'cpUptoIndex': _cpUptoIndex,
+        'cpTreeSize': _cpTreeSize,
+        'cpLeaf': _cpLeaf,
+        'manifestEtag': _manifestEtag,
       }));
       await tmp.rename('${d.path}/scan.json');
     } catch (_) {
       // Non-fatal: next scan simply recomputes.
+    }
+  }
+
+  // ---- resume: manifest conditional GET + checkpoint persistence ------------
+
+  /// Fetch the segment manifest, using a cached copy + ETag so an unchanged chain
+  /// costs a 304 (no body) instead of re-downloading it. The body is cached on
+  /// disk beside the segments; on 304 (or any network failure with a cached copy)
+  /// the cached body is parsed. Throws only when there is no usable manifest.
+  Future<Map<String, dynamic>> _fetchManifest(Directory? dir) async {
+    final url = Uri.parse('$chainFilesBase/manifest-v2.json');
+    final cacheFile = dir == null ? null : File('${dir.path}/manifest.json');
+    try {
+      final headers = <String, String>{};
+      if (_manifestEtag != null && cacheFile != null) {
+        headers['If-None-Match'] = _manifestEtag!;
+      }
+      final resp =
+          await http.get(url, headers: headers).timeout(const Duration(seconds: 20));
+      if (resp.statusCode == 304 && cacheFile != null && await cacheFile.exists()) {
+        return jsonDecode(await cacheFile.readAsString()) as Map<String, dynamic>;
+      }
+      if (resp.statusCode != 200) {
+        throw StateError('manifest HTTP ${resp.statusCode}');
+      }
+      final mf = jsonDecode(resp.body) as Map<String, dynamic>;
+      _manifestEtag = resp.headers['etag'];
+      if (cacheFile != null) {
+        try {
+          final tmp = File('${cacheFile.path}.tmp');
+          await tmp.writeAsString(resp.body);
+          await tmp.rename(cacheFile.path);
+        } catch (_) {}
+      }
+      return mf;
+    } catch (e) {
+      // Offline but we have a cached manifest → use it (the scan then serves the
+      // memoized balance for the cached tip). Only rethrow if there's nothing.
+      if (cacheFile != null && await cacheFile.exists()) {
+        return jsonDecode(await cacheFile.readAsString()) as Map<String, dynamic>;
+      }
+      rethrow;
+    }
+  }
+
+  // The checkpoint file is SELF-DESCRIBING so the blob and its boundary identity
+  // are always written together in one atomic temp+rename — resume trusts this
+  // file alone (scan.json carries only the last-known balance memo). Layout:
+  //   "ZCP1" | u32 headerLen (big-endian) | headerJson(utf8) | raw checkpoint blob
+  static const String _cpMagic = 'ZCP1';
+
+  Uint8List _encodeCheckpointFile(String address, int uptoIndex, int treeSize,
+      String leafHex, Uint8List blob) {
+    final header = utf8.encode(jsonEncode({
+      'address': address,
+      'uptoIndex': uptoIndex,
+      'treeSize': treeSize,
+      'leaf': leafHex,
+    }));
+    final out = BytesBuilder();
+    out.add(ascii.encode(_cpMagic));
+    final len = ByteData(4)..setUint32(0, header.length, Endian.big);
+    out.add(len.buffer.asUint8List());
+    out.add(header);
+    out.add(blob);
+    return out.toBytes();
+  }
+
+  ({String address, int uptoIndex, int treeSize, String leaf, Uint8List blob})?
+      _decodeCheckpointFile(Uint8List bytes) {
+    try {
+      if (bytes.length < 8) return null;
+      if (ascii.decode(bytes.sublist(0, 4)) != _cpMagic) return null;
+      final hlen = ByteData.sublistView(bytes, 4, 8).getUint32(0, Endian.big);
+      if (8 + hlen > bytes.length) return null;
+      final h = jsonDecode(utf8.decode(bytes.sublist(8, 8 + hlen)))
+          as Map<String, dynamic>;
+      return (
+        address: h['address'] as String,
+        uptoIndex: (h['uptoIndex'] as num).toInt(),
+        treeSize: (h['treeSize'] as num).toInt(),
+        leaf: (h['leaf'] as String).toLowerCase(),
+        blob: Uint8List.fromList(Uint8List.sublistView(bytes, 8 + hlen)),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Test-only thin wrappers over the self-describing checkpoint (de)serializer,
+  /// so a regression in the byte format — which would corrupt resume or, worse,
+  /// a balance — is caught without the native engine or a network.
+  @visibleForTesting
+  Uint8List encodeCheckpointForTest(
+          String address, int uptoIndex, int treeSize, String leafHex, Uint8List blob) =>
+      _encodeCheckpointFile(address, uptoIndex, treeSize, leafHex, blob);
+
+  @visibleForTesting
+  Map<String, Object?>? decodeCheckpointForTest(Uint8List bytes) {
+    final d = _decodeCheckpointFile(bytes);
+    return d == null
+        ? null
+        : {
+            'address': d.address,
+            'uptoIndex': d.uptoIndex,
+            'treeSize': d.treeSize,
+            'leaf': d.leaf,
+            'blob': d.blob,
+          };
+  }
+
+  /// Persist a checkpoint snapshot taken after segment position [uptoIndex].
+  /// The blob is verified against the manifest's signed frontier first; on any
+  /// mismatch (which would mean our decode disagrees with the chain) the
+  /// checkpoint is dropped rather than stored, so the next refresh rescans in
+  /// full instead of resuming onto a wrong position.
+  Future<void> _persistCheckpoint(
+      Directory? dir,
+      String address,
+      List<Map<String, dynamic>> segs,
+      int uptoIndex,
+      Uint8List cp,
+      int treeSize,
+      Uint8List? leaf) async {
+    if (dir == null || uptoIndex < 0 || uptoIndex >= segs.length) return;
+    final to = segs[uptoIndex]['to'] as Map<String, dynamic>?;
+    if (to == null) return; // no signed frontier here — can't verify, skip
+    final wantSize = (to['size'] as num).toInt();
+    final wantLeaf = (to['leaf'] as String).toLowerCase();
+    final gotLeaf = leaf == null ? null : _hex(leaf);
+    if (treeSize != wantSize || gotLeaf != wantLeaf) {
+      // Decode disagrees with the signed frontier — do not trust a resume from
+      // here. Drop any checkpoint so the next scan rebuilds from scratch.
+      _clearCheckpointMemo();
+      try {
+        await File('${dir.path}/scan.cp').delete();
+      } catch (_) {}
+      return;
+    }
+    try {
+      final file =
+          _encodeCheckpointFile(address, uptoIndex, treeSize, wantLeaf, cp);
+      final tmp = File('${dir.path}/scan.cp.tmp');
+      await tmp.writeAsBytes(file);
+      await tmp.rename('${dir.path}/scan.cp');
+      _cpUptoIndex = uptoIndex;
+      _cpTreeSize = treeSize;
+      _cpLeaf = wantLeaf;
+    } catch (_) {
+      // Non-fatal: next scan recomputes from the last good checkpoint (or full).
+    }
+  }
+
+  /// Forget the in-memory checkpoint position (the blob on disk is overwritten
+  /// or deleted by the next [_persistCheckpoint]).
+  void _clearCheckpointMemo() {
+    _cpUptoIndex = -1;
+    _cpTreeSize = null;
+    _cpLeaf = null;
+  }
+
+  static Uint8List _hexToBytes(String hex) {
+    final h = hex.length.isOdd ? '0$hex' : hex;
+    final out = Uint8List(h.length ~/ 2);
+    for (var i = 0; i < out.length; i++) {
+      out[i] = int.parse(h.substring(i * 2, i * 2 + 2), radix: 16);
+    }
+    return out;
+  }
+
+  // ---- wallet birthday (fast-sync start) -----------------------------------
+  //
+  // A "birthday" is the DAA score at/after which a wallet could first own a note.
+  // Stored per address (NOT secret — a public chain position) in zkas-birthday.json.
+  // On the next cold scan the adapter seeds the scanner at the manifest frontier
+  // of the last segment ending at/before it, skipping everything earlier. A fresh
+  // wallet's birthday is the current tip (→ near-instant first sync); a restored
+  // wallet's is the user's "funded since" date mapped to a DAA via two signed
+  // segment time-anchors. See [_scanToBalance]'s birthday block.
+
+  Future<File?> _birthdayFile() async {
+    final d = await _cacheDirectory();
+    return d == null ? null : File('${d.path}/zkas-birthday.json');
+  }
+
+  Future<Map<String, dynamic>> _readBirthdays() async {
+    try {
+      final f = await _birthdayFile();
+      if (f == null || !await f.exists()) return {};
+      return (jsonDecode(await f.readAsString()) as Map).cast<String, dynamic>();
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<int?> _readBirthdayDaa(String address) async {
+    final v = (await _readBirthdays())[address];
+    return v is num ? v.toInt() : null;
+  }
+
+  Future<void> _writeBirthdayDaa(String address, int? daa) async {
+    try {
+      final f = await _birthdayFile();
+      if (f == null) return;
+      final m = await _readBirthdays();
+      if (daa == null) {
+        m.remove(address);
+      } else {
+        m[address] = daa;
+      }
+      final tmp = File('${f.path}.tmp');
+      await tmp.writeAsString(jsonEncode(m));
+      await tmp.rename(f.path);
+    } catch (_) {
+      // Non-fatal: worst case the next scan starts from genesis.
+    }
+  }
+
+  /// Discard the persisted scan state (checkpoint + memo) so the next scan
+  /// restarts — used when the birthday changes under the wallet.
+  Future<void> _resetScanState(Directory? dir) async {
+    _clearCheckpointMemo();
+    _memoSompi = null;
+    _memoTip = null;
+    if (dir != null) {
+      for (final name in ['scan.cp', 'scan.json']) {
+        try {
+          await File('${dir.path}/$name').delete();
+        } catch (_) {}
+      }
+    }
+  }
+
+  /// Record a freshly-CREATED wallet's birthday as the current chain tip, so its
+  /// first scan skips the entire history (a new wallet cannot own anything that
+  /// existed before it). Call once, right after a new mnemonic is generated.
+  /// Fail-soft — on any error the wallet simply does a normal (full) first scan.
+  Future<void> setFreshBirthdayToTip(String address) async {
+    try {
+      final dir = await _cacheDirectory();
+      final mf = await _fetchManifest(dir);
+      final segs = (mf['segments'] as List).cast<Map<String, dynamic>>();
+      if (segs.isEmpty) return;
+      final tipDaa = ((segs.last['to'] as Map)['daa'] as num).toInt();
+      await _writeBirthdayDaa(address, tipDaa);
+    } catch (_) {}
+  }
+
+  /// Set a RESTORED wallet's birthday from the user's "funded since" [date]: map
+  /// it to a DAA via two signed segment time-anchors, biased one whole segment
+  /// EARLIER so an imprecise date can NEVER skip a real note (over-scanning is
+  /// safe and merely slower; under-scanning would under-report the balance).
+  /// Clears the scan state so the next scan restarts at the new birthday.
+  /// Fail-soft: on any uncertainty it clears the birthday (→ full scan) rather
+  /// than risk a wrong start. Returns the DAA set, or null if it fell back.
+  Future<int?> setBirthdayAtDate(String address, DateTime date) async {
+    try {
+      final dir = await _cacheDirectory();
+      final mf = await _fetchManifest(dir);
+      final segs = (mf['segments'] as List).cast<Map<String, dynamic>>();
+      final segmentDaa = (mf['segment_daa'] as num?)?.toInt() ?? 0;
+      if (segs.length < 2) {
+        await _writeBirthdayDaa(address, null);
+        return null;
+      }
+      final daa = await _daaForDate(
+          segs, dir, date.millisecondsSinceEpoch, segmentDaa);
+      await _writeBirthdayDaa(address, daa);
+      await _resetScanState(dir);
+      return daa;
+    } catch (_) {
+      await _writeBirthdayDaa(address, null);
+      return null;
+    }
+  }
+
+  /// Forget a stored birthday (→ next scan is a full genesis scan). Also resets
+  /// the scan state so the fuller scan actually runs.
+  Future<void> clearBirthday(String address) async {
+    await _writeBirthdayDaa(address, null);
+    await _resetScanState(await _cacheDirectory());
+  }
+
+  /// Map a wall-clock [whenMs] to a DAA score from two signed time-anchors
+  /// (segment 0's and the tip segment's last-block (daa, timestamp)), biased
+  /// [segmentDaa] (one segment) EARLIER. null when the date is at/under genesis
+  /// (→ no birthday, full scan) or the anchors can't be read.
+  Future<int?> _daaForDate(List<Map<String, dynamic>> segs, Directory? dir,
+      int whenMs, int segmentDaa) async {
+    final mem = <int, Uint8List>{};
+    final last = segs.length - 1;
+    final a0 = _ffi.segmentTimeAnchor(
+        await _segBytes(segs, 0, dir, mem), (segs[0]['index'] as num).toInt());
+    final aN = _ffi.segmentTimeAnchor(await _segBytes(segs, last, dir, mem),
+        (segs[last]['index'] as num).toInt());
+    if (a0 == null || aN == null || aN.tsMs <= a0.tsMs || aN.daa <= a0.daa) {
+      return null;
+    }
+    final msPerDaa = (aN.tsMs - a0.tsMs) / (aN.daa - a0.daa);
+    if (msPerDaa <= 0) return null;
+    final daa = a0.daa + ((whenMs - a0.tsMs) / msPerDaa).floor();
+    final biased = daa - segmentDaa; // one segment earlier — the safe direction
+    if (biased <= 0) return null; // at/under genesis → scan everything
+    final tipDaa = ((segs.last['to'] as Map)['daa'] as num).toInt();
+    return biased >= tipDaa ? tipDaa : biased;
+  }
+
+  // ---- watch-only viewing key for background sync ---------------------------
+  //
+  // The 96-byte FULL VIEWING KEY is stored in the OS keychain with
+  // `first_unlock` accessibility — readable by a background task after the user
+  // has unlocked the device once since boot, but never while it has not been
+  // unlocked at all. It can SEE the balance, never spend. The spending seed is
+  // never stored here. Keyed by address so a multi-wallet device keeps them
+  // separate.
+
+  /// Keychain/keystore for the watch-only FVK. `first_unlock` is what lets the
+  /// background sync read it while the screen is locked.
+  static const _fvkStore = FlutterSecureStorage(
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+  );
+
+  String _fvkKey(String address) => 'zkas_fvk:$address';
+
+  /// Derive the watch-only FVK from the root [seed] and persist it for [address]
+  /// (idempotent, fail-soft, never throws into the caller). Does nothing if it's
+  /// already stored, so the hot path doesn't re-write the keychain every refresh.
+  Future<void> _persistFvk(String address, Uint8List seed) async {
+    try {
+      final key = _fvkKey(address);
+      if (await _fvkStore.read(key: key) != null) return;
+      final fvk = _ffi.fvkFromRoot(seed);
+      await _fvkStore.write(key: key, value: base64Encode(fvk));
+    } catch (_) {
+      // Non-fatal: background sync just won't run until a later scan stores it.
+    }
+  }
+
+  /// Read the stored watch-only FVK for [address], or null if absent/unreadable
+  /// (e.g. the device has not been unlocked since boot).
+  Future<Uint8List?> _readFvk(String address) async {
+    try {
+      final v = await _fvkStore.read(key: _fvkKey(address));
+      if (v == null || v.isEmpty) return null;
+      final b = base64Decode(v);
+      return b.length == 96 ? b : null;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -543,10 +1236,11 @@ class ZkasAdapter implements ChainAdapter {
   Balance _unavailable(String why) =>
       Balance(asset: native, confirmed: '0', display: '0', error: why);
 
-  static String _sha256hex(Uint8List bytes) {
-    final d = SHA256Digest().process(bytes);
+  static String _sha256hex(Uint8List bytes) => _hex(SHA256Digest().process(bytes));
+
+  static String _hex(List<int> bytes) {
     final sb = StringBuffer();
-    for (final b in d) {
+    for (final b in bytes) {
       sb.write(b.toRadixString(16).padLeft(2, '0'));
     }
     return sb.toString();

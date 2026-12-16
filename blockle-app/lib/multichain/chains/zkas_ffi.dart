@@ -35,6 +35,52 @@ typedef _ScannerBalanceDart = int Function(Pointer<Void>);
 typedef _ScannerFreeC = Void Function(Pointer<Void>);
 typedef _ScannerFreeDart = void Function(Pointer<Void>);
 
+// Resume: restore a scanner from a persisted checkpoint blob, serialize the
+// current state back out, and read the tree position for verification against
+// the manifest frontier. See the "streaming scan API" docs below.
+typedef _ScannerFromCpC = Pointer<Void> Function(
+    Pointer<Uint8>, IntPtr, Pointer<Uint8>, IntPtr);
+typedef _ScannerFromCpDart = Pointer<Void> Function(
+    Pointer<Uint8>, int, Pointer<Uint8>, int);
+typedef _ScannerCheckpointC = Pointer<Uint8> Function(
+    Pointer<Void>, Pointer<IntPtr>);
+typedef _ScannerCheckpointDart = Pointer<Uint8> Function(
+    Pointer<Void>, Pointer<IntPtr>);
+typedef _BytesFreeC = Void Function(Pointer<Uint8>, IntPtr);
+typedef _BytesFreeDart = void Function(Pointer<Uint8>, int);
+typedef _ScannerTreeSizeC = Uint64 Function(Pointer<Void>);
+typedef _ScannerTreeSizeDart = int Function(Pointer<Void>);
+typedef _ScannerFrontierLeafC = Int32 Function(Pointer<Void>, Pointer<Uint8>);
+typedef _ScannerFrontierLeafDart = int Function(Pointer<Void>, Pointer<Uint8>);
+
+// Watch-only (full viewing key) — for BACKGROUND balance sync. Derive the 96-
+// byte FVK once from the root (foreground), store only that, and scan with it
+// while the device is locked. The FVK can see the balance but cannot spend.
+typedef _FvkFromRootC = Int32 Function(Pointer<Uint8>, IntPtr, Pointer<Uint8>);
+typedef _FvkFromRootDart = int Function(Pointer<Uint8>, int, Pointer<Uint8>);
+typedef _ScannerFromFvkC = Pointer<Void> Function(Pointer<Uint8>, IntPtr);
+typedef _ScannerFromFvkDart = Pointer<Void> Function(Pointer<Uint8>, int);
+typedef _ScannerFromFvkCpC = Pointer<Void> Function(
+    Pointer<Uint8>, IntPtr, Pointer<Uint8>, IntPtr);
+typedef _ScannerFromFvkCpDart = Pointer<Void> Function(
+    Pointer<Uint8>, int, Pointer<Uint8>, int);
+
+// Wallet BIRTHDAY: start a scanner at a signed manifest frontier (size + 32-byte
+// leaf + flattened 32-byte ommers), skipping all history before it. Same arg
+// shape for the seed and the watch-only (FVK) paths: (cred, credLen, size, leaf,
+// ommers, ommersCount).
+typedef _ScannerFromFrontierC = Pointer<Void> Function(
+    Pointer<Uint8>, IntPtr, Uint64, Pointer<Uint8>, Pointer<Uint8>, IntPtr);
+typedef _ScannerFromFrontierDart = Pointer<Void> Function(
+    Pointer<Uint8>, int, int, Pointer<Uint8>, Pointer<Uint8>, int);
+
+// Read a segment's last-block (daa, timestamp_ms) — two anchors map a "funded
+// since" date to a birthday start segment with no assumed block rate.
+typedef _SegAnchorC = Int32 Function(
+    Pointer<Uint8>, IntPtr, Uint64, Pointer<Uint64>, Pointer<Uint64>);
+typedef _SegAnchorDart = int Function(
+    Pointer<Uint8>, int, int, Pointer<Uint64>, Pointer<Uint64>);
+
 /// One hash-checked segment to feed the scanner, in manifest order.
 class ZkasSegment {
   const ZkasSegment(this.index, this.bytes);
@@ -66,7 +112,37 @@ class ZkasFfi {
             lib.lookupFunction<_ScannerBalanceC, _ScannerBalanceDart>(
                 'zkas_scanner_balance'),
         _scannerFree = lib.lookupFunction<_ScannerFreeC, _ScannerFreeDart>(
-            'zkas_scanner_free');
+            'zkas_scanner_free'),
+        _scannerFromCheckpoint =
+            lib.lookupFunction<_ScannerFromCpC, _ScannerFromCpDart>(
+                'zkas_scanner_new_from_root_checkpoint'),
+        _scannerCheckpoint =
+            lib.lookupFunction<_ScannerCheckpointC, _ScannerCheckpointDart>(
+                'zkas_scanner_checkpoint'),
+        _bytesFree =
+            lib.lookupFunction<_BytesFreeC, _BytesFreeDart>('zkas_bytes_free'),
+        _scannerTreeSize =
+            lib.lookupFunction<_ScannerTreeSizeC, _ScannerTreeSizeDart>(
+                'zkas_scanner_tree_size'),
+        _scannerFrontierLeaf =
+            lib.lookupFunction<_ScannerFrontierLeafC, _ScannerFrontierLeafDart>(
+                'zkas_scanner_frontier_leaf'),
+        _fvkFromRoot = lib.lookupFunction<_FvkFromRootC, _FvkFromRootDart>(
+            'zkas_fvk_from_root'),
+        _scannerFromFvk =
+            lib.lookupFunction<_ScannerFromFvkC, _ScannerFromFvkDart>(
+                'zkas_scanner_new_from_fvk'),
+        _scannerFromFvkCheckpoint =
+            lib.lookupFunction<_ScannerFromFvkCpC, _ScannerFromFvkCpDart>(
+                'zkas_scanner_new_from_fvk_checkpoint'),
+        _scannerFromRootFrontier =
+            lib.lookupFunction<_ScannerFromFrontierC, _ScannerFromFrontierDart>(
+                'zkas_scanner_new_from_root_frontier'),
+        _scannerFromFvkFrontier =
+            lib.lookupFunction<_ScannerFromFrontierC, _ScannerFromFrontierDart>(
+                'zkas_scanner_new_from_fvk_frontier'),
+        _segAnchor = lib.lookupFunction<_SegAnchorC, _SegAnchorDart>(
+            'zkas_segment_time_anchor');
 
   final _AddrFromSeedDart _addressFromSeed;
   final _AddrFromSeedDart _addressFromRootSeed;
@@ -76,6 +152,17 @@ class ZkasFfi {
   final _IngestSegmentDart _scannerIngestSegment;
   final _ScannerBalanceDart _scannerBalance;
   final _ScannerFreeDart _scannerFree;
+  final _ScannerFromCpDart _scannerFromCheckpoint;
+  final _ScannerCheckpointDart _scannerCheckpoint;
+  final _BytesFreeDart _bytesFree;
+  final _ScannerTreeSizeDart _scannerTreeSize;
+  final _ScannerFrontierLeafDart _scannerFrontierLeaf;
+  final _FvkFromRootDart _fvkFromRoot;
+  final _ScannerFromFvkDart _scannerFromFvk;
+  final _ScannerFromFvkCpDart _scannerFromFvkCheckpoint;
+  final _ScannerFromFrontierDart _scannerFromRootFrontier;
+  final _ScannerFromFrontierDart _scannerFromFvkFrontier;
+  final _SegAnchorDart _segAnchor;
 
   static ZkasFfi? _instance;
 
@@ -204,6 +291,202 @@ class ZkasFfi {
 
   /// Release a scanner created by [newScanner]. Safe to call once.
   void freeScanner(Pointer<Void> handle) => _scannerFree(handle);
+
+  // ---- resume (checkpoint) API ---------------------------------------------
+  //
+  // A balance refresh used to re-ingest the WHOLE chain from segment 0 — trial-
+  // decrypting every historical note again. These let the caller persist the
+  // scanner's state after a scan and resume from it next time, ingesting only
+  // the new segments. The restore re-hashes the tree from the blob (cheap, no
+  // decryption, no network); the caller verifies the restored position against
+  // the manifest's signed frontier ([scannerTreeSize]/[scannerFrontierLeaf])
+  // before trusting it, and falls back to a full rescan on any mismatch.
+
+  /// Restore a scanner for [rootSeed] from a [checkpoint] blob produced by
+  /// [checkpointScanner]. Returns null when the blob is malformed or an
+  /// incompatible format version — the caller MUST then do a full rescan, never
+  /// trust a partial result. Pair a non-null result with [freeScanner].
+  Pointer<Void>? newScannerFromCheckpoint(
+      Uint8List rootSeed, Uint8List checkpoint) {
+    final rootBuf = malloc<Uint8>(rootSeed.length);
+    final cpBuf = malloc<Uint8>(checkpoint.isEmpty ? 1 : checkpoint.length);
+    try {
+      rootBuf.asTypedList(rootSeed.length).setAll(0, rootSeed);
+      if (checkpoint.isNotEmpty) {
+        cpBuf.asTypedList(checkpoint.length).setAll(0, checkpoint);
+      }
+      final h = _scannerFromCheckpoint(
+          rootBuf, rootSeed.length, cpBuf, checkpoint.length);
+      return h == nullptr ? null : h;
+    } finally {
+      malloc.free(rootBuf);
+      malloc.free(cpBuf);
+    }
+  }
+
+  /// Serialize [handle]'s full state to a self-contained checkpoint blob (copied
+  /// into Dart memory; the native buffer is freed before returning).
+  Uint8List checkpointScanner(Pointer<Void> handle) {
+    final lenOut = malloc<IntPtr>();
+    try {
+      final ptr = _scannerCheckpoint(handle, lenOut);
+      if (ptr == nullptr) {
+        throw StateError('ZKas checkpoint serialization failed');
+      }
+      final len = lenOut.value;
+      try {
+        // Copy out of native memory before freeing it.
+        return Uint8List.fromList(ptr.asTypedList(len));
+      } finally {
+        _bytesFree(ptr, len);
+      }
+    } finally {
+      malloc.free(lenOut);
+    }
+  }
+
+  /// The note-commitment tree size (leaf count) folded into [handle] so far.
+  /// Compare with the manifest segment's `to.size` to verify a resumed scanner.
+  int scannerTreeSize(Pointer<Void> handle) => _scannerTreeSize(handle);
+
+  /// The rightmost appended leaf (32 bytes), or null when the tree is empty.
+  /// Compare with the manifest segment's `to.leaf` to verify a resumed scanner.
+  Uint8List? scannerFrontierLeaf(Pointer<Void> handle) {
+    final out = malloc<Uint8>(32);
+    try {
+      final rc = _scannerFrontierLeaf(handle, out);
+      if (rc != 0) return null;
+      return Uint8List.fromList(out.asTypedList(32));
+    } finally {
+      malloc.free(out);
+    }
+  }
+
+  // ---- watch-only (full viewing key) for background sync -------------------
+
+  /// Derive the wallet's 96-byte full viewing key from the BIP39 [rootSeed]. A
+  /// WATCH-ONLY credential: it sees the shielded balance but cannot spend, so it
+  /// can be stored for background sync without exposing the spending seed.
+  Uint8List fvkFromRoot(Uint8List rootSeed) {
+    final rootBuf = malloc<Uint8>(rootSeed.length);
+    final out = malloc<Uint8>(96);
+    try {
+      rootBuf.asTypedList(rootSeed.length).setAll(0, rootSeed);
+      final rc = _fvkFromRoot(rootBuf, rootSeed.length, out);
+      if (rc != 0) throw StateError('ZKas FVK derivation failed');
+      return Uint8List.fromList(out.asTypedList(96));
+    } finally {
+      malloc.free(rootBuf);
+      malloc.free(out);
+    }
+  }
+
+  /// Build a WATCH-ONLY scanner from a 96-byte full viewing key. null on an
+  /// invalid FVK. Pair a non-null result with [freeScanner].
+  Pointer<Void>? newScannerFromFvk(Uint8List fvk) {
+    final buf = malloc<Uint8>(fvk.isEmpty ? 1 : fvk.length);
+    try {
+      if (fvk.isNotEmpty) buf.asTypedList(fvk.length).setAll(0, fvk);
+      final h = _scannerFromFvk(buf, fvk.length);
+      return h == nullptr ? null : h;
+    } finally {
+      malloc.free(buf);
+    }
+  }
+
+  /// Resume a WATCH-ONLY scan from a 96-byte full viewing key + a [checkpoint]
+  /// blob. null when the blob is malformed/incompatible (caller → full rescan).
+  Pointer<Void>? newScannerFromFvkCheckpoint(Uint8List fvk, Uint8List checkpoint) {
+    final fvkBuf = malloc<Uint8>(fvk.isEmpty ? 1 : fvk.length);
+    final cpBuf = malloc<Uint8>(checkpoint.isEmpty ? 1 : checkpoint.length);
+    try {
+      if (fvk.isNotEmpty) fvkBuf.asTypedList(fvk.length).setAll(0, fvk);
+      if (checkpoint.isNotEmpty) {
+        cpBuf.asTypedList(checkpoint.length).setAll(0, checkpoint);
+      }
+      final h = _scannerFromFvkCheckpoint(
+          fvkBuf, fvk.length, cpBuf, checkpoint.length);
+      return h == nullptr ? null : h;
+    } finally {
+      malloc.free(fvkBuf);
+      malloc.free(cpBuf);
+    }
+  }
+
+  // ---- wallet birthday (fast-sync start) -----------------------------------
+  //
+  // Begin a scan at a signed manifest frontier instead of genesis, so the device
+  // never downloads/decrypts/hashes the history before it. For a brand-new wallet
+  // the birthday is the current tip (→ instant); for a restore it is the frontier
+  // of the segment covering the user's "funded from" date. Balance built from a
+  // birthday equals a full genesis scan (engine-guaranteed: witnesses root to the
+  // tip from the birthday frontier's left siblings).
+
+  /// Build a scanner for [rootSeed] starting at the birthday frontier
+  /// ([size]/[leaf]/[ommers] from the manifest segment's signed `to`). [size] 0
+  /// means genesis (no birthday). Returns null on an inconsistent frontier — the
+  /// caller MUST then full-scan from genesis, never trust a wrong balance. Pair a
+  /// non-null result with [freeScanner].
+  Pointer<Void>? newScannerFromRootFrontier(
+          Uint8List rootSeed, int size, Uint8List? leaf, List<Uint8List> ommers) =>
+      _fromFrontier(_scannerFromRootFrontier, rootSeed, size, leaf, ommers);
+
+  /// Watch-only ([fvk]) birthday start — the background-sync form of
+  /// [newScannerFromRootFrontier].
+  Pointer<Void>? newScannerFromFvkFrontier(
+          Uint8List fvk, int size, Uint8List? leaf, List<Uint8List> ommers) =>
+      _fromFrontier(_scannerFromFvkFrontier, fvk, size, leaf, ommers);
+
+  Pointer<Void>? _fromFrontier(_ScannerFromFrontierDart fn, Uint8List cred,
+      int size, Uint8List? leaf, List<Uint8List> ommers) {
+    if (size > 0 && (leaf == null || leaf.length != 32)) return null;
+    final credBuf = malloc<Uint8>(cred.isEmpty ? 1 : cred.length);
+    final leafBuf = malloc<Uint8>(32);
+    final omBuf = malloc<Uint8>(ommers.isEmpty ? 1 : ommers.length * 32);
+    try {
+      if (cred.isNotEmpty) credBuf.asTypedList(cred.length).setAll(0, cred);
+      if (size > 0) leafBuf.asTypedList(32).setAll(0, leaf!);
+      if (ommers.isNotEmpty) {
+        final omView = omBuf.asTypedList(ommers.length * 32);
+        for (var i = 0; i < ommers.length; i++) {
+          if (ommers[i].length != 32) return null;
+          omView.setAll(i * 32, ommers[i]);
+        }
+      }
+      final h = fn(
+        credBuf,
+        cred.length,
+        size,
+        size > 0 ? leafBuf : nullptr,
+        ommers.isEmpty ? nullptr : omBuf,
+        ommers.length,
+      );
+      return h == nullptr ? null : h;
+    } finally {
+      malloc.free(credBuf);
+      malloc.free(leafBuf);
+      malloc.free(omBuf);
+    }
+  }
+
+  /// The `(daa, timestampMs)` of the last block of hash-checked segment [index],
+  /// or null on a decode failure. Two anchors (segment 0 + the tip segment) give
+  /// an exact daa↔time line for mapping a "funded since" date to a start segment.
+  ({int daa, int tsMs})? segmentTimeAnchor(Uint8List bytes, int index) {
+    final outDaa = malloc<Uint64>();
+    final outTs = malloc<Uint64>();
+    final buf = malloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+    try {
+      if (bytes.isNotEmpty) buf.asTypedList(bytes.length).setAll(0, bytes);
+      final rc = _segAnchor(buf, bytes.length, index, outDaa, outTs);
+      if (rc != 0) return null;
+      return (daa: outDaa.value, tsMs: outTs.value);
+    } finally {
+      malloc.free(outDaa);
+      malloc.free(outTs);
+      malloc.free(buf);
+    }
+  }
 
   /// Scan the shielded chain for the wallet whose ZKas address derives from
   /// [rootSeed], returning the confirmed balance in sompi (1 ZKAS = 1e8).

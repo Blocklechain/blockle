@@ -17,6 +17,7 @@
 // clear. The HD seed + agent key live only in the unlocked vault session; the
 // exchange token lives in memory only.
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -27,6 +28,7 @@ import '../agent/providers.dart' show localPresets;
 import '../multichain/accounts.dart';
 import '../multichain/chains/chain_adapter.dart';
 import '../multichain/chains/registry.dart';
+import '../multichain/chains/zkas.dart' show ZkasAdapter;
 import '../multichain/crypto/hd.dart' as hd;
 import '../multichain/crypto/crypto_core.dart' as cc;
 import '../multichain/wallet_import.dart' as wi;
@@ -652,10 +654,10 @@ class MultichainController extends ChangeNotifier {
   /// First-time multi-chain setup: generate (or import) a BIP39 mnemonic and
   /// seal it under [password]. BLOCK stays on its own engine; this adds the HD
   /// chains + the home for the agent credential.
-  Future<void> setupVault(String password, {String? mnemonic}) async {
-    final mn = (mnemonic != null && mnemonic.trim().isNotEmpty)
-        ? mnemonic.trim()
-        : hd.generateMnemonic();
+  Future<void> setupVault(String password,
+      {String? mnemonic, DateTime? fundedSince}) async {
+    final isNewWallet = mnemonic == null || mnemonic.trim().isEmpty;
+    final mn = isNewWallet ? hd.generateMnemonic() : mnemonic.trim();
     if (!hd.validateMnemonic(mn)) {
       throw Exception('that recovery phrase is not valid BIP39');
     }
@@ -665,6 +667,57 @@ class MultichainController extends ChangeNotifier {
     vaultExists = true;
     await _resumeAgent();
     notifyListeners();
+    // ZKas fast-sync birthday (off the critical path). A brand-new wallet cannot
+    // own any shielded note from before now → birthday = chain tip, so its first
+    // scan skips the whole ~2.5 GB history. A restored phrase may hold old funds,
+    // so it keeps a full scan unless the user supplied a "funded since" date.
+    unawaited(
+        _applyZkasBirthday(isNewWallet: isNewWallet, fundedSince: fundedSince));
+  }
+
+  Future<void> _applyZkasBirthday(
+      {required bool isNewWallet, DateTime? fundedSince}) async {
+    try {
+      final acct = await accounts.accountFor('zkas');
+      final z = ZkasAdapter();
+      if (isNewWallet) {
+        await z.setFreshBirthdayToTip(acct.address);
+      } else if (fundedSince != null) {
+        await z.setBirthdayAtDate(acct.address, fundedSince);
+      }
+    } catch (_) {
+      // ZKas unavailable / not a mnemonic wallet — a full first scan still works.
+    }
+  }
+
+  /// The wallet's ZKas (shielded) receiving address, or null if unavailable
+  /// (locked, or a single-key import that can't derive ZKas).
+  Future<String?> zkasAddress() async {
+    try {
+      return (await accounts.accountFor('zkas')).address;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Speed up ZKas sync for the CURRENT wallet by scanning only from the earliest
+  /// date it could hold shielded funds. The date is mapped conservatively (biased
+  /// earlier) so it can never skip a real note. Returns false if ZKas is
+  /// unavailable. Use [clearZkasBirthday] to go back to scanning everything.
+  Future<bool> setZkasFundedSince(DateTime fundedSince) async {
+    final addr = await zkasAddress();
+    if (addr == null) return false;
+    await ZkasAdapter().setBirthdayAtDate(addr, fundedSince);
+    return true;
+  }
+
+  /// Drop the ZKas birthday for the current wallet → the next scan covers the
+  /// whole chain again.
+  Future<bool> clearZkasBirthday() async {
+    final addr = await zkasAddress();
+    if (addr == null) return false;
+    await ZkasAdapter().clearBirthday(addr);
+    return true;
   }
 
   /// Create a multi-chain wallet from a SINGLE imported private key (no

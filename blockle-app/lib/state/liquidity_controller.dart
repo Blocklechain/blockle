@@ -24,6 +24,17 @@ const List<String> kMoonPayCoins = [
   'ADA', 'DOGE', 'LTC', 'TRX', 'XRP', 'DOT', 'BCH',
 ];
 
+/// Blockle-native chains the wallet already holds that also pair against BLOCK
+/// in the treasury: KAS (Kaspa) and ZKAS (the shielded GHOSTDAG coin). Both have
+/// a reliable public USD price (CoinGecko ids `kaspa` / `zkas`), so the treasury
+/// can quote them like any other coin. They settle as authoritative accounting
+/// today (no on-chain leg yet), funded by bot fees — same as the non-EVM/SOL
+/// MoonPay coins.
+const List<String> kBlockleChainCoins = ['KAS', 'ZKAS'];
+
+/// Every coin the treasury pairs BLOCK against (what the swap picker lists).
+const List<String> kPairableCoins = [...kMoonPayCoins, ...kBlockleChainCoins];
+
 const Set<String> _stable = {'USDC', 'USDT', 'DAI', 'USD', 'USDB', 'PYUSD', 'TUSD'};
 
 class LiquidityService extends ChangeNotifier {
@@ -498,8 +509,8 @@ class LiquidityService extends ChangeNotifier {
 
   // ---- prices ---------------------------------------------------------------
   Future<void> refreshPrices() async {
-    // Price the MoonPay set + any coin that already has a reserve.
-    final want = {...kMoonPayCoins, ..._pool.reserves.keys}.where((c) => !_stable.contains(c)).toList();
+    // Price every pairable coin + any coin that already has a reserve.
+    final want = {...kPairableCoins, ..._pool.reserves.keys}.where((c) => !_stable.contains(c)).toList();
     await _fetchPrices(want);
   }
 
