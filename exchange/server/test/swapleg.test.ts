@@ -1,13 +1,15 @@
 // BTC + Sui legs wired into the swap state machine. The engine stays generic
 // (chain is a string), but the lock instruction must carry the per-chain HTLC
-// semantics each leg needs: Bitcoin locks against hash160(preimage) with a
-// unix-time CLTV refund; Sui locks against the canonical sha256 hashlock.
+// semantics each leg needs. CRITICAL invariant: EVERY leg locks against the ONE
+// canonical sha256 hashlock H = sha256(s). The counterparty building the second
+// leg only ever learns H (never the secret s), so it could not compute any other
+// hash of s (e.g. hash160) — a differently-hashed leg would be unbuildable and
+// the swap non-atomic. Bitcoin's committed builder uses OP_SHA256 <H> OP_EQUAL for
+// exactly this reason. (Regression: legHints once returned hash160 for BTC — a bug.)
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as crypto from "crypto";
-import { ripemd160 } from "@noble/hashes/ripemd160";
-import { sha256 } from "@noble/hashes/sha256";
 
 import { loadConfig } from "../src/config";
 import { openDb } from "../src/db";
@@ -18,14 +20,29 @@ function engine() {
   return new SwapEngine(openDb(cfg.dbPath));
 }
 
-test("legHints: BTC uses OP_HASH160 over the preimage + unix CLTV", () => {
-  const preimage = crypto.randomBytes(32).toString("hex");
-  const sha = crypto.createHash("sha256").update(Buffer.from(preimage, "hex")).digest("hex");
-  const h = legHints("bitcoin", sha, preimage);
-  assert.equal(h.hashAlgo, "hash160");
+test("legHints: BTC locks against the canonical sha256 hashlock (NOT hash160) + unix CLTV", () => {
+  const sha = "b".repeat(64);
+  const h = legHints("bitcoin", sha);
+  assert.equal(h.hashAlgo, "sha256");
+  assert.equal(h.hashlock, sha, "BTC leg uses the same sha256 H as every other leg");
   assert.equal(h.timelockKind, "unixTime");
-  const expect = Buffer.from(ripemd160(sha256(Buffer.from(preimage, "hex")))).toString("hex");
-  assert.equal(h.hashlock, expect, "hash160(preimage) == ripemd160(sha256(preimage))");
+});
+
+test("legHints: Bitcoin-Script forks (ltc/doge/bch) also use sha256", () => {
+  const sha = "c".repeat(64);
+  for (const chain of ["litecoin", "dogecoin", "bitcoincash", "bch", "ltc", "doge"]) {
+    const h = legHints(chain, sha);
+    assert.equal(h.hashAlgo, "sha256", `${chain} hashAlgo`);
+    assert.equal(h.hashlock, sha, `${chain} hashlock`);
+  }
+});
+
+test("legHints: Kaspa uses sha256 with a block-height timelock", () => {
+  const sha = "d".repeat(64);
+  const h = legHints("kaspa", sha);
+  assert.equal(h.hashAlgo, "sha256");
+  assert.equal(h.hashlock, sha);
+  assert.equal(h.timelockKind, "blockHeight", "Kaspa script CLTV is height-based");
 });
 
 test("legHints: Sui uses the canonical sha256 hashlock", () => {
@@ -36,7 +53,7 @@ test("legHints: Sui uses the canonical sha256 hashlock", () => {
   assert.equal(h.timelockKind, "unixTime");
 });
 
-test("BTC->SUI swap: lock steps carry the right hash algo per leg", () => {
+test("BTC->SUI swap: both lock steps carry the SAME sha256 hashlock", () => {
   const e = engine();
   const MAKER = "bc1qmaker";
   const TAKER = "0xsuitaker";
@@ -49,30 +66,32 @@ test("BTC->SUI swap: lock steps carry the right hash algo per leg", () => {
     feeBps: 10,
   });
 
-  // maker (BTC) lock instruction: hash160 algo, hashlock != canonical sha256
+  // maker (BTC) lock instruction: sha256 algo, canonical hashlock
   const mStep = e.step(swap.swapId, MAKER, "poll");
   assert.equal(mStep.action, "lock");
   assert.equal(mStep.chain, "bitcoin");
-  assert.equal(mStep.payload!.hashAlgo, "hash160");
-  assert.notEqual(mStep.payload!.hashlock, swap.hashlock, "BTC leg hashlock is hash160, not sha256");
+  assert.equal(mStep.payload!.hashAlgo, "sha256");
+  assert.equal(mStep.payload!.hashlock, swap.hashlock, "BTC leg locks against the canonical sha256 H");
   assert.equal(mStep.payload!.timelockKind, "unixTime");
 
   e.step(swap.swapId, MAKER, "locked", { lockRef: "btctx" });
 
-  // taker (Sui) lock instruction: sha256 algo, canonical hashlock
+  // taker (Sui) lock instruction: sha256 algo, SAME canonical hashlock
   const tStep = e.step(swap.swapId, TAKER, "poll");
   assert.equal(tStep.action, "lock");
   assert.equal(tStep.chain, "sui");
   assert.equal(tStep.payload!.hashAlgo, "sha256");
   assert.equal(tStep.payload!.hashlock, swap.hashlock);
 
-  // the single preimage, revealed on withdraw, satisfies BOTH legs' hashes
+  // both legs committed to the identical H — the taker could build its leg purely
+  // from the published H, which is the whole point.
+  assert.equal(mStep.payload!.hashlock, tStep.payload!.hashlock, "both legs share one sha256 hashlock");
+
+  // the single preimage, revealed on withdraw, satisfies BOTH legs (sha256(s) == H)
   e.step(swap.swapId, TAKER, "locked", { lockRef: "suiobj" });
   const w = e.step(swap.swapId, MAKER, "poll");
   assert.equal(w.action, "withdraw");
   const preimage = w.payload!.preimage as string;
   const sha = crypto.createHash("sha256").update(Buffer.from(preimage, "hex")).digest("hex");
-  assert.equal(sha, swap.hashlock, "preimage hashes (sha256) to the Sui leg hashlock");
-  const h160 = Buffer.from(ripemd160(sha256(Buffer.from(preimage, "hex")))).toString("hex");
-  assert.equal(h160, mStep.payload!.hashlock, "same preimage hash160s to the BTC leg hashlock");
+  assert.equal(sha, swap.hashlock, "revealed preimage hashes (sha256) to the canonical hashlock");
 });
