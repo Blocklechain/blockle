@@ -47,7 +47,7 @@ dependencies:
   # headless Dart task that resume-scans the shielded ZKas balance while the app
   # is backgrounded (watch-only, via the stored full viewing key). See
   # lib/services/background_sync.dart.
-  workmanager: ^0.5.2
+  workmanager: ^0.6.0
 
 dev_dependencies:
   flutter_lints: ^4.0.0

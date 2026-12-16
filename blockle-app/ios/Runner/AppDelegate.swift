@@ -15,15 +15,14 @@ import workmanager
     WorkmanagerPlugin.setPluginRegistrantCallback { registry in
       GeneratedPluginRegistrant.register(with: registry)
     }
-    // BGTaskScheduler identifier — MUST match kZkasBgTaskId in
-    // background_sync.dart and the entry in Info.plist's
-    // BGTaskSchedulerPermittedIdentifiers.
-    WorkmanagerPlugin.registerTask(withIdentifier: "org.blockle.bg.zkasSync")
-    if #available(iOS 13.0, *) {
-      // Opportunistic refresh cadence for the legacy fetch path (a hint — iOS
-      // ultimately decides when to run background work).
-      UIApplication.shared.setMinimumBackgroundFetchInterval(TimeInterval(15 * 60))
-    }
+    // BGTaskScheduler periodic (app-refresh) task. The identifier MUST match
+    // kZkasBgTaskId (background_sync.dart) and Info.plist's
+    // BGTaskSchedulerPermittedIdentifiers. (workmanager 0.6 replaced the old
+    // registerTask with registerPeriodicTask; and because BGTaskScheduler is in
+    // use, the legacy setMinimumBackgroundFetchInterval path is disabled by iOS.)
+    WorkmanagerPlugin.registerPeriodicTask(
+      withIdentifier: "org.blockle.bg.zkasSync",
+      frequency: NSNumber(value: 15 * 60))
 
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
