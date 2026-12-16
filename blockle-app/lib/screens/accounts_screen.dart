@@ -793,13 +793,22 @@ class _AccountsScreenState extends State<AccountsScreen> {
       context,
       title: 'Speed up ZKas sync',
       subtitle: 'ZKas is shielded, so the balance is scanned on-device. If you only '
-          'received ZKAS recently, scan from that date for a much faster sync. Your '
-          'balance stays exact — the date is applied conservatively (a little early).',
+          'received ZKAS recently, scanning from that date is much faster. Only pick a '
+          'date you are SURE is before your first ZKAS was received.',
       builder: (_) => ValueListenableBuilder<DateTime?>(
         valueListenable: picked,
         builder: (_, date, __) => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            const BkNotice(
+              tone: BkTone.warn,
+              icon: Icons.shield_outlined,
+              message:
+                  'A date LATER than your first ZKAS will temporarily hide the earlier '
+                  'balance until you rescan — your funds are never lost (they live on-chain '
+                  'with your seed). Unsure? Leave the date and tap “Scan everything”.',
+            ),
+            BkSpace.gapSm,
             BkTile(
               title: 'Funded since',
               subtitle: date == null ? 'No date chosen' : _fmtDate(date),
