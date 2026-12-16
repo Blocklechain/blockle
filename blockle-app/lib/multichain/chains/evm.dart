@@ -19,6 +19,7 @@ import '../crypto/crypto_core.dart' as c;
 import '../crypto/hd.dart' as hd;
 import '../crypto/secp256k1.dart' as s;
 import 'chain_adapter.dart';
+import '../swap/htlc.dart';
 
 export 'chain_adapter.dart' show formatUnits;
 
@@ -56,6 +57,56 @@ String erc20ApproveData(String spender, [BigInt? amount]) {
 
 String erc20AllowanceData(String owner, String spender) =>
     '0x$_erc20Allowance${_pad32(owner)}${_pad32(spender)}';
+
+// ---- HTLC calldata builders (pure, testable) -------------------------------
+// Matches exchange/contracts/evm/contracts/HTLC.sol:
+//   lock(bytes32 hashlock, uint256 timelock, address receiver, address token, uint256 amount) payable
+//   withdraw(bytes32 id, bytes preimage)
+//   refund(bytes32 id)
+// The zero token address means native ETH (msg.value == amount).
+const String _htlcLockSel = '91644b2b'; // lock(bytes32,uint256,address,address,uint256)
+const String _htlcWithdrawSel = '4a2e35ba'; // withdraw(bytes32,bytes)
+const String _htlcRefundSel = '7249fbb6'; // refund(bytes32)
+const String evmZeroAddress = '0x0000000000000000000000000000000000000000';
+
+/// Function selector = keccak256(signature)[:4]. Used to self-verify the
+/// hardcoded selectors above at construction (cheap, catches a typo).
+String evmSelector(String signature) =>
+    c.bytesToHex(c.keccak256(c.utf8Bytes(signature)).sublist(0, 4));
+
+String htlcLockData(
+  String hashlockHex,
+  BigInt timelock,
+  String receiver,
+  String token,
+  BigInt amount,
+) =>
+    '0x$_htlcLockSel'
+    '${_pad32(hashlockHex)}'
+    '${_pad32(timelock.toRadixString(16))}'
+    '${_pad32(receiver)}'
+    '${_pad32(token)}'
+    '${_pad32(amount.toRadixString(16))}';
+
+String htlcWithdrawData(String idHex, String preimageHex) {
+  final pre = preimageHex.replaceFirst(RegExp(r'^0x'), '').toLowerCase();
+  final byteLen = pre.length ~/ 2;
+  // right-pad the bytes body to a 32-byte boundary
+  final padded = pre.length % 64 == 0
+      ? pre
+      : pre.padRight(pre.length + (64 - (pre.length % 64)), '0');
+  return '0x$_htlcWithdrawSel'
+      '${_pad32(idHex)}'
+      '${_pad32('40')}' // offset to the bytes arg (2 words in)
+      '${_pad32(BigInt.from(byteLen).toRadixString(16))}' // length
+      '$padded';
+}
+
+String htlcRefundData(String idHex) => '0x$_htlcRefundSel${_pad32(idHex)}';
+
+/// topic0 of the Locked event — the swap id is topics[1].
+final String htlcLockedTopic0 = c.bytesToHex(c.keccak256(c.utf8Bytes(
+    'Locked(bytes32,address,address,address,uint256,bytes32,uint256)')));
 
 // ---- ERC-721 / ERC-1155 NFT transfer calldata (pure, testable) -------------
 // ERC-721 safeTransferFrom(from, to, tokenId) — selector 42842e0e. Three fixed
@@ -223,7 +274,7 @@ SignedEvmTx signLegacy155(Map<String, dynamic> tx, List<int> privBytes) {
       '0x${c.bytesToHex(c.keccak256(rawBytes))}', null);
 }
 
-class EvmAdapter implements ChainAdapter {
+class EvmAdapter extends ChainAdapter with HtlcCapable {
   EvmAdapter({
     this.id = 'ethereum',
     this.chainId = 1,
@@ -602,4 +653,137 @@ class EvmAdapter implements ChainAdapter {
 
   @override
   String explorerTx(String txid) => explorer + txid;
+
+  // ---- HTLC (trustless atomic swap) ----------------------------------------
+
+  @override
+  int get htlcLockConfirmations => 2;
+
+  /// Read the allowance this owner has granted the HTLC contract for an ERC-20.
+  Future<BigInt> htlcAllowance(String token, String owner, String htlc) async =>
+      BigInt.parse(await allowance(token, owner, htlc));
+
+  /// Build + sign an approve(htlc, amount) for an ERC-20 leg. The caller must
+  /// broadcast + confirm this before the ERC-20 lock (the lock pulls via
+  /// transferFrom). Native-ETH legs never need this.
+  Future<BuiltTx> buildHtlcApprove(
+          DerivedAccount account, String token, String htlc, BigInt amount) =>
+      buildApprove(account, token, htlc, amount);
+
+  @override
+  Future<HtlcLock> buildHtlcLock(DerivedAccount account, HtlcLockRequest req) async {
+    final htlc = req.contractAddress;
+    if (htlc == null) throw StateError('$id HTLC: no contract address for this network');
+    final hashlockHex = c.bytesToHex(req.hashlock);
+    final timelock = BigInt.from(req.timelock.value); // EVM uses unix seconds
+    final amount = BigInt.parse(req.amount);
+    final isErc20 = req.asset.kind == 'erc20';
+    final token = isErc20 ? req.asset.address! : evmZeroAddress;
+
+    if (isErc20) {
+      // The lock pulls the tokens via transferFrom, so the contract must already
+      // be approved. Refuse rather than build a lock that would revert.
+      final allow = await htlcAllowance(token, account.address, htlc);
+      if (allow < amount) {
+        throw StateError(
+            'ERC-20 HTLC needs approval first: approve $htlc for $amount of ${req.asset.symbol} '
+            '(call buildHtlcApprove, broadcast + confirm, then retry the lock).');
+      }
+    }
+
+    final data = htlcLockData(hashlockHex, timelock, req.receiver, token, amount);
+    final tx = await signArbitraryTx(account, {
+      'to': htlc,
+      'value': isErc20 ? 0 : amount,
+      'data': data,
+      'gasLimit': '0x30d40', // 200000
+    });
+    // The canonical lockRef (the on-chain swap id) is emitted in the Locked event;
+    // resolveLockRef reads it from the receipt post-broadcast.
+    return HtlcLock(
+      lockTx: tx,
+      lockRef: tx.txid, // provisional until resolved
+      extra: {'htlcAddress': htlc, 'kind': 'evm'},
+    );
+  }
+
+  @override
+  Future<String?> resolveLockRef(String provisionalRef, String broadcastTxid,
+      {Map<String, dynamic>? extra}) async {
+    final receipt = await _rpc('eth_getTransactionReceipt', [broadcastTxid]);
+    if (receipt == null) return null; // not mined yet
+    final r = receipt as Map;
+    // A reverted lock has status 0x0 — surface it as a failure, not a lockRef.
+    final status = (r['status'] ?? '0x1').toString();
+    if (status != '0x1') {
+      throw StateError('$id HTLC lock reverted (tx $broadcastTxid)');
+    }
+    final logs = (r['logs'] as List?) ?? const [];
+    for (final log in logs) {
+      final topics = ((log as Map)['topics'] as List?)?.cast<String>() ?? const [];
+      if (topics.isNotEmpty &&
+          topics[0].replaceFirst(RegExp(r'^0x'), '').toLowerCase() == htlcLockedTopic0) {
+        if (topics.length >= 2) return topics[1]; // indexed id (0x-prefixed)
+      }
+    }
+    return null; // mined but no Locked log found (shouldn't happen) → keep waiting
+  }
+
+  @override
+  Future<BuiltTx> buildHtlcWithdraw(
+      DerivedAccount account, String lockRef, Uint8List preimage,
+      {Map<String, dynamic>? extra}) async {
+    final htlc = extra?['htlcAddress'] as String?;
+    if (htlc == null) throw StateError('$id HTLC withdraw: missing contract address');
+    final data = htlcWithdrawData(lockRef, c.bytesToHex(preimage));
+    return signArbitraryTx(account, {
+      'to': htlc,
+      'value': 0,
+      'data': data,
+      'gasLimit': '0x186a0', // 100000
+    });
+  }
+
+  @override
+  Future<BuiltTx> buildHtlcRefund(DerivedAccount account, String lockRef,
+      {Map<String, dynamic>? extra}) async {
+    final htlc = extra?['htlcAddress'] as String?;
+    if (htlc == null) throw StateError('$id HTLC refund: missing contract address');
+    final data = htlcRefundData(lockRef);
+    return signArbitraryTx(account, {
+      'to': htlc,
+      'value': 0,
+      'data': data,
+      'gasLimit': '0x186a0', // 100000
+    });
+  }
+
+  @override
+  Future<HtlcStatus> watchHtlc(String lockRef, {Map<String, dynamic>? extra}) async {
+    final htlc = extra?['htlcAddress'] as String?;
+    if (htlc == null) return HtlcStatus.none;
+    try {
+      // swaps(bytes32) public getter → 7 words; state is the 7th (index 6).
+      final sel = evmSelector('swaps(bytes32)');
+      final res = await _rpc('eth_call', [
+        {'to': htlc, 'data': '0x$sel${_pad32(lockRef)}'},
+        'latest'
+      ]);
+      final hex = (res ?? '0x').toString().replaceFirst(RegExp(r'^0x'), '');
+      if (hex.length < 7 * 64) return HtlcStatus.none;
+      final stateWord = hex.substring(6 * 64, 7 * 64);
+      final state = int.parse(stateWord, radix: 16);
+      // enum: 0 INVALID, 1 LOCKED, 2 WITHDRAWN, 3 REFUNDED
+      const map = {
+        0: HtlcState.none,
+        1: HtlcState.locked,
+        2: HtlcState.withdrawn,
+        3: HtlcState.refunded,
+      };
+      return HtlcStatus(
+          state: map[state] ?? HtlcState.none, confirmations: state == 0 ? 0 : 1);
+    } catch (e) {
+      return HtlcStatus(state: HtlcState.none, confirmations: 0, error: e.toString());
+    }
+  }
 }

@@ -144,25 +144,46 @@ class SwapOrchestrator {
   }
 
   Future<void> _htlcLock(SwapRecord r, SwapStep step) async {
-    if (r.ourLockRef != null) {
-      // Already locked; just report it again (idempotent) and wait.
-      await relay.step(r.swapId, 'locked', payload: {'lockRef': r.ourLockRef});
-      r.phase = SwapPhase.awaitingCounterparty;
-      await store.put(r);
-      return;
-    }
     final aa = resolve(r.ourLeg.chain);
     if (aa == null) throw StateError('no wallet account for ${r.ourLeg.chain}');
     final adapter = aa.adapter;
     if (adapter is! HtlcCapable) {
       throw StateError('${r.ourLeg.chain} is not HTLC-capable');
     }
+
+    // Canonical lockRef already resolved → just (re)report it. Idempotent.
+    if (r.ourLockRef != null) {
+      await relay.step(r.swapId, 'locked',
+          payload: {'lockRef': r.ourLockRef, if (r.ourLockExtra != null) 'extra': r.ourLockExtra});
+      r.phase = SwapPhase.awaitingCounterparty;
+      await store.put(r);
+      return;
+    }
+
+    // Broadcast earlier but lockRef not yet resolvable (EVM/BLOCK receipt pending)
+    // → try to resolve now; wait if still unavailable.
+    if (r.ourBroadcastTxid != null) {
+      final provisional = r.ourLockExtra?['provisionalRef'] as String? ?? r.ourBroadcastTxid!;
+      final canonical =
+          await adapter.resolveLockRef(provisional, r.ourBroadcastTxid!, extra: r.ourLockExtra);
+      if (canonical == null) return; // not mined yet; retry next drive
+      r.ourLockRef = canonical;
+      await store.put(r);
+      await relay.step(r.swapId, 'locked',
+          payload: {'lockRef': canonical, 'txid': r.ourBroadcastTxid, if (r.ourLockExtra != null) 'extra': r.ourLockExtra});
+      r.phase = SwapPhase.awaitingCounterparty;
+      await store.put(r);
+      return;
+    }
+
+    // First time: build, approve, broadcast.
     final hlHex = step.hashlock ?? r.hashlockHex;
     if (hlHex == null) throw StateError('swap ${r.swapId}: no hashlock');
     final tl = step.timelock ?? r.ourTimelock;
     if (tl == null) throw StateError('swap ${r.swapId}: no timelock');
-    final isHeight = (step.timelockKind ?? (r.isHeightTimelock ? 'blockHeight' : 'unixTime')) ==
-        'blockHeight';
+    final isHeight =
+        (step.timelockKind ?? (r.isHeightTimelock ? 'blockHeight' : 'unixTime')) == 'blockHeight';
+    final contractAddr = step.htlcAddress;
     final req = HtlcLockRequest(
       hashlock: _hexToBytes(hlHex),
       timelock: isHeight ? HtlcTimelock.blockHeight(tl) : HtlcTimelock.unixSeconds(tl),
@@ -170,6 +191,7 @@ class SwapOrchestrator {
       asset: r.ourLeg.asset,
       amount: r.ourLeg.amount,
       refundAddress: aa.account.address,
+      contractAddress: contractAddr,
     );
     r.phase = SwapPhase.awaitingOurLock;
     await store.put(r);
@@ -177,18 +199,24 @@ class SwapOrchestrator {
     if (!await approve(lock.lockTx, r, 'lock')) return; // user deferred
     final b = await adapter.broadcast(lock.lockTx);
     r
-      ..ourLockRef = lock.lockRef
-      ..ourLockExtra = lock.extra
+      ..ourLockExtra = {...?lock.extra, 'provisionalRef': lock.lockRef}
       ..ourBroadcastTxid = b.txid
       ..ourTimelock = tl
       ..isHeightTimelock = isHeight
       ..hashlockHex = hlHex
       ..phase = SwapPhase.ourLockPending;
     await store.put(r);
-    await relay.step(r.swapId, 'locked',
-        payload: {'lockRef': lock.lockRef, 'txid': b.txid, if (lock.extra != null) 'extra': lock.extra});
-    r.phase = SwapPhase.awaitingCounterparty;
-    await store.put(r);
+
+    // Resolve immediately when possible (UTXO/Kaspa/Solana): provisional == canonical.
+    final canonical = await adapter.resolveLockRef(lock.lockRef, b.txid, extra: r.ourLockExtra);
+    if (canonical != null) {
+      r.ourLockRef = canonical;
+      await store.put(r);
+      await relay.step(r.swapId, 'locked',
+          payload: {'lockRef': canonical, 'txid': b.txid, if (lock.extra != null) 'extra': lock.extra});
+      r.phase = SwapPhase.awaitingCounterparty;
+      await store.put(r);
+    }
   }
 
   Future<void> _htlcWithdraw(SwapRecord r, SwapStep step) async {
@@ -208,11 +236,17 @@ class SwapOrchestrator {
     }
     final lockRef = step.lockRef ?? r.theirLockRef;
     if (lockRef == null) throw StateError('swap ${r.swapId}: no counterparty lockRef to withdraw');
-    r.theirLockRef = lockRef;
-    r.phase = SwapPhase.claiming;
+    final extra = <String, dynamic>{
+      ...?((step.payload?['extra'] as Map?)?.cast<String, dynamic>()),
+      ...?r.theirLockExtra,
+      if (step.htlcAddress != null) 'htlcAddress': step.htlcAddress,
+    };
+    r
+      ..theirLockRef = lockRef
+      ..theirLockExtra = extra
+      ..phase = SwapPhase.claiming;
     await store.put(r);
-    final tx = await adapter.buildHtlcWithdraw(aa.account, lockRef, preimage,
-        extra: (step.payload?['extra'] as Map?)?.cast<String, dynamic>() ?? r.theirLockExtra);
+    final tx = await adapter.buildHtlcWithdraw(aa.account, lockRef, preimage, extra: extra);
     if (!await approve(tx, r, 'withdraw')) return;
     final b = await adapter.broadcast(tx);
     r.claimTxid = b.txid;

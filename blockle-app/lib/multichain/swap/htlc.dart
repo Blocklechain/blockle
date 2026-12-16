@@ -39,7 +39,13 @@ class HtlcLockRequest {
     required this.asset,
     required this.amount,
     required this.refundAddress,
+    this.contractAddress,
   });
+
+  /// For contract-based chains (EVM, Solana program, BLOCK), the deployed HTLC
+  /// contract/program address for this chain+network, supplied by the relay.
+  /// Null for UTXO/Kaspa, where the lock is a per-swap script address.
+  final String? contractAddress;
 
   /// 32-byte H = hash(preimage). sha256 for SHA-256 chains, blake2b-256 for BLOCK.
   final Uint8List hashlock;
@@ -111,6 +117,20 @@ mixin HtlcCapable on ChainAdapter {
 
   /// Build + SIGN the lock. Does NOT broadcast.
   Future<HtlcLock> buildHtlcLock(DerivedAccount account, HtlcLockRequest req);
+
+  /// Resolve the canonical, counterparty-usable lockRef once the lock tx is
+  /// broadcast. For UTXO/Kaspa/Solana the provisional ref (the P2WSH/P2SH address
+  /// or chosen PDA seed) IS canonical and known at build time, so the default
+  /// returns it unchanged. EVM/BLOCK compute the id on-chain (keccak of params +
+  /// an internal nonce / a deployed address), so they override this to read it
+  /// from the mined receipt — returning null while the receipt isn't available
+  /// yet, which tells the orchestrator to wait and retry.
+  Future<String?> resolveLockRef(
+    String provisionalRef,
+    String broadcastTxid, {
+    Map<String, dynamic>? extra,
+  }) async =>
+      provisionalRef;
 
   /// Build + SIGN the withdraw (claim) leg, revealing [preimage]. Does NOT
   /// broadcast. [lockRef]/[extra] come from the counterparty's confirmed lock.
