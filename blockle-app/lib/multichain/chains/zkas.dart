@@ -1106,6 +1106,20 @@ class ZkasAdapter implements ChainAdapter {
     await _resetScanState(await _cacheDirectory());
   }
 
+  /// The wallet's 96-byte **watch-only Full Viewing Key**, derived from the BIP39
+  /// [rootSeed]. It can SEE the shielded balance + full receive history but can
+  /// NEVER spend. This is the credential to export for a watch-only scan or to
+  /// diagnose a balance (ZKas has no per-address private key — the seed is the
+  /// spending backup). Returns null when the shielded engine isn't available
+  /// (e.g. web) or derivation fails — never throws into the caller.
+  Uint8List? viewingKeyFromRoot(Uint8List rootSeed) {
+    try {
+      return _ffi.fvkFromRoot(rootSeed);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Map a wall-clock [whenMs] to a DAA score from two signed time-anchors
   /// (segment 0's and the tip segment's last-block (daa, timestamp)), biased
   /// [segmentDaa] (one segment) EARLIER. null when the date is at/under genesis

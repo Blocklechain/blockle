@@ -28,6 +28,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../multichain/chains/zkas.dart';
 import '../multichain/wallet_export.dart' as wx;
 import '../state/app_state.dart';
 import '../state/multichain_controller.dart';
@@ -287,6 +288,28 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
     }
     final block = r.block;
     if (block != null) out.add(_keyCard('block', block));
+    // ZKas (shielded) has no per-address private key — the seed is the spending
+    // backup. Surface the WATCH-ONLY viewing key: it sees the shielded balance +
+    // receive history but can never spend. Useful for a watch-only scan or to
+    // diagnose a balance. Derived here from the revealed seed; null off-device.
+    if (mn != null) {
+      final fvkHex = _zkasViewingKeyHex(mn.seedHex);
+      if (fvkHex != null) {
+        out.add(_head('ZKAS VIEWING KEY (WATCH-ONLY)'));
+        out.add(const Padding(
+          padding: EdgeInsets.only(top: BkSpace.md),
+          child: BkNotice(
+            tone: BkTone.info,
+            icon: Icons.visibility_outlined,
+            message:
+                'Sees your shielded ZKAS balance and receive history — it CANNOT spend. '
+                'Anyone you give it to can view that history, so treat it as private. '
+                'To move or recover ZKAS you need your recovery phrase above, not this key.',
+          ),
+        ));
+        out.add(_block('ZKas viewing key (hex)', fvkHex));
+      }
+    }
     final dumps = r.dumps;
     if (dumps != null && dumps.isNotEmpty) {
       out.add(_head('BITCOIN-CORE IMPORTWALLET DUMPS'));
@@ -296,6 +319,30 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
     }
     return out;
   }
+
+  /// Derive the watch-only ZKas Full Viewing Key (hex) from the revealed BIP39
+  /// seed. Returns null off-device (web) or if derivation fails — never throws.
+  String? _zkasViewingKeyHex(String seedHex) {
+    try {
+      final fvk = ZkasAdapter().viewingKeyFromRoot(_hexToBytes(seedHex));
+      if (fvk == null) return null;
+      return _bytesToHex(fvk);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Uint8List _hexToBytes(String hex) {
+    final h = hex.startsWith('0x') ? hex.substring(2) : hex;
+    final out = Uint8List(h.length ~/ 2);
+    for (var i = 0; i < out.length; i++) {
+      out[i] = int.parse(h.substring(i * 2, i * 2 + 2), radix: 16);
+    }
+    return out;
+  }
+
+  static String _bytesToHex(Uint8List b) =>
+      [for (final x in b) x.toRadixString(16).padLeft(2, '0')].join();
 
   /// Section eyebrow. Kept uppercase: these headings separate secrets, and the
   /// extra weight is the point.
