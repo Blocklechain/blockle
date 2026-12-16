@@ -397,7 +397,7 @@ class _LiquidityScreenState extends State<LiquidityScreen> {
     final svc = context.read<LiquidityService>();
     // Sort the pickable coins by how much liquidity each pool actually has — the
     // deepest first — so the user sees where a swap will fill best.
-    final coins = [...kMoonPayCoins]
+    final coins = [...kPairableCoins]
       ..sort((a, b) => svc.availableLiquidityUsd(b).compareTo(svc.availableLiquidityUsd(a)));
     final picked = await bkShowSheet<String>(
       context,

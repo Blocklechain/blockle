@@ -81,5 +81,18 @@
 			</array>
 		</dict>
 	</array>
+	<!-- Background refresh of the shielded ZKas balance (watch-only resume scan).
+	     `processing` is the BGTaskScheduler path workmanager's registerTask uses;
+	     `fetch` covers the legacy app-refresh path. The permitted identifier MUST
+	     match kZkasBgTaskId (background_sync.dart) and the AppDelegate registration. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>org.blockle.bg.zkasSync</string>
+	</array>
 </dict>
 </plist>

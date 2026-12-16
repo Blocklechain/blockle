@@ -1,7 +1,7 @@
 name: blockle_app
 description: "Blockle — shop with crypto: post-quantum wallet, marketplace & dApp browser"
 publish_to: 'none'
-version: 0.9.2+10
+version: 0.9.3+10
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -43,6 +43,11 @@ dependencies:
   # Authenticated with biometricOnly:false so the phone passcode is accepted
   # when biometrics are unavailable or fail.
   local_auth: ^2.3.0
+  # Background balance sync: iOS BGTaskScheduler + Android WorkManager run a
+  # headless Dart task that resume-scans the shielded ZKas balance while the app
+  # is backgrounded (watch-only, via the stored full viewing key). See
+  # lib/services/background_sync.dart.
+  workmanager: ^0.5.2
 
 dev_dependencies:
   flutter_lints: ^4.0.0

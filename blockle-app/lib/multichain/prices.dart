@@ -40,6 +40,12 @@ const Map<String, String> kCoingeckoIds = {
   'POL': 'matic-network',
   'MATIC': 'matic-network',
   'HYPE': 'hyperliquid',
+  // Blockle-native chains the wallet holds. `kaspa` and `zkas` are the ZKas-
+  // network (zkas.info) coins — NOT `zkasino`, a different ETH token. Both are
+  // listed on CoinGecko (and so resolve through the server proxy and the
+  // DeFiLlama `coingecko:` fallback too), giving a reliable public USD price.
+  'KAS': 'kaspa',
+  'ZKAS': 'zkas',
 };
 
 /// Wallet chain id → CoinGecko asset-platform id (for token contract pricing).

@@ -11,6 +11,7 @@ import 'state/wallet_controller.dart';
 import 'state/liquidity_controller.dart';
 import 'state/dev_settings.dart';
 import 'services/local_notifications.dart';
+import 'services/background_sync.dart';
 import 'theme.dart';
 import 'ui/components.dart';
 import 'ui/tokens.dart';
@@ -32,6 +33,10 @@ void main() {
   LocalNotifications.instance.init().then((_) => LocalNotifications.instance.requestPermission());
   // The Blockle Liquidity treasury: load persisted reserves + refresh coin prices.
   LiquidityService.instance.init();
+  // Background refresh of the shielded ZKas balance (watch-only; resume-scan).
+  // Fire-and-forget + fail-soft — a platform that refuses it just syncs in the
+  // foreground as before.
+  initZkasBackgroundSync();
   // Developer mode (off by default) — gates the Developer Tools + per-chain testnets.
   DevSettings.instance.init();
   final app = AppState()..bootstrap();
