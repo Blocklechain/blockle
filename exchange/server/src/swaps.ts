@@ -17,7 +17,6 @@
 import * as crypto from "crypto";
 import type { DB } from "./db";
 import { audit } from "./db";
-import { hash160 } from "./btc";
 import { htlcTarget, type Config, type HtlcTarget } from "./config";
 
 export type SwapState =
@@ -449,14 +448,21 @@ export class SwapEngine {
 
 // ---- per-chain HTLC leg semantics -----------------------------------------
 //
-// The shared protocol uses sha256(preimage) as the canonical hashlock. Bitcoin
-// Script's HTLC redeem path uses OP_HASH160 == ripemd160(sha256(preimage)), so
-// a BTC leg locks against hash160(preimage) — the SAME preimage, hashed the way
-// Bitcoin Script checks it. Both legs are satisfied by the one revealed secret.
+// The shared protocol uses sha256(preimage) as the canonical hashlock, and EVERY
+// leg MUST lock against that SAME sha256 hashlock. This is not a stylistic choice:
+// the counterparty building the second leg only ever learns the published
+// hashlock H = sha256(s), never the secret s, so it CANNOT compute any other hash
+// of s (e.g. hash160(s) = ripemd160(sha256(s))) to build a differently-hashed
+// lock. Both legs therefore commit to sha256(s); revealing s on-chain to claim one
+// leg satisfies the other. The Bitcoin leg's committed builder
+// (exchange/contracts/btc/src/htlc.js) uses OP_SHA256 <H> OP_EQUAL for exactly this
+// reason — NOT OP_HASH160. (Historic note: legHints once returned hash160 for BTC;
+// that was a bug — a client following it would build a script the preimage can
+// never open from the counterparty's side.)
 
 export interface LegHints {
   /** how the client must hash the preimage when building this leg's HTLC. */
-  hashAlgo: "sha256" | "hash160";
+  hashAlgo: "sha256";
   /** the hashlock value for this leg, hex (no 0x). */
   hashlock: string;
   /** what the leg's timelock encodes. */
@@ -469,21 +475,20 @@ export interface LegHints {
 
 /** Derive the hashlock + timelock semantics a given chain's HTLC leg needs,
  *  from the swap's canonical sha256 hashlock and (for BTC) the preimage. */
-export function legHints(chain: string, sha256Hashlock: string, preimageHex?: string): LegHints {
-  if (chain === "bitcoin" || chain === "btc") {
-    // OP_HASH160 over the preimage. Needs the preimage to compute; falls back
-    // to just announcing the algo when the preimage is not being revealed.
-    let h = "";
-    if (preimageHex) {
-      const d = hash160(Buffer.from(preimageHex, "hex"));
-      h = Buffer.from(d).toString("hex");
-    }
+export function legHints(chain: string, sha256Hashlock: string, _preimageHex?: string): LegHints {
+  if (chain === "bitcoin" || chain === "btc" || chain === "litecoin" || chain === "ltc" ||
+      chain === "dogecoin" || chain === "doge" || chain === "bitcoincash" || chain === "bch" ||
+      chain === "kaspa" || chain === "kas") {
+    // Bitcoin-Script-family HTLC (incl. the UTXO forks and Kaspa, whose script
+    // engine is Bitcoin-derived): OP_SHA256 <H> OP_EQUAL on the redeem branch,
+    // CLTV refund. The hashlock is the canonical sha256 H — same as every other
+    // leg (see the block comment above for why it MUST be sha256, not hash160).
     return {
-      hashAlgo: "hash160",
-      hashlock: h,
-      timelockKind: "unixTime",
+      hashAlgo: "sha256",
+      hashlock: sha256Hashlock,
+      timelockKind: chain === "kaspa" || chain === "kas" ? "blockHeight" : "unixTime",
       timelockUnit: "seconds",
-      note: "Bitcoin Script HTLC: OP_HASH160 <h> redeem, OP_CHECKLOCKTIMEVERIFY refund (nLockTime = unix seconds).",
+      note: "Bitcoin-Script HTLC: OP_SHA256 <H> OP_EQUAL redeem, OP_CHECKLOCKTIMEVERIFY refund.",
     };
   }
   if (chain === "sui") {
