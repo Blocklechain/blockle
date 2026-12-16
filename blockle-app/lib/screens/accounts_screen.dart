@@ -223,14 +223,6 @@ class _AccountsScreenState extends State<AccountsScreen> {
             icon: exists ? Icons.lock_open_rounded : Icons.add_rounded,
             onPressed: () => exists ? _unlockVaultSheet(c) : _setupVaultSheet(c),
           ),
-          if (exists && c.vaultUnlocked) ...[
-            BkSpace.gapSm,
-            BkButton.secondary(
-              label: 'Speed up ZKas sync',
-              icon: Icons.bolt_outlined,
-              onPressed: () => _zkasFundedSinceSheet(c),
-            ),
-          ],
           if (!exists) ...[
             BkSpace.gapSm,
             BkButton.secondary(
@@ -362,6 +354,20 @@ class _AccountsScreenState extends State<AccountsScreen> {
           if (loading && chain == 'zkas') ...[
             BkSpace.gapSm,
             const _ZkasScanBar(),
+          ],
+          // Shielded sync is slow the first time; let the user scan only from
+          // when they were funded. Right here next to the sync bar so it's
+          // findable exactly when the wait is happening.
+          if (chain == 'zkas') ...[
+            BkSpace.gapSm,
+            Align(
+              alignment: Alignment.centerLeft,
+              child: BkButton.ghost(
+                label: 'Speed up ZKas sync',
+                icon: Icons.bolt_outlined,
+                onPressed: () => _zkasFundedSinceSheet(c),
+              ),
+            ),
           ],
           BkSpace.gapMd,
           if (addr.isEmpty)
