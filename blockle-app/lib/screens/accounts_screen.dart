@@ -784,31 +784,36 @@ class _AccountsScreenState extends State<AccountsScreen> {
   /// shielded scan skips history before the wallet could hold funds — the fast
   /// path for a wallet that was set up before this feature existed.
   Future<void> _zkasFundedSinceSheet(MultichainController c) async {
-    DateTime? picked;
+    // picked is a ValueNotifier (not a plain local) so BOTH the body and the
+    // Apply button — which lives in `actions`, a sibling of the body, not a
+    // descendant — rebuild when a date is chosen. (A StatefulBuilder here only
+    // rebuilds the body, which left Apply stuck disabled.)
+    final picked = ValueNotifier<DateTime?>(null);
     final res = await bkShowSheet<String>(
       context,
       title: 'Speed up ZKas sync',
       subtitle: 'ZKas is shielded, so the balance is scanned on-device. If you only '
           'received ZKAS recently, scan from that date for a much faster sync. Your '
           'balance stays exact — the date is applied conservatively (a little early).',
-      builder: (_) => StatefulBuilder(
-        builder: (sheetCtx, setSheet) => Column(
+      builder: (_) => ValueListenableBuilder<DateTime?>(
+        valueListenable: picked,
+        builder: (_, date, __) => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             BkTile(
               title: 'Funded since',
-              subtitle: picked == null ? 'No date chosen' : _fmtDate(picked!),
+              subtitle: date == null ? 'No date chosen' : _fmtDate(date),
               trailing: BkButton.ghost(
-                label: picked == null ? 'Pick date' : 'Change',
+                label: date == null ? 'Pick date' : 'Change',
                 onPressed: () async {
                   final now = DateTime.now();
                   final d = await showDatePicker(
                     context: context,
-                    initialDate: picked ?? now,
+                    initialDate: date ?? now,
                     firstDate: DateTime(2024),
                     lastDate: now,
                   );
-                  if (d != null) setSheet(() => picked = d);
+                  if (d != null) picked.value = d;
                 },
               ),
             ),
@@ -816,8 +821,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
           ],
         ),
       ),
-      actions: Builder(
-        builder: (sheetCtx) => Row(
+      actions: ValueListenableBuilder<DateTime?>(
+        valueListenable: picked,
+        builder: (sheetCtx, date, __) => Row(
           children: [
             Expanded(
               child: BkButton.secondary(
@@ -829,7 +835,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
             Expanded(
               child: BkButton.primary(
                 label: 'Apply',
-                onPressed: picked == null
+                onPressed: date == null
                     ? null
                     : () => Navigator.of(sheetCtx).pop('apply'),
               ),
@@ -838,11 +844,13 @@ class _AccountsScreenState extends State<AccountsScreen> {
         ),
       ),
     );
-    if (res == 'apply' && picked != null) {
-      final ok = await c.setZkasFundedSince(picked!);
+    final chosen = picked.value;
+    picked.dispose();
+    if (res == 'apply' && chosen != null) {
+      final ok = await c.setZkasFundedSince(chosen);
       _snack(
           ok
-              ? 'ZKas will scan from ${_fmtDate(picked!)} on the next refresh.'
+              ? 'ZKas will scan from ${_fmtDate(chosen)} on the next refresh.'
               : 'ZKas is not available on this wallet.',
           tone: ok ? BkTone.good : BkTone.bad);
     } else if (res == 'clear') {
