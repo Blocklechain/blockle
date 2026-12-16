@@ -222,9 +222,17 @@ void _zkasScanIsolate(SendPort toMain) {
               ['snapshot', TransferableTypedData.fromList([cp]), ts, leaf]);
         case 'finish':
           final bal = ffi!.scannerBalance(handle!);
+          // Dump the shielded history this scan folded in (before freeing the
+          // scanner) so the adapter can persist + merge it for the activity feed.
+          Uint8List hist;
+          try {
+            hist = ffi!.scannerHistory(handle!);
+          } catch (_) {
+            hist = Uint8List(0); // old engine without the symbol → no history
+          }
           ffi!.freeScanner(handle!);
           handle = null;
-          toMain.send(['balance', bal]);
+          toMain.send(['balance', bal, TransferableTypedData.fromList([hist])]);
           fromMain.close();
       }
     } catch (e) {
@@ -518,6 +526,7 @@ class ZkasAdapter implements ChainAdapter {
               .emit(ZkasScanProgress('Scanning', from + done, segs.length)),
           onSnapshot: (uptoIndex, cpBytes, treeSize, leaf) => _persistCheckpoint(
               dir, address, segs, uptoIndex, cpBytes, treeSize, leaf),
+          onHistory: (blob) => _mergeHistory(dir, address, blob),
         );
       } finally {
         await prefetch; // let the prefetcher settle before the pass returns
@@ -671,6 +680,7 @@ class ZkasAdapter implements ChainAdapter {
     required Future<void> Function(
             int uptoIndex, Uint8List cp, int treeSize, Uint8List? leaf)
         onSnapshot,
+    Future<void> Function(Uint8List historyBlob)? onHistory,
   }) async {
     final fromWorker = ReceivePort();
     final isolate = await Isolate.spawn(_zkasScanIsolate, fromWorker.sendPort);
@@ -754,6 +764,14 @@ class ZkasAdapter implements ChainAdapter {
       toWorker.send(const ['finish']);
       final b = await next() as List;
       if (b[0] == 'error') throw StateError('${b[1]}');
+      if (onHistory != null && b.length > 2 && b[2] != null) {
+        try {
+          final hist = (b[2] as TransferableTypedData).materialize().asUint8List();
+          if (hist.isNotEmpty) await onHistory(hist);
+        } catch (_) {
+          // History is best-effort; never let it fail a successful balance scan.
+        }
+      }
       return b[1] as int;
     } finally {
       await sub.cancel();
@@ -1117,6 +1135,106 @@ class ZkasAdapter implements ChainAdapter {
       return _ffi.fvkFromRoot(rootSeed);
     } catch (_) {
       return null;
+    }
+  }
+
+  // ---- shielded transaction history ----------------------------------------
+  //
+  // The engine records a HistoryEntry per shielded receive/send/coinbase during a
+  // scan and exposes them via the `zkas_scanner_history` FFI. A scan only dumps
+  // what IT folded in (an incremental checkpoint scan = only the new blocks), so
+  // we persist + merge by (txid,kind,daa) across refreshes. Shielded history is
+  // private: it lives only on-device, derived from the wallet's own notes — no
+  // public explorer can produce it.
+
+  Future<File?> _historyFile(Directory? dir) async {
+    final d = dir ?? await _cacheDirectory();
+    return d == null ? null : File('${d.path}/zkas-history.json');
+  }
+
+  /// Decode the engine history blob (u32 LE count, then fixed 65-byte records:
+  /// kind(u8) | amount(u64 LE) | fee(u64 LE) | daa(u64 LE) | ts_ms(u64 LE) |
+  /// txid(32)) into row maps. Pure + testable.
+  static List<Map<String, dynamic>> decodeHistoryBlob(Uint8List b) {
+    if (b.length < 4) return const [];
+    final bd = ByteData.sublistView(b);
+    final count = bd.getUint32(0, Endian.little);
+    const rec = 65;
+    const kinds = ['coinbase', 'received', 'sent'];
+    final rows = <Map<String, dynamic>>[];
+    var off = 4;
+    for (var i = 0; i < count && off + rec <= b.length; i++) {
+      final kind = b[off];
+      rows.add({
+        'txid': _bytesToHex(b.sublist(off + 33, off + 65)),
+        'kind': kinds[kind < 0 || kind > 2 ? 1 : kind],
+        'amount': bd.getUint64(off + 1, Endian.little),
+        'fee': bd.getUint64(off + 9, Endian.little),
+        'daa': bd.getUint64(off + 17, Endian.little),
+        'ts': bd.getUint64(off + 25, Endian.little),
+      });
+      off += rec;
+    }
+    return rows;
+  }
+
+  static String _histKey(Map<String, dynamic> r) =>
+      '${r['txid']}:${r['kind']}:${r['daa']}';
+
+  static String _bytesToHex(List<int> b) =>
+      [for (final x in b) x.toRadixString(16).padLeft(2, '0')].join();
+
+  /// Merge a freshly-dumped history blob into the persisted per-address store,
+  /// deduped by (txid,kind,daa) and sorted newest-first. Atomic temp→rename.
+  Future<void> _mergeHistory(Directory? dir, String address, Uint8List blob) async {
+    try {
+      final f = await _historyFile(dir);
+      if (f == null) return;
+      final fresh = decodeHistoryBlob(blob);
+      if (fresh.isEmpty) return;
+      final store = <String, Map<String, dynamic>>{};
+      if (await f.exists()) {
+        final existing = jsonDecode(await f.readAsString());
+        final byAddr = (existing is Map) ? existing[address] : null;
+        if (byAddr is List) {
+          for (final r in byAddr.cast<Map>()) {
+            store[_histKey(r.cast<String, dynamic>())] = r.cast<String, dynamic>();
+          }
+        }
+      }
+      for (final r in fresh) {
+        store[_histKey(r)] = r;
+      }
+      final merged = store.values.toList()
+        ..sort((a, b) => (b['daa'] as int).compareTo(a['daa'] as int));
+      // Preserve other addresses' history in the same file.
+      Map<String, dynamic> all = {};
+      if (await f.exists()) {
+        final existing = jsonDecode(await f.readAsString());
+        if (existing is Map) all = existing.cast<String, dynamic>();
+      }
+      all[address] = merged;
+      final tmp = File('${f.path}.tmp');
+      await tmp.writeAsString(jsonEncode(all));
+      await tmp.rename(f.path);
+    } catch (_) {
+      // History is best-effort — never throw into the scan/balance path.
+    }
+  }
+
+  /// The persisted shielded history rows for [address], newest-first. Each row:
+  /// {txid, kind: coinbase|received|sent, amount(sompi int), fee, daa, ts(ms)}.
+  /// Empty when nothing has been scanned yet or the store is unavailable.
+  Future<List<Map<String, dynamic>>> historyRows(String address) async {
+    try {
+      final f = await _historyFile(null);
+      if (f == null || !await f.exists()) return const [];
+      final all = jsonDecode(await f.readAsString());
+      final rows = (all is Map) ? all[address] : null;
+      if (rows is! List) return const [];
+      return rows.cast<Map>().map((e) => e.cast<String, dynamic>()).toList();
+    } catch (_) {
+      return const [];
     }
   }
 

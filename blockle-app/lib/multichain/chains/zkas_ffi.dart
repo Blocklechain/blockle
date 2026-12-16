@@ -119,6 +119,9 @@ class ZkasFfi {
         _scannerCheckpoint =
             lib.lookupFunction<_ScannerCheckpointC, _ScannerCheckpointDart>(
                 'zkas_scanner_checkpoint'),
+        _scannerHistory =
+            lib.lookupFunction<_ScannerCheckpointC, _ScannerCheckpointDart>(
+                'zkas_scanner_history'),
         _bytesFree =
             lib.lookupFunction<_BytesFreeC, _BytesFreeDart>('zkas_bytes_free'),
         _scannerTreeSize =
@@ -154,6 +157,7 @@ class ZkasFfi {
   final _ScannerFreeDart _scannerFree;
   final _ScannerFromCpDart _scannerFromCheckpoint;
   final _ScannerCheckpointDart _scannerCheckpoint;
+  final _ScannerCheckpointDart _scannerHistory;
   final _BytesFreeDart _bytesFree;
   final _ScannerTreeSizeDart _scannerTreeSize;
   final _ScannerFrontierLeafDart _scannerFrontierLeaf;
@@ -336,6 +340,25 @@ class ZkasFfi {
       final len = lenOut.value;
       try {
         // Copy out of native memory before freeing it.
+        return Uint8List.fromList(ptr.asTypedList(len));
+      } finally {
+        _bytesFree(ptr, len);
+      }
+    } finally {
+      malloc.free(lenOut);
+    }
+  }
+
+  /// Dump the scanner's recorded shielded history blob (see `zkas_scanner_history`
+  /// / `Scanner::history_blob`). Returns the raw bytes (u32 count + fixed 65-byte
+  /// records); an empty/`[0,0,0,0]` result just means no history this session.
+  Uint8List scannerHistory(Pointer<Void> handle) {
+    final lenOut = malloc<IntPtr>();
+    try {
+      final ptr = _scannerHistory(handle, lenOut);
+      if (ptr == nullptr) return Uint8List(0);
+      final len = lenOut.value;
+      try {
         return Uint8List.fromList(ptr.asTypedList(len));
       } finally {
         _bytesFree(ptr, len);
