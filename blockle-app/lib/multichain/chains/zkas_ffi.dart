@@ -65,6 +65,22 @@ typedef _ScannerFromFvkCpC = Pointer<Void> Function(
 typedef _ScannerFromFvkCpDart = Pointer<Void> Function(
     Pointer<Uint8>, int, Pointer<Uint8>, int);
 
+// Wallet BIRTHDAY: start a scanner at a signed manifest frontier (size + 32-byte
+// leaf + flattened 32-byte ommers), skipping all history before it. Same arg
+// shape for the seed and the watch-only (FVK) paths: (cred, credLen, size, leaf,
+// ommers, ommersCount).
+typedef _ScannerFromFrontierC = Pointer<Void> Function(
+    Pointer<Uint8>, IntPtr, Uint64, Pointer<Uint8>, Pointer<Uint8>, IntPtr);
+typedef _ScannerFromFrontierDart = Pointer<Void> Function(
+    Pointer<Uint8>, int, int, Pointer<Uint8>, Pointer<Uint8>, int);
+
+// Read a segment's last-block (daa, timestamp_ms) — two anchors map a "funded
+// since" date to a birthday start segment with no assumed block rate.
+typedef _SegAnchorC = Int32 Function(
+    Pointer<Uint8>, IntPtr, Uint64, Pointer<Uint64>, Pointer<Uint64>);
+typedef _SegAnchorDart = int Function(
+    Pointer<Uint8>, int, int, Pointer<Uint64>, Pointer<Uint64>);
+
 /// One hash-checked segment to feed the scanner, in manifest order.
 class ZkasSegment {
   const ZkasSegment(this.index, this.bytes);
@@ -118,7 +134,15 @@ class ZkasFfi {
                 'zkas_scanner_new_from_fvk'),
         _scannerFromFvkCheckpoint =
             lib.lookupFunction<_ScannerFromFvkCpC, _ScannerFromFvkCpDart>(
-                'zkas_scanner_new_from_fvk_checkpoint');
+                'zkas_scanner_new_from_fvk_checkpoint'),
+        _scannerFromRootFrontier =
+            lib.lookupFunction<_ScannerFromFrontierC, _ScannerFromFrontierDart>(
+                'zkas_scanner_new_from_root_frontier'),
+        _scannerFromFvkFrontier =
+            lib.lookupFunction<_ScannerFromFrontierC, _ScannerFromFrontierDart>(
+                'zkas_scanner_new_from_fvk_frontier'),
+        _segAnchor = lib.lookupFunction<_SegAnchorC, _SegAnchorDart>(
+            'zkas_segment_time_anchor');
 
   final _AddrFromSeedDart _addressFromSeed;
   final _AddrFromSeedDart _addressFromRootSeed;
@@ -136,6 +160,9 @@ class ZkasFfi {
   final _FvkFromRootDart _fvkFromRoot;
   final _ScannerFromFvkDart _scannerFromFvk;
   final _ScannerFromFvkCpDart _scannerFromFvkCheckpoint;
+  final _ScannerFromFrontierDart _scannerFromRootFrontier;
+  final _ScannerFromFrontierDart _scannerFromFvkFrontier;
+  final _SegAnchorDart _segAnchor;
 
   static ZkasFfi? _instance;
 
@@ -383,6 +410,81 @@ class ZkasFfi {
     } finally {
       malloc.free(fvkBuf);
       malloc.free(cpBuf);
+    }
+  }
+
+  // ---- wallet birthday (fast-sync start) -----------------------------------
+  //
+  // Begin a scan at a signed manifest frontier instead of genesis, so the device
+  // never downloads/decrypts/hashes the history before it. For a brand-new wallet
+  // the birthday is the current tip (→ instant); for a restore it is the frontier
+  // of the segment covering the user's "funded from" date. Balance built from a
+  // birthday equals a full genesis scan (engine-guaranteed: witnesses root to the
+  // tip from the birthday frontier's left siblings).
+
+  /// Build a scanner for [rootSeed] starting at the birthday frontier
+  /// ([size]/[leaf]/[ommers] from the manifest segment's signed `to`). [size] 0
+  /// means genesis (no birthday). Returns null on an inconsistent frontier — the
+  /// caller MUST then full-scan from genesis, never trust a wrong balance. Pair a
+  /// non-null result with [freeScanner].
+  Pointer<Void>? newScannerFromRootFrontier(
+          Uint8List rootSeed, int size, Uint8List? leaf, List<Uint8List> ommers) =>
+      _fromFrontier(_scannerFromRootFrontier, rootSeed, size, leaf, ommers);
+
+  /// Watch-only ([fvk]) birthday start — the background-sync form of
+  /// [newScannerFromRootFrontier].
+  Pointer<Void>? newScannerFromFvkFrontier(
+          Uint8List fvk, int size, Uint8List? leaf, List<Uint8List> ommers) =>
+      _fromFrontier(_scannerFromFvkFrontier, fvk, size, leaf, ommers);
+
+  Pointer<Void>? _fromFrontier(_ScannerFromFrontierDart fn, Uint8List cred,
+      int size, Uint8List? leaf, List<Uint8List> ommers) {
+    if (size > 0 && (leaf == null || leaf.length != 32)) return null;
+    final credBuf = malloc<Uint8>(cred.isEmpty ? 1 : cred.length);
+    final leafBuf = malloc<Uint8>(32);
+    final omBuf = malloc<Uint8>(ommers.isEmpty ? 1 : ommers.length * 32);
+    try {
+      if (cred.isNotEmpty) credBuf.asTypedList(cred.length).setAll(0, cred);
+      if (size > 0) leafBuf.asTypedList(32).setAll(0, leaf!);
+      if (ommers.isNotEmpty) {
+        final omView = omBuf.asTypedList(ommers.length * 32);
+        for (var i = 0; i < ommers.length; i++) {
+          if (ommers[i].length != 32) return null;
+          omView.setAll(i * 32, ommers[i]);
+        }
+      }
+      final h = fn(
+        credBuf,
+        cred.length,
+        size,
+        size > 0 ? leafBuf : nullptr,
+        ommers.isEmpty ? nullptr : omBuf,
+        ommers.length,
+      );
+      return h == nullptr ? null : h;
+    } finally {
+      malloc.free(credBuf);
+      malloc.free(leafBuf);
+      malloc.free(omBuf);
+    }
+  }
+
+  /// The `(daa, timestampMs)` of the last block of hash-checked segment [index],
+  /// or null on a decode failure. Two anchors (segment 0 + the tip segment) give
+  /// an exact daa↔time line for mapping a "funded since" date to a start segment.
+  ({int daa, int tsMs})? segmentTimeAnchor(Uint8List bytes, int index) {
+    final outDaa = malloc<Uint64>();
+    final outTs = malloc<Uint64>();
+    final buf = malloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+    try {
+      if (bytes.isNotEmpty) buf.asTypedList(bytes.length).setAll(0, bytes);
+      final rc = _segAnchor(buf, bytes.length, index, outDaa, outTs);
+      if (rc != 0) return null;
+      return (daa: outDaa.value, tsMs: outTs.value);
+    } finally {
+      malloc.free(outDaa);
+      malloc.free(outTs);
+      malloc.free(buf);
     }
   }
 

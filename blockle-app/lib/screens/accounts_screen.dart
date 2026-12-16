@@ -223,6 +223,14 @@ class _AccountsScreenState extends State<AccountsScreen> {
             icon: exists ? Icons.lock_open_rounded : Icons.add_rounded,
             onPressed: () => exists ? _unlockVaultSheet(c) : _setupVaultSheet(c),
           ),
+          if (exists && c.vaultUnlocked) ...[
+            BkSpace.gapSm,
+            BkButton.secondary(
+              label: 'Speed up ZKas sync',
+              icon: Icons.bolt_outlined,
+              onPressed: () => _zkasFundedSinceSheet(c),
+            ),
+          ],
           if (!exists) ...[
             BkSpace.gapSm,
             BkButton.secondary(
@@ -685,33 +693,62 @@ class _AccountsScreenState extends State<AccountsScreen> {
   Future<void> _setupVaultSheet(MultichainController c) async {
     final pw = TextEditingController();
     final mnemonic = TextEditingController();
+    DateTime? fundedSince;
     final res = await bkShowSheet<bool>(
       context,
       title: 'Add your other chains',
       subtitle: 'One recovery phrase derives your ETH, Base, BTC, LTC, DOGE and '
           'SOL accounts.',
-      builder: (_) => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          BkField(
-            label: 'Recovery phrase (optional)',
-            controller: mnemonic,
-            mono: true,
-            minLines: 2,
-            maxLines: 3,
-            showPaste: true,
-            hintText: 'word word word …',
-            helper: 'Leave blank to generate a brand-new 12-word phrase.',
-          ),
-          BkSpace.gapLg,
-          BkField(
-            label: 'Password for these chains',
-            controller: pw,
-            obscureText: true,
-            helper: 'Needed each time you unlock them on this device.',
-          ),
-          BkSpace.gapSm,
-        ],
+      builder: (_) => StatefulBuilder(
+        builder: (sheetCtx, setSheet) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            BkField(
+              label: 'Recovery phrase (optional)',
+              controller: mnemonic,
+              mono: true,
+              minLines: 2,
+              maxLines: 3,
+              showPaste: true,
+              hintText: 'word word word …',
+              helper: 'Leave blank to generate a brand-new 12-word phrase.',
+              onChanged: (_) => setSheet(() {}),
+            ),
+            // Only a RESTORE needs this — a brand-new wallet syncs instantly
+            // because it can't hold funds from before it existed.
+            if (mnemonic.text.trim().isNotEmpty) ...[
+              BkSpace.gapLg,
+              BkTile(
+                title: 'Funded since (optional)',
+                subtitle: fundedSince == null
+                    ? 'Faster first sync: scan shielded (ZKas) history only from '
+                        'when you first received funds. Leave off to scan it all.'
+                    : 'ZKas scans from ${_fmtDate(fundedSince!)} — much faster.',
+                trailing: BkButton.ghost(
+                  label: fundedSince == null ? 'Pick date' : 'Change',
+                  onPressed: () async {
+                    final now = DateTime.now();
+                    final picked = await showDatePicker(
+                      context: context,
+                      initialDate: fundedSince ?? now,
+                      firstDate: DateTime(2024),
+                      lastDate: now,
+                    );
+                    if (picked != null) setSheet(() => fundedSince = picked);
+                  },
+                ),
+              ),
+            ],
+            BkSpace.gapLg,
+            BkField(
+              label: 'Password for these chains',
+              controller: pw,
+              obscureText: true,
+              helper: 'Needed each time you unlock them on this device.',
+            ),
+            BkSpace.gapSm,
+          ],
+        ),
       ),
       actions: Builder(
         builder: (sheetCtx) => BkButton.primary(
@@ -722,13 +759,93 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
     if (res != true) return;
     try {
+      final phrase = mnemonic.text.trim();
       await c.setupVault(pw.text,
-          mnemonic: mnemonic.text.trim().isEmpty ? null : mnemonic.text.trim());
+          mnemonic: phrase.isEmpty ? null : phrase,
+          fundedSince: phrase.isEmpty ? null : fundedSince);
       await _loadAll();
       _snack('Multi-chain accounts enabled', tone: BkTone.good);
     } catch (e) {
       _snack(e.toString().replaceFirst('Exception: ', ''),
           tone: BkTone.bad, fix: 'Check the phrase and password, then retry.');
+    }
+  }
+
+  static String _fmtDate(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  /// Existing-wallet action: set (or clear) the ZKas "funded since" date so the
+  /// shielded scan skips history before the wallet could hold funds — the fast
+  /// path for a wallet that was set up before this feature existed.
+  Future<void> _zkasFundedSinceSheet(MultichainController c) async {
+    DateTime? picked;
+    final res = await bkShowSheet<String>(
+      context,
+      title: 'Speed up ZKas sync',
+      subtitle: 'ZKas is shielded, so the balance is scanned on-device. If you only '
+          'received ZKAS recently, scan from that date for a much faster sync. Your '
+          'balance stays exact — the date is applied conservatively (a little early).',
+      builder: (_) => StatefulBuilder(
+        builder: (sheetCtx, setSheet) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            BkTile(
+              title: 'Funded since',
+              subtitle: picked == null ? 'No date chosen' : _fmtDate(picked!),
+              trailing: BkButton.ghost(
+                label: picked == null ? 'Pick date' : 'Change',
+                onPressed: () async {
+                  final now = DateTime.now();
+                  final d = await showDatePicker(
+                    context: context,
+                    initialDate: picked ?? now,
+                    firstDate: DateTime(2024),
+                    lastDate: now,
+                  );
+                  if (d != null) setSheet(() => picked = d);
+                },
+              ),
+            ),
+            BkSpace.gapSm,
+          ],
+        ),
+      ),
+      actions: Builder(
+        builder: (sheetCtx) => Row(
+          children: [
+            Expanded(
+              child: BkButton.secondary(
+                label: 'Scan everything',
+                onPressed: () => Navigator.of(sheetCtx).pop('clear'),
+              ),
+            ),
+            BkSpace.gapSm,
+            Expanded(
+              child: BkButton.primary(
+                label: 'Apply',
+                onPressed: picked == null
+                    ? null
+                    : () => Navigator.of(sheetCtx).pop('apply'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (res == 'apply' && picked != null) {
+      final ok = await c.setZkasFundedSince(picked!);
+      _snack(
+          ok
+              ? 'ZKas will scan from ${_fmtDate(picked!)} on the next refresh.'
+              : 'ZKas is not available on this wallet.',
+          tone: ok ? BkTone.good : BkTone.bad);
+    } else if (res == 'clear') {
+      final ok = await c.clearZkasBirthday();
+      _snack(
+          ok
+              ? 'ZKas will scan the full chain on the next refresh.'
+              : 'ZKas is not available on this wallet.',
+          tone: ok ? BkTone.good : BkTone.bad);
     }
   }
 
