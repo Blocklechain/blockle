@@ -190,6 +190,130 @@ class SwapController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ===== P2P ORDER BOOK (wait-for-counterparty) =====
+
+  /// The book for the currently-selected from→to pair.
+  List<OrderBookEntry> book = const [];
+  bool bookLoading = false;
+  String? bookError;
+
+  /// All open orders (browse).
+  List<OrderBookEntry> allOrders = const [];
+  bool allLoading = false;
+
+  /// The deposit instruction to show after posting/taking (maker or taker).
+  OrderDeposit? postedOrder;
+  FillDeposit? openedFill;
+
+  /// Load the orders a user swapping [fromChain]/[fromAsset] → [toChain]/[toAsset]
+  /// can take (orders that give the to-asset and want the from-asset).
+  Future<void> loadBookFor(String fromChain, String fromAsset, String toChain, String toAsset) async {
+    await init();
+    bookLoading = true;
+    bookError = null;
+    notifyListeners();
+    try {
+      book = await _escrow!.ordersFor(fromChain: fromChain, fromAsset: fromAsset, toChain: toChain, toAsset: toAsset);
+    } catch (e) {
+      book = const [];
+      bookError = _friendly(e);
+    } finally {
+      bookLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadAllOrders() async {
+    await init();
+    allLoading = true;
+    notifyListeners();
+    try {
+      allOrders = await _escrow!.ordersAll();
+    } catch (_) {
+      allOrders = const [];
+    } finally {
+      allLoading = false;
+      notifyListeners();
+    }
+  }
+
+  /// Maker: post an order giving [giveAmount] of fromAsset for [wantAmount] of
+  /// toAsset, live [expirySec] seconds. Returns the deposit instruction (also set
+  /// on [postedOrder]); null on error (→ [requestError]).
+  Future<OrderDeposit?> postOrder({
+    required String fromChain,
+    required String fromAsset,
+    required String giveAmount,
+    required String toChain,
+    required String toAsset,
+    required String wantAmount,
+    required int expirySec,
+  }) async {
+    await init();
+    requesting = true;
+    requestError = null;
+    postedOrder = null;
+    notifyListeners();
+    try {
+      final give = await _mc.accounts.accountFor(fromChain); // refund (give) address
+      final recv = await _mc.accounts.accountFor(toChain); // receive (want) address
+      postedOrder = await _escrow!.createOrder(
+        maker: give.address,
+        fromChain: fromChain,
+        fromAsset: fromAsset,
+        giveAmount: giveAmount,
+        toChain: toChain,
+        toAsset: toAsset,
+        wantAmount: wantAmount,
+        receiveTo: recv.address,
+        refundTo: give.address,
+        expirySec: expirySec,
+      );
+      return postedOrder;
+    } catch (e) {
+      requestError = _friendly(e);
+      return null;
+    } finally {
+      requesting = false;
+      notifyListeners();
+    }
+  }
+
+  /// Taker: fill [order] for [giveAmount] of its give asset (partial ok). The
+  /// taker deposits the order's want asset and receives its give asset.
+  Future<FillDeposit?> takeOrder({required OrderBookEntry order, required String giveAmount}) async {
+    await init();
+    requesting = true;
+    requestError = null;
+    openedFill = null;
+    notifyListeners();
+    try {
+      final receive = await _mc.accounts.accountFor(order.giveChain); // taker receives give asset
+      final refund = await _mc.accounts.accountFor(order.wantChain); // taker's want-asset refund
+      openedFill = await _escrow!.fillOrder(
+        orderId: order.orderId,
+        taker: refund.address,
+        giveAmount: giveAmount,
+        receiveTo: receive.address,
+        refundTo: refund.address,
+      );
+      return openedFill;
+    } catch (e) {
+      requestError = _friendly(e);
+      return null;
+    } finally {
+      requesting = false;
+      notifyListeners();
+    }
+  }
+
+  void clearInstruction() {
+    postedOrder = null;
+    openedFill = null;
+    requestError = null;
+    notifyListeners();
+  }
+
   String _friendly(Object e) {
     final s = e.toString();
     if (s.contains('SocketException') ||

@@ -106,6 +106,97 @@ class InstantQuote {
       );
 }
 
+/// One open order in the P2P book: it GIVES [giveRemaining] of [giveAsset]@
+/// [giveChain] and WANTS [wantAsset]@[wantChain] at the rate wantTotal/giveTotal.
+/// A taker swapping wantAsset→giveAsset fills it. [secsLeft] is the time on its
+/// timer at fetch; the UI counts down locally from there.
+class OrderBookEntry {
+  const OrderBookEntry({
+    required this.orderId,
+    required this.giveChain,
+    required this.giveAsset,
+    required this.giveRemaining,
+    required this.giveTotal,
+    required this.wantChain,
+    required this.wantAsset,
+    required this.wantTotal,
+    required this.secsLeft,
+    required this.fetchedAtMs,
+  });
+  final String orderId, giveChain, giveAsset, giveRemaining, giveTotal, wantChain, wantAsset, wantTotal;
+  final int secsLeft, fetchedAtMs;
+
+  static OrderBookEntry fromJson(Map<String, dynamic> j) => OrderBookEntry(
+        orderId: j['orderId'] as String,
+        giveChain: j['giveChain'] as String,
+        giveAsset: j['giveAsset'] as String,
+        giveRemaining: '${j['giveRemaining']}',
+        giveTotal: '${j['giveTotal']}',
+        wantChain: j['wantChain'] as String,
+        wantAsset: j['wantAsset'] as String,
+        wantTotal: '${j['wantTotal']}',
+        secsLeft: (j['secsLeft'] as num?)?.toInt() ?? 0,
+        fetchedAtMs: DateTime.now().millisecondsSinceEpoch,
+      );
+
+  /// Live seconds remaining (counts down from the fetched value).
+  int get liveSecsLeft {
+    final elapsed = (DateTime.now().millisecondsSinceEpoch - fetchedAtMs) ~/ 1000;
+    final v = secsLeft - elapsed;
+    return v < 0 ? 0 : v;
+  }
+}
+
+/// The maker's deposit instruction after posting an order.
+class OrderDeposit {
+  const OrderDeposit({
+    required this.orderId,
+    required this.depositAddress,
+    required this.giveAmount,
+    required this.wantAmount,
+    required this.expiryUnix,
+    this.memo,
+  });
+  final String orderId, depositAddress, giveAmount, wantAmount;
+  final int expiryUnix;
+  final String? memo;
+  static OrderDeposit fromJson(Map<String, dynamic> j) => OrderDeposit(
+        orderId: j['orderId'] as String,
+        depositAddress: j['depositAddress'] as String,
+        giveAmount: '${j['giveAmount']}',
+        wantAmount: '${j['wantAmount']}',
+        expiryUnix: (j['expiry'] as num).toInt(),
+        memo: j['memo'] as String?,
+      );
+}
+
+/// The taker's deposit instruction after opening a fill.
+class FillDeposit {
+  const FillDeposit({
+    required this.fillId,
+    required this.depositAddress,
+    required this.depositAmount,
+    required this.depositAsset,
+    required this.receiveAmount,
+    required this.receiveAsset,
+    required this.expiryUnix,
+    this.memo,
+  });
+  final String fillId, depositAddress, depositAmount, depositAsset, receiveAmount, receiveAsset;
+  final int expiryUnix;
+  final String? memo;
+  static FillDeposit fromJson(Map<String, dynamic> j) => FillDeposit(
+        fillId: j['fillId'] as String,
+        depositAddress: j['depositAddress'] as String,
+        depositAmount: '${j['depositAmount']}',
+        depositAsset: j['depositAsset'] as String,
+        receiveAmount: '${j['receiveAmount']}',
+        receiveAsset: j['receiveAsset'] as String,
+        expiryUnix: (j['expiry'] as num).toInt(),
+        memo: j['memo'] as String?,
+      );
+}
+
 class EscrowClient {
   EscrowClient({
     required this.baseUrl,
@@ -228,5 +319,92 @@ class EscrowClient {
     final j = await _json(HttpReq('GET', _u('/swaps/${Uri.encodeComponent(swapId)}'),
         headers: _headers(auth: true)));
     return EscrowSwapStatus.fromJson((j as Map).cast<String, dynamic>());
+  }
+
+  // ===== P2P ORDER BOOK (wait-for-counterparty) =====
+  // All unauthenticated: the on-chain deposit is the commitment.
+
+  /// Maker: post an order giving [fromAsset] (deposited) for [toAsset] at the
+  /// maker's rate, live for [expirySec] (1h..7d). Returns the deposit instruction.
+  Future<OrderDeposit> createOrder({
+    required String maker,
+    required String fromChain,
+    required String fromAsset,
+    required String giveAmount,
+    required String toChain,
+    required String toAsset,
+    required String wantAmount,
+    required String receiveTo,
+    required String refundTo,
+    required int expirySec,
+  }) async {
+    final j = await _json(HttpReq('POST', _u('/orders'),
+        headers: _headers(),
+        body: jsonEncode({
+          'maker': maker,
+          'fromChain': fromChain,
+          'fromAsset': fromAsset,
+          'giveAmount': giveAmount,
+          'toChain': toChain,
+          'toAsset': toAsset,
+          'wantAmount': wantAmount,
+          'receiveTo': receiveTo,
+          'refundTo': refundTo,
+          'expirySec': expirySec,
+        })));
+    return OrderDeposit.fromJson((j as Map).cast<String, dynamic>());
+  }
+
+  /// Taker: fill [orderId] for [giveAmount] of its give asset (partial allowed).
+  /// Returns the taker's deposit instruction (deposit the want asset).
+  Future<FillDeposit> fillOrder({
+    required String orderId,
+    required String taker,
+    required String giveAmount,
+    required String receiveTo,
+    required String refundTo,
+  }) async {
+    final j = await _json(HttpReq('POST', _u('/orders/${Uri.encodeComponent(orderId)}/fill'),
+        headers: _headers(),
+        body: jsonEncode({
+          'taker': taker,
+          'giveAmount': giveAmount,
+          'receiveTo': receiveTo,
+          'refundTo': refundTo,
+        })));
+    return FillDeposit.fromJson((j as Map).cast<String, dynamic>());
+  }
+
+  /// The open orders a user swapping [fromAsset]→[toAsset] can take.
+  Future<List<OrderBookEntry>> ordersFor({
+    required String fromChain,
+    required String fromAsset,
+    required String toChain,
+    required String toAsset,
+  }) async {
+    final qs = Uri(queryParameters: {
+      'fromChain': fromChain,
+      'fromAsset': fromAsset,
+      'toChain': toChain,
+      'toAsset': toAsset,
+    }).query;
+    final j = await _json(HttpReq('GET', _u('/orders/for?$qs'), headers: _headers()));
+    return _orders(j);
+  }
+
+  /// Browse ALL open orders (with timers).
+  Future<List<OrderBookEntry>> ordersAll({int limit = 200}) async {
+    final j = await _json(HttpReq('GET', _u('/orders/all?limit=$limit'), headers: _headers()));
+    return _orders(j);
+  }
+
+  List<OrderBookEntry> _orders(dynamic j) {
+    final list = (j as Map)['orders'] as List? ?? const [];
+    return list.map((e) => OrderBookEntry.fromJson((e as Map).cast<String, dynamic>())).toList();
+  }
+
+  Future<Map<String, dynamic>?> orderStatus(String orderId) async {
+    final j = await _json(HttpReq('GET', _u('/orders/${Uri.encodeComponent(orderId)}'), headers: _headers()));
+    return j == null ? null : (j as Map).cast<String, dynamic>();
   }
 }
