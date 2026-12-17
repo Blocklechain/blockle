@@ -455,11 +455,15 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     // spending seed. Best-effort, fail-soft, and off the scan's critical path.
     unawaited(_persistFvk(address, seedBytes));
     try {
-      final sompi =
-          await _scanToBalance(address: address, cred: seedBytes, isFvk: false);
+      // Serialize with send/park/reclaim on this instance so two scans never
+      // race scan.cp / the memo (a park scan writing a checkpoint under a balance
+      // scan's feet). Cross-instance (a background-sync adapter) overlap is a
+      // pre-existing property of the shared cache, unchanged by this.
+      final sompi = await _sendLock.synchronized(
+          () => _scanToBalance(address: address, cred: seedBytes, isFvk: false));
       // Opportunistically reclaim any in-flight send that never landed — the
-      // scanner is now caught up to tip. Off the balance's critical path; no-op
-      // without the send engine or when nothing is parked. Serialized internally.
+      // scanner is now caught up to tip. Fired AFTER releasing the lock (it takes
+      // the lock itself); no-op without the send engine or when nothing is parked.
       if (_ffi.hasShieldedSend) {
         unawaited(runReclaimPass(address));
       }
@@ -1539,6 +1543,13 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
 
     // One serialized send per wallet: the native scanner handle is a single
     // mutable pointer; concurrent build/park/reclaim would race it.
+    //
+    // NOTE (known, node-guarded): build does NOT durably reserve its inputs — only
+    // broadcast records them to pending_sends.json. So building two sends without
+    // broadcasting the first can prove two bundles over the same note. This cannot
+    // lose funds: the shielded nullifier is unique, so the node accepts at most one
+    // and refuses the other as a nullifier conflict (a clean "send failed", never a
+    // double spend). The common build→review→broadcast flow is unaffected.
     return _sendLock.synchronized(() async {
       Map<String, dynamic>? built;
       await _scanToBalance(
@@ -1625,8 +1636,13 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
         } catch (_) {}
         throw StateError('broadcast failed: $why');
       }
-      final body = jsonDecode(resp.body) as Map<String, dynamic>;
-      final txid = (body['txid'] as String?) ?? tx.txid;
+      // The txid is the DETERMINISTIC, bundle-derived id the engine computed
+      // (payment_tx(bundle).id()); it is what the network knows the tx by. NEVER
+      // trust the relay's echoed value for local fund-safety state — a buggy or
+      // hostile relay could otherwise corrupt park tracking (park under a wrong id,
+      // or an unparkable one). The relay is untrusted; its reply only confirms the
+      // broadcast was accepted/queued.
+      final txid = tx.txid;
 
       // 2) Record the in-flight send to durable storage BEFORE parking, so a crash
       //    between here and the park still lets a later re-apply + reclaim find it.
@@ -1734,7 +1750,13 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   Future<void> _savePendingSends(List<Map<String, dynamic>> list) async {
     final f = await _pendingFile();
     if (f == null) return;
-    await f.writeAsString(jsonEncode(list), flush: true);
+    // ATOMIC write: this file IS the double-spend guard, so a crash mid-write must
+    // never truncate it to invalid JSON (which reapply_pending would read as [] →
+    // park nothing → a sent note re-selectable). Write a temp, fsync, then rename
+    // over the target (rename is atomic on the same filesystem).
+    final tmp = File('${f.path}.tmp');
+    await tmp.writeAsString(jsonEncode(list), flush: true);
+    await tmp.rename(f.path);
   }
 
   Future<void> _addPendingSend(Map<String, dynamic> rec) async {
