@@ -1,0 +1,127 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { openDb } from "../src/db";
+import { EscrowEngine, type MatchedSwap } from "../src/escrow";
+import { StubChainOps } from "../src/chainops";
+import { loadConfig, mayMoveFunds } from "../src/config";
+import { computePayout } from "../src/payout";
+
+function cfg(over: any = {}) {
+  return loadConfig({
+    dbPath: ":memory:",
+    feeBps: 40,
+    gasMarginX: 1.5,
+    depositDeadlineSec: 3600,
+    mainnetEnabled: false,
+    chains: {
+      chaina: { confirmations: 1, dailyCapBaseUnits: "1000000000", gasCostBaseUnits: "1000" },
+      chainb: { confirmations: 1, dailyCapBaseUnits: "1000000000", gasCostBaseUnits: "1000" },
+    },
+    treasury: { chaina: "t-a", chainb: "t-b" },
+    ...over,
+  });
+}
+
+const swap: MatchedSwap = {
+  swapId: "s1",
+  a: { party: "A", depositChain: "chaina", depositAsset: "ASSETA", depositAmount: "1000000", payoutTo: "a-recv", refundTo: "a-refund" },
+  b: { party: "B", depositChain: "chainb", depositAsset: "ASSETB", depositAmount: "2000000", payoutTo: "b-recv", refundTo: "b-refund" },
+};
+
+test("computePayout: fee + gas pass-through + net", () => {
+  const bd = computePayout({ depositedBaseUnits: "1000000", feeBps: 40, gasCostBaseUnits: "1000", gasMarginX: 1.5 });
+  assert.equal(bd.fee.toString(), "4000"); // 0.40%
+  assert.equal(bd.gas.toString(), "1500"); // ceil(1000 * 1.5)
+  assert.equal(bd.net.toString(), "994500");
+});
+
+test("computePayout: refuses a deposit that can't cover fee+gas", () => {
+  assert.throws(() => computePayout({ depositedBaseUnits: "100", feeBps: 40, gasCostBaseUnits: "1000", gasMarginX: 1.5 }));
+});
+
+test("settle: both deposits confirmed → each party paid the other's deposit minus fee+gas", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const e = new EscrowEngine(db, ops, cfg(), () => 1000);
+  await e.create(swap);
+  // Fund both relayer deposit addresses at/above the required amount + confs.
+  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
+  ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
+  await e.tick();
+
+  // Side A (idx0) receives B's 2,000,000 ASSETB on chainb: 2_000_000 − 8000 − 1500.
+  // Side B (idx1) receives A's 1,000,000 ASSETA on chaina: 1_000_000 − 4000 − 1500.
+  const toA = ops.sends.find((s) => s.to === "a-recv")!;
+  const toB = ops.sends.find((s) => s.to === "b-recv")!;
+  assert.equal(toA.chain, "chainb");
+  assert.equal(toA.amountBaseUnits, "1990500");
+  assert.equal(toB.chain, "chaina");
+  assert.equal(toB.amountBaseUnits, "994500");
+  const st = e.status("s1");
+  assert.equal(st.swap.state, "done");
+  // Fee recorded in the ledger (the profit).
+  const feeA = st.ledger.find((l: any) => l.to_addr === "a-recv").fee;
+  assert.equal(feeA, "8000");
+});
+
+test("idempotent: ticking again never double-pays", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const e = new EscrowEngine(db, ops, cfg(), () => 1000);
+  await e.create(swap);
+  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
+  ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
+  await e.tick();
+  await e.tick();
+  await e.tick();
+  assert.equal(ops.sends.length, 2, "exactly two payouts, ever");
+});
+
+test("daily cap: a payout over the cap is held, not sent", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  // chainb cap below A's payout (1,990,500) → A's payout held; B's (on chaina) still goes.
+  const e = new EscrowEngine(db, ops,
+    cfg({ chains: {
+      chaina: { confirmations: 1, dailyCapBaseUnits: "1000000000", gasCostBaseUnits: "1000" },
+      chainb: { confirmations: 1, dailyCapBaseUnits: "100", gasCostBaseUnits: "1000" },
+    } }), () => 1000);
+  await e.create(swap);
+  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
+  ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
+  await e.tick();
+  assert.ok(!ops.sends.some((s) => s.to === "a-recv"), "capped payout not sent");
+  assert.ok(ops.sends.some((s) => s.to === "b-recv"), "uncapped payout sent");
+  assert.notEqual(e.status("s1").swap.state, "done");
+});
+
+test("refund: a lone deposit past the deadline is refunded (minus gas, no fee)", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  let now = 1000;
+  const e = new EscrowEngine(db, ops, cfg(), () => now);
+  await e.create(swap);
+  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000"); // only A deposits
+  await e.tick(); // A confirmed, B missing → nothing settles yet
+  assert.equal(ops.sends.length, 0);
+  now = 1000 + 3601; // past the 1h deadline
+  await e.tick();
+  const refund = ops.sends.find((s) => s.to === "a-refund")!;
+  assert.ok(refund, "A refunded");
+  assert.equal(refund.amountBaseUnits, "998500"); // 1,000,000 − ceil(1000*1.5)
+  assert.equal(e.status("s1").swap.state, "refunded");
+});
+
+test("fail-closed: unknown chain refused at create", async () => {
+  const db = openDb(":memory:");
+  const e = new EscrowEngine(db, new StubChainOps(), cfg(), () => 1000);
+  const bad: MatchedSwap = { ...swap, swapId: "s2", a: { ...swap.a, depositChain: "nope" } };
+  await assert.rejects(() => e.create(bad), /not permitted/);
+});
+
+test("fail-closed: mainnet without a recorded legal review refuses to move funds", () => {
+  const c = cfg({ mainnetEnabled: true, legalReview: { completed: false } });
+  assert.equal(mayMoveFunds(c, "chaina"), false);
+  const c2 = cfg({ mainnetEnabled: true, legalReview: { completed: true } });
+  assert.equal(mayMoveFunds(c2, "chaina"), true);
+});
