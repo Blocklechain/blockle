@@ -212,6 +212,42 @@ test("fail-closed: create refused (no bad address) when a chain has no live sign
   assert.equal(book.all().length, 0);
 });
 
+test("deposit dedup is CHAIN-SCOPED: a txid claimed on one chain doesn't block the same shared address on another", async () => {
+  const db = openDb(":memory:");
+  // A signer whose deposit address is the SAME string on every chain — exactly the
+  // EVM float key (index 0), which derives one identical 0x address across all EVM
+  // chains. Dedup matching by address ALONE would leak a txid across chains.
+  class SharedAddrOps extends StubChainOps {
+    async depositAddress(_chain: string, _swapId: string, _idx: number) {
+      return { address: "0xFLOAT" };
+    }
+  }
+  const ops = new SharedAddrOps();
+  const book = new OrderBook(db, ops, cfg(), () => 1000);
+  // Order A gives btc; order B gives eth. Both land on the shared 0xFLOAT address.
+  const a = await book.createOrder({
+    orderId: "oA", maker: "A", giveChain: "btc", giveAsset: "BTC", giveAmount: "1000000",
+    wantChain: "eth", wantAsset: "ETH", wantAmount: "15000000", receiveTo: "a-eth", refundTo: "a-btc", expirySec: 3600,
+  });
+  const b = await book.createOrder({
+    orderId: "oB", maker: "B", giveChain: "eth", giveAsset: "ETH", giveAmount: "500000",
+    wantChain: "btc", wantAsset: "BTC", wantAmount: "50000", receiveTo: "b-btc", refundTo: "b-eth", expirySec: 3600,
+  });
+  assert.equal(a.depositAddress, "0xFLOAT");
+  assert.equal(b.depositAddress, "0xFLOAT");
+
+  // A's btc deposit confirms carrying a txid.
+  ops.setDeposit("0xFLOAT", 1, "1000000", "SHARED_TX");
+  await book.tick();
+  assert.equal(book.orderStatus("oA").state, "open");
+
+  // B's eth deposit sits at the same address string but on a DIFFERENT chain. The
+  // stub reports the same "SHARED_TX"; chain-scoped dedup must NOT exclude it for
+  // B (eth), so B confirms. Address-only dedup would wrongly strand B forever.
+  await book.tick();
+  assert.equal(book.orderStatus("oB").state, "open", "eth order must not be blocked by a btc txid at the same address");
+});
+
 test("fill refused when a leg's signer is gone (both legs must be live)", async () => {
   const db = openDb(":memory:");
   const ops = new PartialOps(new Set(["btc", "eth"]));

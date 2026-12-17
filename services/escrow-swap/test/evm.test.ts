@@ -8,6 +8,7 @@ import {
   evmAddressFromPriv,
   signLegacyTx,
   recoverLegacySender,
+  legacyTxNonce,
   EvmHotSigner,
   type EvmRpc,
 } from "../src/chains/evm";
@@ -189,6 +190,50 @@ test("send: payout is signed FROM the derived key at fromIndex (direct escrow)",
   // fromIndex null (legacy / float) → the primary key at index 0.
   await signer.send({ chain: "base", to, asset: "ETH", amountBaseUnits: "1", fromIndex: null });
   assert.equal(recoverLegacySender(rpc.sent[1]), deriveEvmKey(SEED, 0).address);
+});
+
+test("send: back-to-back sends from ONE address get sequential nonces (RPC pending lag)", async () => {
+  const rpc = new StubEvmRpc();
+  rpc.nonce = 3n; // the node's pending count never advances in this stub (lag model)
+  const signer = new EvmHotSigner({ seedHex: SEED, rpc });
+  const to = deriveEvmKey(SEED, 999).address;
+
+  // A settlement's payout + fee sweep both spend fromIndex 7. The node keeps
+  // answering pending=3; the signer must still hand out 3 then 4, not 3 then 3.
+  await signer.send({ chain: "base", to, asset: "ETH", amountBaseUnits: "100", fromIndex: 7 });
+  await signer.send({ chain: "base", to, asset: "ETH", amountBaseUnits: "40", fromIndex: 7 });
+  assert.equal(legacyTxNonce(rpc.sent[0]), 3n, "payout nonce");
+  assert.equal(legacyTxNonce(rpc.sent[1]), 4n, "fee-sweep nonce must not collide with the payout");
+
+  // A DIFFERENT address is tracked independently → starts from the chain's count.
+  await signer.send({ chain: "base", to, asset: "ETH", amountBaseUnits: "5", fromIndex: 8 });
+  assert.equal(legacyTxNonce(rpc.sent[2]), 3n, "a fresh address uses the chain pending count");
+
+  // When the chain's pending count overtakes the local tracker (restart / external
+  // tx), the signer follows the chain rather than reusing a stale low nonce.
+  rpc.nonce = 9n;
+  await signer.send({ chain: "base", to, asset: "ETH", amountBaseUnits: "1", fromIndex: 7 });
+  assert.equal(legacyTxNonce(rpc.sent[3]), 9n, "chain pending wins when it is ahead");
+});
+
+test("send: a broadcast failure does NOT burn the nonce (retry reuses it)", async () => {
+  const rpc = new StubEvmRpc();
+  rpc.nonce = 5n;
+  let failNext = true;
+  const base = rpc.call.bind(rpc);
+  rpc.call = async (m: string, p: unknown[]) => {
+    if (m === "eth_sendRawTransaction" && failNext) {
+      failNext = false;
+      throw new Error("replacement transaction underpriced");
+    }
+    return base(m, p);
+  };
+  const signer = new EvmHotSigner({ seedHex: SEED, rpc });
+  const to = deriveEvmKey(SEED, 999).address;
+  await assert.rejects(() => signer.send({ chain: "base", to, asset: "ETH", amountBaseUnits: "1", fromIndex: 2 }));
+  // The retry must reuse nonce 5 (the failed send never advanced the counter).
+  await signer.send({ chain: "base", to, asset: "ETH", amountBaseUnits: "1", fromIndex: 2 });
+  assert.equal(legacyTxNonce(rpc.sent[0]), 5n);
 });
 
 test("deriveEvmKey rejects out-of-range / hardened indices and tiny seeds", () => {

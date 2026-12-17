@@ -385,15 +385,23 @@ export class OrderBook {
     chain: string,
     row: { deposit_address: string; memo?: string | null; deposit_txid?: string | null; asset: string; amount: string; created: number; id: string; table: "orders" | "fills" },
   ): Promise<boolean> {
-    // Txids already claimed at this hot address (addresses are per-chain, so
-    // matching by address alone is sufficient to dedup across orders + fills).
+    // Txids already claimed at this hot address, SCOPED TO THIS CHAIN. A deposit
+    // address string is only unique within its chain: the EVM float key (index 0)
+    // derives the SAME 0x address on every EVM chain (ethereum/base/…), so an
+    // address-only match would mix an ethereum txid into a base deposit's exclude
+    // set (and vice-versa). An order deposits on its give_chain, a fill on its
+    // want_chain — so each table is filtered by the column that holds the chain
+    // whose deposit `chain` names.
     const exclude = (
       this.db
         .prepare(
-          `SELECT deposit_txid AS t FROM orders WHERE deposit_address=? AND deposit_txid IS NOT NULL AND id!=?
-           UNION SELECT deposit_txid AS t FROM fills WHERE deposit_address=? AND deposit_txid IS NOT NULL AND id!=?`,
+          `SELECT deposit_txid AS t FROM orders
+             WHERE deposit_address=? AND give_chain=? AND deposit_txid IS NOT NULL AND id!=?
+           UNION
+           SELECT f.deposit_txid AS t FROM fills f JOIN orders o ON o.id=f.order_id
+             WHERE f.deposit_address=? AND o.want_chain=? AND f.deposit_txid IS NOT NULL AND f.id!=?`,
         )
-        .all(row.deposit_address, row.id, row.deposit_address, row.id) as { t: string }[]
+        .all(row.deposit_address, chain, row.id, row.deposit_address, chain, row.id) as { t: string }[]
     ).map((r) => r.t);
     const st = await this.ops.depositStatus(chain, {
       address: row.deposit_address,

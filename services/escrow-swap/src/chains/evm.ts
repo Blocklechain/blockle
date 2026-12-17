@@ -212,6 +212,14 @@ export function recoverLegacySender(rawHex: string): string {
   return "0x" + bytesToHex(h.slice(-20));
 }
 
+/** The nonce of a signed legacy tx (first RLP field). Exposed for tests that
+ *  assert nonce allocation across back-to-back sends from one address. */
+export function legacyTxNonce(rawHex: string): bigint {
+  const fields = rlpDecodeList(hexToBytes(rawHex));
+  if (fields.length !== 9) throw new Error("not a legacy tx");
+  return beToBig(fields[0]);
+}
+
 /** Decode one RLP list into its top-level byte-string fields (sufficient for a
  *  legacy tx, whose fields are all byte strings). */
 function rlpDecodeList(buf: Uint8Array): Uint8Array[] {
@@ -292,12 +300,38 @@ export interface EvmHotSignerOpts {
 export class EvmHotSigner implements ChainSigner {
   private readonly settled: SettledTag;
   private readonly gasLimit: bigint;
+  // Local next-nonce per sender address. A settlement sends TWICE from the same
+  // address back-to-back (payout then fee sweep); `eth_sendRawTransaction`
+  // returns once the node accepts the tx into its mempool, but a load-balanced or
+  // lagging public RPC can still answer the next `eth_getTransactionCount(…,
+  // "pending")` with the pre-broadcast count — so both sends would sign the same
+  // nonce and the second is rejected ("replacement transaction underpriced" /
+  // "nonce too low") or silently dropped. We remember the nonce we just used and
+  // never hand out one at or below it for the same address again this process.
+  private readonly nextNonce = new Map<string, bigint>();
+  // Per-address serialization: the query→sign→broadcast→increment sequence must
+  // be atomic across `await`s so two concurrent sends from one address can't read
+  // the same tracked nonce. Keyed by address → the tail of a promise chain.
+  private readonly sendChain = new Map<string, Promise<unknown>>();
   constructor(private opts: EvmHotSignerOpts) {
     if (!opts.seedHex) throw new Error("EvmHotSigner: empty hot seed (fail-closed)");
     // Fail fast on an unusable seed rather than at first money movement.
     deriveEvmKey(opts.seedHex, 0);
     this.settled = opts.settled ?? "finalized";
     this.gasLimit = opts.gasLimit ?? 21000n;
+  }
+
+  /** Run `fn` while holding a per-address lock, so nonce allocation for a given
+   *  sender is strictly serialized even if callers overlap. */
+  private withAddressLock<T>(address: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sendChain.get(address) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    // Keep the chain alive regardless of this run's outcome; prune when it's the tail.
+    this.sendChain.set(address, run);
+    void run.catch(() => {}).finally(() => {
+      if (this.sendChain.get(address) === run) this.sendChain.delete(address);
+    });
+    return run;
   }
 
   /** Unique deposit address for this swap side, derived at the per-swap index. */
@@ -327,24 +361,34 @@ export class EvmHotSigner implements ChainSigner {
   async send(req: SendRequest): Promise<SendResult> {
     const fromIndex = req.fromIndex ?? 0;
     const key = deriveEvmKey(this.opts.seedHex, fromIndex);
-    const [nonceHex, gasPriceHex, chainIdHex] = await Promise.all([
-      this.opts.rpc.call("eth_getTransactionCount", [key.address, "pending"]),
-      this.opts.rpc.call("eth_gasPrice", []),
-      this.opts.rpc.call("eth_chainId", []),
-    ]);
-    const raw = signLegacyTx(
-      {
-        nonce: BigInt(nonceHex),
-        gasPrice: BigInt(gasPriceHex),
-        gasLimit: this.gasLimit,
-        to: req.to,
-        value: BigInt(req.amountBaseUnits),
-        chainId: BigInt(chainIdHex),
-      },
-      key.privateKeyHex,
-    );
-    const txid = await this.opts.rpc.call("eth_sendRawTransaction", [raw]);
-    return { txid: String(txid) };
+    return this.withAddressLock(key.address, async () => {
+      const [nonceHex, gasPriceHex, chainIdHex] = await Promise.all([
+        this.opts.rpc.call("eth_getTransactionCount", [key.address, "pending"]),
+        this.opts.rpc.call("eth_gasPrice", []),
+        this.opts.rpc.call("eth_chainId", []),
+      ]);
+      // Use the chain's pending count, but never below a nonce we already used
+      // for this address in-process (guards the RPC lag described on nextNonce).
+      const chainNonce = BigInt(nonceHex);
+      const tracked = this.nextNonce.get(key.address);
+      const nonce = tracked != null && tracked > chainNonce ? tracked : chainNonce;
+      const raw = signLegacyTx(
+        {
+          nonce,
+          gasPrice: BigInt(gasPriceHex),
+          gasLimit: this.gasLimit,
+          to: req.to,
+          value: BigInt(req.amountBaseUnits),
+          chainId: BigInt(chainIdHex),
+        },
+        key.privateKeyHex,
+      );
+      const txid = await this.opts.rpc.call("eth_sendRawTransaction", [raw]);
+      // Only advance the local counter after the node accepts the tx — a throw
+      // above leaves the nonce reusable so the retried send doesn't skip a slot.
+      this.nextNonce.set(key.address, nonce + 1n);
+      return { txid: String(txid) };
+    });
   }
 
   private async blockNumber(): Promise<number> {
