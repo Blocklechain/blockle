@@ -5,6 +5,7 @@
 import { loadConfig } from "./config";
 import { openDb } from "./db";
 import { EscrowEngine } from "./escrow";
+import { OrderBook } from "./orderbook";
 import { HotKeyChainOps } from "./chainops";
 import { buildSigners } from "./chains/registry";
 import { priceFeedFromEnv } from "./price";
@@ -21,6 +22,7 @@ function main(): void {
   const { signers, live, addresses } = buildSigners();
   const ops = new HotKeyChainOps(signers);
   const engine = new EscrowEngine(db, ops, cfg, undefined, priceFeedFromEnv());
+  const book = new OrderBook(db, ops, cfg);
 
   if (live.length === 0) {
     console.warn(
@@ -39,10 +41,11 @@ function main(): void {
   const tickMs = Number(process.env.ESCROW_TICK_MS || 15000);
   const timer = setInterval(() => {
     engine.tick().catch((e) => console.error("[escrow-swap] tick error", e));
+    book.tick().catch((e) => console.error("[escrow-swap] orderbook tick error", e));
   }, tickMs);
   timer.unref?.();
 
-  const app = buildServer(engine, cfg.svcSecret);
+  const app = buildServer(engine, book, cfg.svcSecret);
   const port = Number(process.env.ESCROW_PORT || 8950);
   app.listen(port, "127.0.0.1", () => {
     console.warn(`[escrow-swap] listening on 127.0.0.1:${port}`);

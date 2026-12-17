@@ -102,5 +102,58 @@ function migrate(db: DB): void {
       created    INTEGER NOT NULL,
       expires    INTEGER NOT NULL
     );
+
+    -- P2P ORDER BOOK (wait-for-counterparty model, zero float). A MAKER posts an
+    -- order and deposits give_total of give_asset to the relayer; TAKERS fill it
+    -- (fully or partially) by depositing the proportional want_asset. The rate is
+    -- want_total/give_total (the maker sets the price). give_remaining is the
+    -- unfilled amount still offered (reserved when a fill is opened, released if
+    -- that fill expires unpaid). On order expiry the remainder refunds to the
+    -- maker (amount - gas, no fee). Hot wallets never hold anything but in-flight
+    -- deposits.
+    CREATE TABLE IF NOT EXISTS orders (
+      id                 TEXT PRIMARY KEY,
+      maker              TEXT NOT NULL,
+      give_chain         TEXT NOT NULL,
+      give_asset         TEXT NOT NULL,
+      give_total         TEXT NOT NULL,   -- base units the maker deposits
+      give_remaining     TEXT NOT NULL,   -- unfilled + unreserved give still open
+      want_chain         TEXT NOT NULL,
+      want_asset         TEXT NOT NULL,
+      want_total         TEXT NOT NULL,   -- want for give_total (defines the rate)
+      deposit_address    TEXT NOT NULL,   -- relayer address the maker deposits to
+      memo               TEXT,
+      deposit_txid       TEXT,
+      deposit_confirmed  INTEGER NOT NULL DEFAULT 0,
+      receive_to         TEXT NOT NULL,   -- maker's want_asset payout address
+      refund_to          TEXT NOT NULL,   -- maker's give_asset refund address
+      state              TEXT NOT NULL,   -- pending_deposit|open|done|expiring|refunded|cancelled
+      created            INTEGER NOT NULL,
+      expiry             INTEGER NOT NULL -- created + duration (1h..7d)
+    );
+    CREATE INDEX IF NOT EXISTS idx_orders_book
+      ON orders (state, give_chain, give_asset, want_chain, want_asset);
+
+    -- One taker fill against an order. The taker deposits want_amount of the
+    -- order's want_asset and receives give_amount of give_asset; the maker
+    -- receives the want_amount. Settles as soon as the taker deposit confirms
+    -- (the maker's is already escrowed) → single-confirmation latency.
+    CREATE TABLE IF NOT EXISTS fills (
+      id                 TEXT PRIMARY KEY,
+      order_id           TEXT NOT NULL,
+      taker              TEXT NOT NULL,
+      give_amount        TEXT NOT NULL,   -- order give_asset the taker receives
+      want_amount        TEXT NOT NULL,   -- want_asset the taker deposits
+      deposit_address    TEXT NOT NULL,   -- relayer address the taker deposits to
+      memo               TEXT,
+      deposit_txid       TEXT,
+      deposit_confirmed  INTEGER NOT NULL DEFAULT 0,
+      receive_to         TEXT NOT NULL,   -- taker's give_asset payout address
+      refund_to          TEXT NOT NULL,   -- taker's want_asset refund address
+      state              TEXT NOT NULL,   -- pending_deposit|settling|done|expired|refunded
+      created            INTEGER NOT NULL,
+      expiry             INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_fills_order ON fills (order_id, state);
   `);
 }

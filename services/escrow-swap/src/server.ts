@@ -7,40 +7,103 @@
 import * as crypto from "crypto";
 import express, { type Express, type Request, type Response } from "express";
 import type { EscrowEngine, MatchedSwap, InstantRequest } from "./escrow";
+import type { OrderBook } from "./orderbook";
 
-export function buildServer(engine: EscrowEngine, svcSecret: string): Express {
+const id = (p: string) => `${p}_${crypto.randomBytes(12).toString("hex")}`;
+
+export function buildServer(engine: EscrowEngine, book: OrderBook, svcSecret: string): Express {
   const app = express();
   app.use(express.json({ limit: "64kb" }));
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
-  // Party-facing INSTANT swap: user deposits `from`, the relayer fills `to` from
-  // float at a quoted rate (price − 0.40% fee − gas). Returns the deposit
-  // instruction + the quoted receive. Fail-closed on unknown chains / no price.
-  app.post("/swaps/request", async (req: Request, res: Response) => {
+  // ===== P2P ORDER BOOK (wait-for-counterparty) =====
+
+  // Maker posts an order: deposit `from` (give), receive `to` (want) at the rate
+  // the maker sets. Returns the deposit instruction + expiry. Unauthenticated —
+  // the on-chain deposit is the commitment.
+  app.post("/orders", async (req: Request, res: Response) => {
     try {
       const b = req.body ?? {};
-      const required = ["party", "fromChain", "fromAsset", "depositAmount", "toChain", "toAsset", "receiveTo", "refundTo"];
-      for (const k of required) if (!b[k]) return res.status(400).json({ error: `missing ${k}` });
-      const r: InstantRequest = {
-        swapId: b.swapId || `isw_${crypto.randomBytes(12).toString("hex")}`,
-        party: `${b.party}`,
-        fromChain: `${b.fromChain}`,
-        fromAsset: `${b.fromAsset}`,
-        fromDecimals: Number(b.fromDecimals ?? 18),
-        depositAmount: `${b.depositAmount}`,
-        toChain: `${b.toChain}`,
-        toAsset: `${b.toAsset}`,
-        toDecimals: Number(b.toDecimals ?? 18),
+      for (const k of ["maker", "fromChain", "fromAsset", "giveAmount", "toChain", "toAsset", "wantAmount", "receiveTo", "refundTo"]) {
+        if (!b[k]) return res.status(400).json({ error: `missing ${k}` });
+      }
+      const out = await book.createOrder({
+        orderId: b.orderId || id("ord"),
+        maker: `${b.maker}`,
+        giveChain: `${b.fromChain}`,
+        giveAsset: `${b.fromAsset}`,
+        giveAmount: `${b.giveAmount}`,
+        wantChain: `${b.toChain}`,
+        wantAsset: `${b.toAsset}`,
+        wantAmount: `${b.wantAmount}`,
         receiveTo: `${b.receiveTo}`,
         refundTo: `${b.refundTo}`,
-      };
-      const q = await engine.requestInstant(r);
-      return res.json(q);
+        expirySec: Number(b.expirySec ?? 3600),
+      });
+      return res.json(out);
     } catch (e) {
       return res.status(400).json({ error: String((e as Error).message ?? e) });
     }
   });
+
+  // Order book for a user swapping fromAsset→toAsset: the open orders they can
+  // take (orders that GIVE toAsset and WANT fromAsset).
+  app.get("/orders/for", (req: Request, res: Response) => {
+    const q = req.query;
+    for (const k of ["fromChain", "fromAsset", "toChain", "toAsset"]) {
+      if (!q[k]) return res.status(400).json({ error: `missing ${k}` });
+    }
+    const orders = book.book({
+      giveChain: `${q.toChain}`,
+      giveAsset: `${q.toAsset}`,
+      wantChain: `${q.fromChain}`,
+      wantAsset: `${q.fromAsset}`,
+    });
+    return res.json({ orders });
+  });
+
+  // Browse ALL open orders (with timers).
+  app.get("/orders/all", (req: Request, res: Response) => {
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 200)));
+    return res.json({ orders: book.all(limit) });
+  });
+
+  app.get("/orders/:id", (req: Request, res: Response) => {
+    const s = book.orderStatus(req.params.id);
+    if (!s) return res.status(404).json({ error: "not found" });
+    return res.json(s);
+  });
+
+  // Taker fills an order (partial allowed): deposit the proportional want_asset,
+  // receive the give_asset slice. Returns the taker's deposit instruction.
+  app.post("/orders/:id/fill", async (req: Request, res: Response) => {
+    try {
+      const b = req.body ?? {};
+      for (const k of ["taker", "giveAmount", "receiveTo", "refundTo"]) {
+        if (!b[k]) return res.status(400).json({ error: `missing ${k}` });
+      }
+      const out = await book.fillOrder(req.params.id, {
+        fillId: b.fillId || id("fil"),
+        taker: `${b.taker}`,
+        giveAmount: `${b.giveAmount}`,
+        receiveTo: `${b.receiveTo}`,
+        refundTo: `${b.refundTo}`,
+      });
+      return res.json(out);
+    } catch (e) {
+      return res.status(400).json({ error: String((e as Error).message ?? e) });
+    }
+  });
+
+  // Party-facing INSTANT swap: user deposits `from`, the relayer fills `to` from
+  // float at a quoted rate (price − 0.40% fee − gas). Returns the deposit
+  // instruction + the quoted receive. Fail-closed on unknown chains / no price.
+  // DISABLED: instant-from-float is retired in favour of the wait-for-counterparty
+  // order book (hot wallets hold no float). Kept as a clear 410 so an old app build
+  // can't trigger a float swap the relayer can't fill.
+  app.post("/swaps/request", (_req: Request, res: Response) =>
+    res.status(410).json({ error: "instant swaps are retired — use the order book (/orders)" }));
 
   // Matcher/relay → create a matched swap. Requires the shared secret.
   app.post("/internal/swaps", async (req: Request, res: Response) => {
