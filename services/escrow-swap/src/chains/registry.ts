@@ -3,8 +3,8 @@
 // else is left out and stays fail-closed (HotKeyChainOps refuses to send). No key
 // is ever logged — only the chain names and derived public addresses.
 import type { ChainSigner } from "../chainops";
-import { EvmHotSigner, type Erc20 } from "./evm";
-import { SolanaHotSigner, type SplToken } from "./solana";
+import { EvmHotSigner } from "./evm";
+import { SolanaHotSigner } from "./solana";
 import { UtxoHotSigner } from "./utxo";
 
 /** EVM chains this service knows how to sign for: native symbol per chain. One
@@ -32,15 +32,6 @@ function env(k: string): string {
 function hotKey(chain: string, family?: string): string {
   return env(`ESCROW_HOTKEY_${chain.toUpperCase()}`) || (family ? env(`ESCROW_HOTKEY_${family}`) : "");
 }
-function jsonEnv<T>(k: string): T | undefined {
-  const v = env(k);
-  if (!v) return undefined;
-  try {
-    return JSON.parse(v) as T;
-  } catch {
-    return undefined;
-  }
-}
 
 export interface BuildResult {
   signers: Map<string, ChainSigner>;
@@ -58,13 +49,7 @@ export function buildSigners(): BuildResult {
     const rpcUrl = env(`ESCROW_RPC_${chain.toUpperCase()}`);
     if (!key || !rpcUrl) continue;
     try {
-      const s = new EvmHotSigner({
-        chain,
-        rpcUrl,
-        nativeSymbol,
-        privateKeyHex: key,
-        tokens: jsonEnv<Record<string, Erc20>>(`ESCROW_TOKENS_${chain.toUpperCase()}`),
-      });
+      const s = new EvmHotSigner({ chain, rpcUrl, nativeSymbol, privateKeyHex: key });
       signers.set(chain, s);
       addresses[chain] = s.address;
     } catch (e) {
@@ -78,11 +63,7 @@ export function buildSigners(): BuildResult {
     const rpcUrl = env("ESCROW_RPC_SOLANA");
     if (key && rpcUrl) {
       try {
-        const s = new SolanaHotSigner({
-          rpcUrl,
-          privateKeyHex: key,
-          tokens: jsonEnv<Record<string, SplToken>>("ESCROW_TOKENS_SOLANA"),
-        });
+        const s = new SolanaHotSigner({ rpcUrl, privateKeyHex: key });
         signers.set("solana", s);
         addresses["solana"] = s.address;
       } catch (e) {

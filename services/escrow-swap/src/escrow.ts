@@ -215,24 +215,47 @@ export class EscrowEngine {
     if (!swap) return;
     const sides = this.db.prepare("SELECT * FROM swap_sides WHERE swap_id=? ORDER BY idx").all(swapId) as any[];
 
-    // 1) refresh deposit confirmations.
+    // 1) refresh deposit confirmations. If we already have a txid (reported or
+    //    previously matched) we pin it; otherwise the signer address-SCANS for an
+    //    incoming tx ≥ the expected amount, since the swap was created, excluding
+    //    any tx already claimed by another side/swap on the same hot address.
     for (const s of sides) {
       if (s.deposit_confirmed) continue;
+      const excludeTxids = (
+        this.db
+          .prepare(
+            `SELECT deposit_txid AS t FROM swap_sides
+             WHERE deposit_chain=? AND deposit_address=? AND deposit_txid IS NOT NULL
+               AND NOT (swap_id=? AND idx=?)`,
+          )
+          .all(s.deposit_chain, s.deposit_address, swapId, s.idx) as { t: string }[]
+      ).map((r) => r.t);
       const st = await this.ops.depositStatus(s.deposit_chain, {
         address: s.deposit_address,
         memo: s.memo ?? undefined,
         txid: s.deposit_txid ?? undefined,
         asset: s.deposit_asset,
+        amountExpected: s.deposit_amount,
+        sinceTs: swap.created,
+        excludeTxids,
       });
       const need = this.cfg.chains[s.deposit_chain]?.confirmations ?? Number.MAX_SAFE_INTEGER;
       const enough =
         st.confirmations >= need && BigInt(st.amountBaseUnits) >= BigInt(s.deposit_amount);
       if (enough) {
+        const matched = s.deposit_txid ?? st.txid ?? null;
         this.db
-          .prepare("UPDATE swap_sides SET deposit_confirmed=1 WHERE swap_id=? AND idx=?")
-          .run(swapId, s.idx);
+          .prepare("UPDATE swap_sides SET deposit_confirmed=1, deposit_txid=? WHERE swap_id=? AND idx=?")
+          .run(matched, swapId, s.idx);
         s.deposit_confirmed = 1;
-        this.audit(swapId, "deposit_confirmed", { idx: s.idx, confirmations: st.confirmations });
+        s.deposit_txid = matched;
+        this.audit(swapId, "deposit_confirmed", { idx: s.idx, confirmations: st.confirmations, txid: matched });
+      } else if (!s.deposit_txid && st.txid && st.confirmations >= 1) {
+        // Reserve a matched-but-not-yet-final tx (it's in a block) so a concurrent
+        // side/swap on the same address can't also claim it. Mempool (0-conf)
+        // sightings are left unreserved and re-scanned next tick.
+        this.db.prepare("UPDATE swap_sides SET deposit_txid=? WHERE swap_id=? AND idx=?").run(st.txid, swapId, s.idx);
+        s.deposit_txid = st.txid;
       }
     }
 

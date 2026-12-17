@@ -1,6 +1,6 @@
-// SolanaHotSigner — the relayer hot wallet on Solana. SOL via SystemProgram,
-// SPL tokens (USDC/USDT) via @solana/spl-token. Signing uses @solana/web3.js
-// (audited). One shared hot address; deposits disambiguated by the reported txid.
+// SolanaHotSigner — the relayer hot wallet on Solana. NATIVE SOL ONLY (no SPL
+// tokens). Signing uses @solana/web3.js (audited). One shared hot address;
+// deposits matched by a reported signature or by address-scan.
 import {
   Connection,
   Keypair,
@@ -9,23 +9,11 @@ import {
   Transaction,
   sendAndConfirmTransaction,
 } from "@solana/web3.js";
-import {
-  createAssociatedTokenAccountInstruction,
-  createTransferInstruction,
-  getAssociatedTokenAddress,
-} from "@solana/spl-token";
-import type { ChainSigner, DepositInstruction, DepositStatus, SendRequest, SendResult } from "../chainops";
-
-export interface SplToken {
-  mint: string;
-  decimals: number;
-}
+import type { ChainSigner, DepositInstruction, DepositQuery, DepositStatus, SendRequest, SendResult } from "../chainops";
 
 export interface SolanaSignerOpts {
   rpcUrl: string;
   privateKeyHex: string; // 32-byte seed or 64-byte secret key, hex
-  nativeSymbol?: string; // default SOL
-  tokens?: Record<string, SplToken>; // symbol (upper) → SPL mint
 }
 
 function keypairFromHex(hex: string): Keypair {
@@ -39,86 +27,78 @@ function keypairFromHex(hex: string): Keypair {
 export class SolanaHotSigner implements ChainSigner {
   private conn: Connection;
   private kp: Keypair;
-  private nativeSymbol: string;
-  private tokens: Record<string, SplToken>;
   readonly address: string;
 
-  constructor(private o: SolanaSignerOpts) {
+  constructor(o: SolanaSignerOpts) {
     if (!o.rpcUrl) throw new Error("solana: rpcUrl required");
     this.conn = new Connection(o.rpcUrl, "confirmed");
     this.kp = keypairFromHex(o.privateKeyHex);
     this.address = this.kp.publicKey.toBase58();
-    this.nativeSymbol = (o.nativeSymbol ?? "SOL").toUpperCase();
-    this.tokens = {};
-    for (const [k, v] of Object.entries(o.tokens ?? {})) this.tokens[k.toUpperCase()] = v;
   }
 
   async depositAddress(): Promise<DepositInstruction> {
     return { address: this.address };
   }
 
-  async depositStatus(where: { txid?: string; asset?: string }): Promise<DepositStatus> {
-    if (!where.txid) return { confirmations: 0, amountBaseUnits: "0" };
-    const tx = await this.conn
-      .getParsedTransaction(where.txid, { maxSupportedTransactionVersion: 0, commitment: "finalized" })
-      .catch(() => null);
-    if (!tx || !tx.meta || tx.meta.err) return { confirmations: 0, amountBaseUnits: "0" };
-    const slot = await this.conn.getSlot("finalized").catch(() => tx.slot);
-    const confirmations = Math.max(0, slot - tx.slot); // slot delta ≈ confirmations
+  /** Native lamports credited to our hot wallet in [tx] (0 if none). */
+  private _creditIn(tx: any): bigint {
+    const keys = tx.transaction.message.accountKeys.map((k: any) => k.pubkey.toBase58());
+    const i = keys.indexOf(this.address);
+    if (i < 0) return 0n;
+    const delta = BigInt(tx.meta.postBalances[i] ?? 0) - BigInt(tx.meta.preBalances[i] ?? 0);
+    return delta > 0n ? delta : 0n;
+  }
 
-    const asset = (where.asset ?? this.nativeSymbol).toUpperCase();
-    const keys = tx.transaction.message.accountKeys.map((k) => k.pubkey.toBase58());
-    if (asset === this.nativeSymbol) {
-      const i = keys.indexOf(this.address);
-      if (i < 0) return { confirmations, amountBaseUnits: "0" };
-      const delta = BigInt(tx.meta.postBalances[i] ?? 0) - BigInt(tx.meta.preBalances[i] ?? 0);
-      return { confirmations, amountBaseUnits: (delta > 0n ? delta : 0n).toString() };
+  async depositStatus(where: DepositQuery): Promise<DepositStatus> {
+    if (!where.txid && !where.amountExpected) return { confirmations: 0, amountBaseUnits: "0" };
+    const slotNow = await this.conn.getSlot("finalized").catch(() => 0);
+    if (where.txid) {
+      const tx = await this.conn
+        .getParsedTransaction(where.txid, { maxSupportedTransactionVersion: 0, commitment: "finalized" })
+        .catch(() => null);
+      if (!tx || !tx.meta || tx.meta.err) return { confirmations: 0, amountBaseUnits: "0" };
+      const confirmations = Math.max(0, (slotNow || tx.slot) - tx.slot);
+      return { confirmations, amountBaseUnits: this._creditIn(tx).toString(), txid: where.txid };
     }
-    // SPL: our owner's token balance delta for this mint.
-    const tok = this.tokens[asset];
-    if (!tok) return { confirmations, amountBaseUnits: "0" };
-    const pre = (tx.meta.preTokenBalances ?? []).filter(
-      (b) => b.owner === this.address && b.mint === tok.mint,
-    );
-    const post = (tx.meta.postTokenBalances ?? []).filter(
-      (b) => b.owner === this.address && b.mint === tok.mint,
-    );
-    const sum = (arr: typeof pre) => arr.reduce((a, b) => a + BigInt(b.uiTokenAmount.amount), 0n);
-    const delta = sum(post) - sum(pre);
-    return { confirmations, amountBaseUnits: (delta > 0n ? delta : 0n).toString() };
+    if (!where.amountExpected) return { confirmations: 0, amountBaseUnits: "0" };
+    try {
+      const want = BigInt(where.amountExpected);
+      const exclude = new Set(where.excludeTxids ?? []);
+      const sigs = await this.conn.getSignaturesForAddress(this.kp.publicKey, { limit: 25 });
+      let pending: DepositStatus | null = null;
+      for (const si of [...sigs].reverse()) {
+        if (si.err || exclude.has(si.signature)) continue;
+        if (where.sinceTs && si.blockTime && si.blockTime < where.sinceTs) continue;
+        const tx = await this.conn
+          .getParsedTransaction(si.signature, { maxSupportedTransactionVersion: 0, commitment: "finalized" })
+          .catch(() => null);
+        if (!tx || !tx.meta || tx.meta.err) continue;
+        const got = this._creditIn(tx);
+        if (got < want) continue;
+        const confs = Math.max(0, (slotNow || tx.slot) - tx.slot);
+        if (confs >= 1) return { confirmations: confs, amountBaseUnits: got.toString(), txid: si.signature };
+        pending ??= { confirmations: 0, amountBaseUnits: got.toString(), txid: si.signature };
+      }
+      return pending ?? { confirmations: 0, amountBaseUnits: "0" };
+    } catch {
+      return { confirmations: 0, amountBaseUnits: "0" };
+    }
   }
 
   async estimateGasCost(): Promise<string | null> {
-    return "5000"; // base signature fee in lamports; margin covers ATA rent slack
+    return "5000"; // base signature fee in lamports
   }
 
   async send(req: SendRequest): Promise<SendResult> {
     const to = new PublicKey(req.to);
-    const asset = req.asset.toUpperCase();
-    const tx = new Transaction();
-    if (asset === this.nativeSymbol) {
-      tx.add(
-        SystemProgram.transfer({
-          fromPubkey: this.kp.publicKey,
-          toPubkey: to,
-          lamports: BigInt(req.amountBaseUnits),
-        }),
-      );
-    } else {
-      const tok = this.tokens[asset];
-      if (!tok) throw new Error(`solana: no SPL config for ${asset} — refusing to send`);
-      const mint = new PublicKey(tok.mint);
-      const fromAta = await getAssociatedTokenAddress(mint, this.kp.publicKey);
-      const toAta = await getAssociatedTokenAddress(mint, to);
-      const toInfo = await this.conn.getAccountInfo(toAta);
-      if (!toInfo) {
-        tx.add(createAssociatedTokenAccountInstruction(this.kp.publicKey, toAta, to, mint));
-      }
-      tx.add(createTransferInstruction(fromAta, toAta, this.kp.publicKey, BigInt(req.amountBaseUnits)));
-    }
-    const sig = await sendAndConfirmTransaction(this.conn, tx, [this.kp], {
-      commitment: "confirmed",
-    });
+    const tx = new Transaction().add(
+      SystemProgram.transfer({
+        fromPubkey: this.kp.publicKey,
+        toPubkey: to,
+        lamports: BigInt(req.amountBaseUnits),
+      }),
+    );
+    const sig = await sendAndConfirmTransaction(this.conn, tx, [this.kp], { commitment: "confirmed" });
     return { txid: sig };
   }
 }

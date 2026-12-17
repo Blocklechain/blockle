@@ -6,7 +6,7 @@
 import * as bitcoin from "bitcoinjs-lib";
 import { ECPairFactory } from "ecpair";
 import * as ecc from "@bitcoinerlab/secp256k1";
-import type { ChainSigner, DepositInstruction, DepositStatus, SendRequest, SendResult } from "../chainops";
+import type { ChainSigner, DepositInstruction, DepositQuery, DepositStatus, SendRequest, SendResult } from "../chainops";
 
 bitcoin.initEccLib(ecc);
 const ECPair = ECPairFactory(ecc);
@@ -95,20 +95,45 @@ export class UtxoHotSigner implements ChainSigner {
     return { address: this.address };
   }
 
-  async depositStatus(where: { txid?: string }): Promise<DepositStatus> {
-    if (!where.txid) return { confirmations: 0, amountBaseUnits: "0" };
+  private _toMe(tx: any): bigint {
+    let got = 0n;
+    for (const vout of tx.vout ?? []) {
+      if (vout.scriptpubkey_address === this.address) got += BigInt(vout.value);
+    }
+    return got;
+  }
+  private _confs(tx: any, tip: number): number {
+    const h = tx.status?.block_height;
+    return tx.status?.confirmed && h ? Math.max(0, tip - h + 1) : 0;
+  }
+
+  async depositStatus(where: DepositQuery): Promise<DepositStatus> {
     try {
-      const [tx, tip] = await Promise.all([
-        this.api<any>(`/tx/${where.txid}`),
-        this.apiText(`/blocks/tip/height`).then((t) => parseInt(t, 10)),
-      ]);
-      let got = 0n;
-      for (const vout of tx.vout ?? []) {
-        if (vout.scriptpubkey_address === this.address) got += BigInt(vout.value);
+      const tip = await this.apiText(`/blocks/tip/height`).then((t) => parseInt(t, 10));
+      // Pinned/reported tx: verify that exact one.
+      if (where.txid) {
+        const tx = await this.api<any>(`/tx/${where.txid}`);
+        return { confirmations: this._confs(tx, tip), amountBaseUnits: this._toMe(tx).toString(), txid: where.txid };
       }
-      const h = tx.status?.block_height;
-      const confirmations = tx.status?.confirmed && h ? Math.max(0, tip - h + 1) : 0;
-      return { confirmations, amountBaseUnits: got.toString() };
+      // Address-scan: find an incoming tx paying ≥ expected, since the swap began,
+      // not already claimed. Prefer the oldest confirmed match; else report the
+      // best unconfirmed one (so the engine can reserve it once it lands).
+      if (!where.amountExpected) return { confirmations: 0, amountBaseUnits: "0" };
+      const want = BigInt(where.amountExpected);
+      const exclude = new Set(where.excludeTxids ?? []);
+      const txs = await this.api<any[]>(`/address/${this.address}/txs`);
+      let pending: DepositStatus | null = null;
+      for (const tx of [...txs].reverse()) {
+        if (exclude.has(tx.txid)) continue;
+        const bt = tx.status?.block_time;
+        if (where.sinceTs && tx.status?.confirmed && bt && bt < where.sinceTs) continue;
+        const got = this._toMe(tx);
+        if (got < want) continue;
+        const confs = this._confs(tx, tip);
+        if (confs >= 1) return { confirmations: confs, amountBaseUnits: got.toString(), txid: tx.txid };
+        pending ??= { confirmations: 0, amountBaseUnits: got.toString(), txid: tx.txid };
+      }
+      return pending ?? { confirmations: 0, amountBaseUnits: "0" };
     } catch {
       return { confirmations: 0, amountBaseUnits: "0" };
     }

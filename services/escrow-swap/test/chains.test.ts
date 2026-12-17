@@ -65,17 +65,9 @@ test("Dogecoin hot address = base58check(0x1e, hash160(pubkey)) (independent)", 
   assert.equal(s.address, expected);
 });
 
-test("EVM depositStatus returns unseen without a txid hint", async () => {
-  const s = new EvmHotSigner({ chain: "base", rpcUrl: DUMMY, nativeSymbol: "ETH", privateKeyHex: PRIV });
-  assert.deepEqual(await s.depositStatus({}), { confirmations: 0, amountBaseUnits: "0" });
-});
-
-test("send refuses an unconfigured token (never sends the wrong asset)", async () => {
-  const evm = new EvmHotSigner({ chain: "ethereum", rpcUrl: DUMMY, nativeSymbol: "ETH", privateKeyHex: PRIV });
-  await assert.rejects(() => evm.send({ chain: "ethereum", to: "0x0", asset: "USDC", amountBaseUnits: "1" }), /no ERC-20/);
+test("depositStatus returns unseen with no txid and no expected amount (no scan to do)", async () => {
+  const evm = new EvmHotSigner({ chain: "base", rpcUrl: DUMMY, nativeSymbol: "ETH", privateKeyHex: PRIV });
+  assert.deepEqual(await evm.depositStatus({ address: evm.address }), { confirmations: 0, amountBaseUnits: "0" });
   const sol = new SolanaHotSigner({ rpcUrl: DUMMY, privateKeyHex: PRIV });
-  await assert.rejects(
-    () => sol.send({ chain: "solana", to: "11111111111111111111111111111111", asset: "USDC", amountBaseUnits: "1" }),
-    /no SPL/,
-  );
+  assert.deepEqual(await sol.depositStatus({ address: sol.address }), { confirmations: 0, amountBaseUnits: "0" });
 });

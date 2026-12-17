@@ -13,6 +13,23 @@ export interface DepositStatus {
   confirmations: number;
   /** Amount observed at the deposit, base units (0 if not seen). */
   amountBaseUnits: string;
+  /** The specific deposit tx that was matched (when found by address-scan). The
+   *  engine pins + records it so the same incoming tx can't be credited twice. */
+  txid?: string;
+}
+
+/** How the watcher asks a signer about a side's deposit. With a [txid] the signer
+ *  verifies that exact tx. Without one, it ADDRESS-SCANS: find an incoming tx to
+ *  [address] paying ≥ [amountExpected] of [asset], at/after [sinceTs], whose txid
+ *  is not in [excludeTxids] (already claimed by another side/swap). */
+export interface DepositQuery {
+  address: string;
+  memo?: string;
+  txid?: string;
+  asset?: string;
+  amountExpected?: string; // base units; required to enable address-scan
+  sinceTs?: number; // unix seconds; ignore deposits older than the swap
+  excludeTxids?: string[]; // txids already credited elsewhere
 }
 
 export interface SendRequest {
@@ -35,10 +52,7 @@ export interface ChainOps {
   /** Observe the deposit for a side: confirmations + amount seen. Best-effort;
    *  the engine only credits at/above the configured confirmation depth. [asset]
    *  lets a signer verify the RIGHT asset landed (native vs a specific token). */
-  depositStatus(
-    chain: string,
-    where: { address: string; memo?: string; txid?: string; asset?: string },
-  ): Promise<DepositStatus>;
+  depositStatus(chain: string, where: DepositQuery): Promise<DepositStatus>;
 
   /** Estimate the network cost of a payout send, base units. Null → use config. */
   estimateGasCost?(chain: string): Promise<string | null>;
@@ -54,7 +68,7 @@ export interface ChainOps {
  *  only ever sees the [ChainOps] facade over the registry, never a key. */
 export interface ChainSigner {
   depositAddress(swapId: string, idx: number): Promise<DepositInstruction>;
-  depositStatus(where: { address: string; memo?: string; txid?: string; asset?: string }): Promise<DepositStatus>;
+  depositStatus(where: DepositQuery): Promise<DepositStatus>;
   estimateGasCost?(): Promise<string | null>;
   send(req: SendRequest): Promise<SendResult>;
 }
@@ -85,7 +99,7 @@ export class HotKeyChainOps implements ChainOps {
     if (!s) return { address: `UNCONFIGURED:${chain}:${swapId}:${idx}` };
     return s.depositAddress(swapId, idx);
   }
-  async depositStatus(chain: string, where: { address: string; memo?: string; txid?: string; asset?: string }): Promise<DepositStatus> {
+  async depositStatus(chain: string, where: DepositQuery): Promise<DepositStatus> {
     const s = this.sig(chain);
     if (!s) return { confirmations: 0, amountBaseUnits: "0" };
     return s.depositStatus(where);
@@ -124,15 +138,21 @@ export class StubChainOps implements ChainOps {
   readonly sends: SendRequest[] = [];
   private _n = 0;
 
-  setDeposit(address: string, confirmations: number, amountBaseUnits: string): void {
-    this.deposits.set(address, { confirmations, amountBaseUnits });
+  setDeposit(address: string, confirmations: number, amountBaseUnits: string, txid?: string): void {
+    this.deposits.set(address, { confirmations, amountBaseUnits, txid: txid ?? `deptx:${address}` });
   }
 
   async depositAddress(chain: string, swapId: string, idx: number): Promise<DepositInstruction> {
     return { address: `relayer:${chain}:${swapId}:${idx}`, memo: `${swapId}:${idx}` };
   }
-  async depositStatus(chain: string, where: { address: string }): Promise<DepositStatus> {
-    return this.deposits.get(where.address) ?? { confirmations: 0, amountBaseUnits: "0" };
+  async depositStatus(_chain: string, where: DepositQuery): Promise<DepositStatus> {
+    const d = this.deposits.get(where.address);
+    if (!d) return { confirmations: 0, amountBaseUnits: "0" };
+    // Simulate address-scan dedup: a tx already claimed elsewhere is not re-matched.
+    if (!where.txid && d.txid && (where.excludeTxids ?? []).includes(d.txid)) {
+      return { confirmations: 0, amountBaseUnits: "0" };
+    }
+    return d;
   }
   async send(req: SendRequest): Promise<SendResult> {
     this.sends.push(req);

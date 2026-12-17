@@ -127,6 +127,36 @@ test("refund: a lone deposit past the deadline is refunded (minus gas, no fee)",
   assert.equal(e.status("s1").swap.state, "refunded");
 });
 
+test("deposit detection by address-scan (no reported txid) settles the swap", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const e = new EscrowEngine(db, ops, cfg(), () => 1000);
+  await e.create(swap);
+  // No txid reported — the stub returns a matched deposit (with its own txid) for
+  // each relayer address, exactly as an address-scan would.
+  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
+  ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
+  await e.tick();
+  assert.equal(e.status("s1").swap.state, "done");
+  // The matched txid was pinned on each side.
+  const sides = e.status("s1").sides;
+  assert.ok(sides[0].deposit_txid && sides[1].deposit_txid, "both sides recorded a deposit txid");
+});
+
+test("no double-credit: a deposit tx already claimed by one side can't be reused", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const e = new EscrowEngine(db, ops, cfg(), () => 1000);
+  await e.create(swap);
+  // Same chain + same shared address + same txid for both sides (worst case): the
+  // first side to confirm claims the tx; the second must NOT also be credited.
+  await db.prepare("UPDATE swap_sides SET deposit_chain='chaina', deposit_address='shared', payout_chain='chaina' WHERE swap_id='s1'").run();
+  ops.setDeposit("shared", 1, "2000000", "dup-tx");
+  await e.tick();
+  const credited = db.prepare("SELECT COUNT(*) c FROM swap_sides WHERE swap_id='s1' AND deposit_confirmed=1").get() as { c: number };
+  assert.equal(credited.c, 1, "only one side credited for the single deposit tx");
+});
+
 test("fail-closed: unknown chain refused at create", async () => {
   const db = openDb(":memory:");
   const e = new EscrowEngine(db, new StubChainOps(), cfg(), () => 1000);

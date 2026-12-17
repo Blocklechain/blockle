@@ -4,19 +4,17 @@
 // assets return null → the swap is REFUSED (fail-closed), never mis-priced.
 import type { PriceFeed } from "./escrow";
 
-/** Asset symbol (upper) → CoinGecko id. Extend via ESCROW_PRICE_IDS (JSON). */
+/** NATIVE-COIN symbol (upper) → CoinGecko id. Native coins only — no tokens.
+ *  Extend via ESCROW_PRICE_IDS (JSON). */
 const DEFAULT_IDS: Record<string, string> = {
   BTC: "bitcoin",
   ETH: "ethereum",
-  WETH: "weth",
   SOL: "solana",
-  USDC: "usd-coin",
-  USDT: "tether",
   LTC: "litecoin",
   DOGE: "dogecoin",
   BCH: "bitcoin-cash",
-  MATIC: "matic-network",
   POL: "polygon-ecosystem-token",
+  MATIC: "matic-network",
   BNB: "binancecoin",
   AVAX: "avalanche-2",
   TRX: "tron",
@@ -30,12 +28,9 @@ const DEFAULT_IDS: Record<string, string> = {
   HYPE: "hyperliquid",
 };
 
-/** A pinned/stablecoin override in micro-USD (skips the network for assets we can
- *  hard-peg or price locally). USD-pegged stables default to exactly 1.000000. */
-const DEFAULT_STATIC_MICRO: Record<string, bigint> = {
-  USDC: 1_000_000n,
-  USDT: 1_000_000n,
-};
+/** Hard price overrides in micro-USD (skip the network). Empty by default —
+ *  native coins are all priced from the feed. */
+const DEFAULT_STATIC_MICRO: Record<string, bigint> = {};
 
 export interface CoinGeckoOpts {
   baseUrl?: string; // default https://api.coingecko.com/api/v3

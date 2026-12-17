@@ -51,11 +51,16 @@ relayer hot key, hex; never logged) · `ESCROW_MAINNET_ENABLED` /
 
 ## Signers (implemented) — `chains/`
 
+**NATIVE COINS ONLY — no ERC-20/SPL tokens.** A swap moves each chain's own coin.
+
 - **EVM** (`chains/evm.ts`, ethers v6): ethereum/base/arbitrum/optimism/polygon/
-  bnb/avalanche/hyperevm. Native + ERC-20 (token map via `ESCROW_TOKENS_<CHAIN>`).
-- **Solana** (`chains/solana.ts`, @solana/web3.js): SOL + SPL (USDC/USDT).
+  bnb/avalanche/hyperevm — native coin (ETH/POL/BNB/AVAX/…).
+- **Solana** (`chains/solana.ts`, @solana/web3.js): native SOL.
 - **UTXO** (`chains/utxo.ts`, bitcoinjs-lib): bitcoin/litecoin (P2WPKH), dogecoin
   (P2PKH), over an Esplora-compatible REST API.
+- **Deposit detection**: by reported txid, or by ADDRESS-SCAN of the hot address
+  (UTXO/Solana over plain RPC; EVM via `alchemy_getAssetTransfers`), matched by
+  amount + time-window + a no-double-credit exclusion set.
 - **Price feed** (`price.ts`): CoinGecko → micro-USD for instant-swap quotes;
   unknown assets return null → the swap is refused (fail-closed).
 
