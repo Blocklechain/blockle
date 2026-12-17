@@ -49,11 +49,17 @@ class SwapController extends ChangeNotifier {
 
   SwapOrchestrator? _orch;
   SwapStore? _store;
+  EscrowClient? _escrow;
   final _accountCache = <String, AdapterAccount>{};
 
   bool _available = false; // relay reports deployed markets?
   bool get available => _available;
   List<Map<String, dynamic>> markets = const [];
+
+  // ---- instant-swap request state (for the UI) ----
+  bool requesting = false;
+  InstantQuote? quote;
+  String? requestError;
 
   Future<void> init() async {
     if (_orch != null) return;
@@ -73,6 +79,7 @@ class SwapController extends ChangeNotifier {
       authAddress: '',
       signer: _authSigner,
     );
+    _escrow = escrow;
     _orch = SwapOrchestrator(
       store: store,
       secrets: _SecureSwapSecrets(),
@@ -135,5 +142,63 @@ class SwapController extends ChangeNotifier {
     await orch.refundExpired(); // safety first
     await orch.driveAll();
     notifyListeners();
+  }
+
+  /// Request an instant-swap quote + deposit instruction. Resolves the user's
+  /// receive (toChain) + refund (fromChain) addresses from the wallet. On error
+  /// (service not deployed yet / unreachable) sets [requestError] honestly.
+  Future<void> requestQuote({
+    required String fromChain,
+    required String fromAsset,
+    required int fromDecimals,
+    required String toChain,
+    required String toAsset,
+    required int toDecimals,
+    required String amountBaseUnits,
+  }) async {
+    await init();
+    requesting = true;
+    requestError = null;
+    quote = null;
+    notifyListeners();
+    try {
+      final from = await _mc.accounts.accountFor(fromChain);
+      final to = await _mc.accounts.accountFor(toChain);
+      quote = await _escrow!.requestInstant(
+        party: from.address,
+        fromChain: fromChain,
+        fromAsset: fromAsset,
+        fromDecimals: fromDecimals,
+        depositAmount: amountBaseUnits,
+        toChain: toChain,
+        toAsset: toAsset,
+        toDecimals: toDecimals,
+        receiveTo: to.address,
+        refundTo: from.address,
+      );
+    } catch (e) {
+      requestError = _friendly(e);
+    } finally {
+      requesting = false;
+      notifyListeners();
+    }
+  }
+
+  void clearQuote() {
+    quote = null;
+    requestError = null;
+    notifyListeners();
+  }
+
+  String _friendly(Object e) {
+    final s = e.toString();
+    if (s.contains('SocketException') ||
+        s.contains('Failed host') ||
+        s.contains('tim') ||
+        s.contains('404') ||
+        s.contains('Connection')) {
+      return 'The swap service isn’t live yet — cross-chain swaps light up once it’s deployed.';
+    }
+    return s.replaceFirst('Exception: ', '').replaceFirst('StateError: ', '');
   }
 }

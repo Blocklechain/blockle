@@ -6,8 +6,11 @@
 // HTLC contracts are deployed it is fail-closed and shows a "preview" state — it
 // can never move funds before then.
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../multichain/chains/chain_adapter.dart' show formatUnits;
+import '../multichain/swap/escrow_client.dart' show InstantQuote;
 import '../multichain/swap/swap_models.dart';
 import '../state/multichain_controller.dart';
 import '../state/swap_controller.dart';
@@ -57,17 +60,6 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
       child: ListView(
         padding: const EdgeInsets.all(BkSpace.lg),
         children: [
-          if (!swap.available)
-            const BkNotice(
-              tone: BkTone.info,
-              icon: Icons.hourglass_empty_rounded,
-              message:
-                  'Cross-chain swaps are in PREVIEW. The Blockle relayer isn’t live '
-                  'yet, so swaps can’t run — this screen can’t move funds. It lights '
-                  'up automatically once the relayer wallets are funded and online.',
-            ),
-          BkSpace.gapLg,
-
           // ---- route ----
           BkCard(
             child: Column(
@@ -100,12 +92,25 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
           BkSpace.gapLg,
 
           BkButton.primary(
-            label: swap.available ? 'Review swap' : 'Preview — not yet available',
+            label: swap.requesting ? 'Getting quote…' : 'Get quote',
             expand: true,
-            onPressed: swap.available
-                ? () => _notYet(context)
-                : null,
+            loading: swap.requesting,
+            onPressed: (swap.requesting || !_canQuote(mc))
+                ? null
+                : () => _getQuote(context, mc),
           ),
+          if (swap.requestError != null) ...[
+            BkSpace.gapMd,
+            BkNotice(
+              tone: BkTone.info,
+              icon: Icons.info_outline_rounded,
+              message: swap.requestError!,
+            ),
+          ],
+          if (swap.quote != null) ...[
+            BkSpace.gapMd,
+            _quoteCard(context, swap.quote!, mc),
+          ],
           BkSpace.gapXl,
 
           // ---- in-flight swaps ----
@@ -147,9 +152,90 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
         subtitle: '${s.model == SwapModel.htlc ? 'Atomic' : 'Escrow'} · ${s.phase.name}',
       );
 
-  void _notYet(BuildContext context) {
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-      content: Text('Cross-chain swaps are not enabled on this wallet yet.'),
-    ));
+  bool _canQuote(MultichainController mc) {
+    if (_from == null || _to == null || _from == _to) return false;
+    final a = _amount.text.trim();
+    return a.isNotEmpty && (double.tryParse(a) ?? 0) > 0;
+  }
+
+  Future<void> _getQuote(BuildContext context, MultichainController mc) async {
+    final fromA = mc.registry.adapters[_from!]?.native;
+    final toA = mc.registry.adapters[_to!]?.native;
+    if (fromA == null || toA == null) return;
+    final base = _toBase(_amount.text.trim(), fromA.decimals);
+    if (base == null) return;
+    await context.read<SwapController>().requestQuote(
+          fromChain: _from!,
+          fromAsset: fromA.symbol,
+          fromDecimals: fromA.decimals,
+          toChain: _to!,
+          toAsset: toA.symbol,
+          toDecimals: toA.decimals,
+          amountBaseUnits: base,
+        );
+  }
+
+  /// Human amount → base units (string), clamped to the asset's decimals.
+  String? _toBase(String human, int decimals) {
+    if (!RegExp(r'^\d+(\.\d+)?$').hasMatch(human)) return null;
+    final parts = human.split('.');
+    var frac = parts.length > 1 ? parts[1] : '';
+    if (frac.length > decimals) frac = frac.substring(0, decimals);
+    frac = frac.padRight(decimals, '0');
+    final s = (parts[0] + frac).replaceFirst(RegExp(r'^0+(?=\d)'), '');
+    return s.isEmpty ? '0' : s;
+  }
+
+  Widget _quoteCard(BuildContext context, InstantQuote q, MultichainController mc) {
+    final toA = mc.registry.adapters[q.receiveChain]?.native;
+    final fromA = mc.registry.adapters[q.depositChain]?.native;
+    final recv = toA != null ? formatUnits(q.quotedNet, toA.decimals) : q.quotedNet;
+    final dep = fromA != null ? formatUnits(q.depositAmount, fromA.decimals) : q.depositAmount;
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('You receive ≈ $recv ${q.receiveAsset}', style: BkType.titleSm),
+          BkSpace.gapSm,
+          Text('Send exactly $dep ${q.depositAsset} from your wallet to:', style: BkType.bodySm),
+          BkSpace.gapXs,
+          SelectableText(q.depositAddress, style: BkType.mono),
+          if (q.memo != null) ...[
+            BkSpace.gapXs,
+            Text('Memo / tag: ${q.memo}', style: BkType.bodySm),
+          ],
+          BkSpace.gapMd,
+          Row(
+            children: [
+              Expanded(
+                child: BkButton.secondary(
+                  label: 'Copy address',
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: q.depositAddress));
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Deposit address copied')),
+                    );
+                  },
+                ),
+              ),
+              BkSpace.hSm,
+              Expanded(
+                child: BkButton.ghost(
+                  label: 'New quote',
+                  onPressed: () => context.read<SwapController>().clearQuote(),
+                ),
+              ),
+            ],
+          ),
+          BkSpace.gapSm,
+          Text(
+            'The relayer detects your deposit on-chain and pays you automatically. '
+            'If it doesn’t complete, you’re refunded to your ${q.depositChain} address. '
+            'The 0.40% fee is only taken when the swap succeeds.',
+            style: BkType.caption,
+          ),
+        ],
+      ),
+    );
   }
 }

@@ -70,6 +70,42 @@ class EscrowSwapStatus {
   bool get isTerminal => state == 'done' || state == 'refunded' || state == 'failed';
 }
 
+/// An instant-swap quote + deposit instruction from the escrow service.
+class InstantQuote {
+  const InstantQuote({
+    required this.swapId,
+    required this.depositChain,
+    required this.depositAsset,
+    required this.depositAmount,
+    required this.depositAddress,
+    required this.receiveChain,
+    required this.receiveAsset,
+    required this.quotedNet,
+    required this.quotedFee,
+    required this.deadlineUnix,
+    this.memo,
+  });
+  final String swapId;
+  final String depositChain, depositAsset, depositAmount, depositAddress;
+  final String receiveChain, receiveAsset, quotedNet, quotedFee;
+  final int deadlineUnix;
+  final String? memo;
+
+  static InstantQuote fromJson(Map<String, dynamic> j) => InstantQuote(
+        swapId: j['swapId'] as String,
+        depositChain: j['depositChain'] as String,
+        depositAsset: j['depositAsset'] as String,
+        depositAmount: j['depositAmount'] as String,
+        depositAddress: j['depositAddress'] as String,
+        receiveChain: j['receiveChain'] as String,
+        receiveAsset: j['receiveAsset'] as String,
+        quotedNet: j['quotedNet'] as String,
+        quotedFee: j['quotedFee'] as String,
+        deadlineUnix: (j['deadline'] as num).toInt(),
+        memo: j['memo'] as String?,
+      );
+}
+
 class EscrowClient {
   EscrowClient({
     required this.baseUrl,
@@ -146,6 +182,38 @@ class EscrowClient {
           if (orderId != null) 'orderId': orderId,
         })));
     return EscrowInstruction.fromJson((j as Map).cast<String, dynamic>());
+  }
+
+  /// Instant swap: request a quote + deposit instruction (relayer fills from
+  /// float). No auth — the deposit is the user's commitment; nothing moves until
+  /// it confirms on-chain.
+  Future<InstantQuote> requestInstant({
+    required String party,
+    required String fromChain,
+    required String fromAsset,
+    required int fromDecimals,
+    required String depositAmount,
+    required String toChain,
+    required String toAsset,
+    required int toDecimals,
+    required String receiveTo,
+    required String refundTo,
+  }) async {
+    final j = await _json(HttpReq('POST', _u('/swaps/request'),
+        headers: _headers(),
+        body: jsonEncode({
+          'party': party,
+          'fromChain': fromChain,
+          'fromAsset': fromAsset,
+          'fromDecimals': fromDecimals,
+          'depositAmount': depositAmount,
+          'toChain': toChain,
+          'toAsset': toAsset,
+          'toDecimals': toDecimals,
+          'receiveTo': receiveTo,
+          'refundTo': refundTo,
+        })));
+    return InstantQuote.fromJson((j as Map).cast<String, dynamic>());
   }
 
   /// Tell the service a deposit was broadcast (so it can watch for it).

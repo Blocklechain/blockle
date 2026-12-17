@@ -9,6 +9,7 @@ import 'wallet_tab.dart';
 import 'accounts_screen.dart';
 import 'bots_screen.dart';
 import 'liquidity_screen.dart';
+import 'swap_cross_chain.dart';
 import 'browser_tab.dart';
 import 'settings.dart';
 import 'wallet/wallet_screen.dart';
@@ -53,6 +54,7 @@ class HomeScreen extends StatelessWidget {
     BlockshotScreen(), // 6  (Blockshot — launch + trade BLOCK-20s)
     AlienChatScreen(), // 7  (Blockle Alien chat — on-device/hosted AI)
     LiquidityScreen(), // 8  (Blockle Liquidity — swap BLOCK vs the treasury pools)
+    SwapCrossChainScreen(), // 9  (Cross-chain swap — relayer, any coin across chains)
   ];
 
   static const _dests = <_Dest>[
@@ -74,6 +76,8 @@ class HomeScreen extends StatelessWidget {
         'Ask the in-app AI about anything here'),
     _Dest(Icons.water_drop_outlined, Icons.water_drop, 'Liquidity',
         'Swap BLOCK against the treasury pools'),
+    _Dest(Icons.swap_horiz_outlined, Icons.swap_horiz, 'Swap',
+        'Trade any coin across chains'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
@@ -86,7 +90,7 @@ class HomeScreen extends StatelessWidget {
   /// was 7 or 8 had to move with them; getting that wrong is how a menu entry
   /// silently opens the wrong page, or an out-of-range index crashes the app.
   static const _groups = <_Group>[
-    _Group('Your money', [0, 5, 8]),
+    _Group('Your money', [0, 5, 8, 9]),
     _Group('Trade & build', [2, 6, 7]),
     _Group('Explore', [3, 1]),
     _Group('This app', [4]),
@@ -268,7 +272,8 @@ class _BottomBar extends StatelessWidget {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              for (final idx in HomeScreen._bottomPrimary)
+              // Left of the raised center button: Wallet + Portfolio.
+              for (final idx in const [0, 5])
                 _BarItem(
                   icon: current == idx
                       ? HomeScreen._dests[idx].selectedIcon
@@ -283,11 +288,37 @@ class _BottomBar extends StatelessWidget {
                     app.setTab(idx);
                   },
                 ),
+              // The custom, larger center action: cross-chain Swap (index 9).
+              _CenterSwapButton(
+                active: current == 9,
+                onTap: () {
+                  final app = context.read<AppState>();
+                  if (app.tabIndex == 9) return;
+                  BkHaptics.select();
+                  app.setTab(9);
+                },
+              ),
+              // Right of it: Bots, then More.
+              _BarItem(
+                icon: current == 2
+                    ? HomeScreen._dests[2].selectedIcon
+                    : HomeScreen._dests[2].icon,
+                label: HomeScreen._dests[2].label,
+                active: current == 2,
+                semantics: HomeScreen._dests[2].hint,
+                onTap: () {
+                  final app = context.read<AppState>();
+                  if (app.tabIndex == 2) return;
+                  BkHaptics.select();
+                  app.setTab(2);
+                },
+              ),
               _BarItem(
                 icon: Icons.menu_rounded,
                 label: 'More',
-                // Light "More" up when the active page lives in the menu.
-                active: !onPrimary,
+                // Light "More" up when the active page lives in the menu
+                // (Browser, Accounts, Settings, Liquidity, Blockshot, Alien…).
+                active: !onPrimary && current != 9,
                 semantics: 'All destinations',
                 onTap: () {
                   BkHaptics.tap();
@@ -361,6 +392,62 @@ class _BarItem extends StatelessWidget {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The raised, larger center action on the bottom bar — the flagship cross-chain
+/// Swap. Lifts above the bar (FAB-style) with a brand-filled circle so it reads
+/// as the primary thing to do, while the flat bar items stay quiet.
+class _CenterSwapButton extends StatelessWidget {
+  const _CenterSwapButton({required this.active, required this.onTap});
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      selected: active,
+      label: 'Swap. Trade any coin across chains',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: SizedBox(
+          width: 76,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AnimatedContainer(
+                duration: bkDur(context, BkDur.fast),
+                curve: BkCurve.standard,
+                width: 54,
+                height: 54,
+                // Lift it above the bar so it pops as the primary action.
+                transform: Matrix4.translationValues(0, -10, 0),
+                decoration: BoxDecoration(
+                  color: Bk.brand,
+                  shape: BoxShape.circle,
+                  boxShadow: BkElev.overlay,
+                  border: Border.all(color: Bk.bgBase, width: 3),
+                ),
+                child: const Icon(Icons.swap_horiz_rounded, size: 28, color: Colors.white),
+              ),
+              Transform.translate(
+                offset: const Offset(0, -6),
+                child: Text(
+                  'Swap',
+                  style: BkType.labelSm.copyWith(
+                    color: active ? Bk.brand : Bk.textSecondary,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                    letterSpacing: 0.1,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
