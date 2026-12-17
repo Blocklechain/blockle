@@ -797,4 +797,38 @@ class SolanaAdapter implements ChainAdapter {
 
   @override
   String explorerTx(String txid) => explorer + txid;
+
+  @override
+  String explorerAddress(String address) =>
+      explorer.replaceFirst(RegExp(r'/tx/?$'), '/account/') + address;
+
+  /// Recent signatures for the account (newest-first). Amounts require a
+  /// per-signature getTransaction (heavy), so v1 lists the signature + time +
+  /// confirmation status with an explorer link for detail. Never throws.
+  @override
+  Future<List<Map<String, dynamic>>> history(String address) async {
+    try {
+      final res = await _rpc('getSignaturesForAddress', [
+        address,
+        {'limit': 25}
+      ]);
+      if (res is! List) return const [];
+      final rows = <Map<String, dynamic>>[];
+      for (final s in res) {
+        if (s is! Map) continue;
+        final sig = '${s['signature'] ?? ''}';
+        if (sig.isEmpty) continue;
+        final bt = s['blockTime'];
+        rows.add({
+          'txid': sig,
+          'ts': (bt is num) ? (bt * 1000).round() : 0,
+          'asset': native.toJson(),
+          'status': s['err'] == null ? 'confirmed' : 'failed',
+        });
+      }
+      return rows;
+    } catch (_) {
+      return const [];
+    }
+  }
 }

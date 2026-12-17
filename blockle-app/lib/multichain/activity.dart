@@ -25,7 +25,11 @@ import 'security.dart' as sec;
 const Set<String> _evmChains = {
   'ethereum', 'base', 'arbitrum', 'optimism', 'polygon', 'bnb', 'avalanche'
 };
-const Set<String> _utxoChains = {'bitcoin', 'litecoin', 'dogecoin'};
+const Set<String> _utxoChains = {
+  'bitcoin', 'litecoin', 'dogecoin', 'bitcoincash',
+  'raptoreum', 'pepecoin', 'neoxa', 'dingocoin', 'meowcoin', 'perbug',
+  'kaspa',
+};
 
 // security-decoder kind -> Activity kind (docs §2). Never fabricates a meaning
 // the decoder didn't produce: an unknown selector decodes to contract.

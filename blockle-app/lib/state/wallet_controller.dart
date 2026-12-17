@@ -26,7 +26,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../screens/wallet/security_sheet.dart';
 import '../multichain/activity.dart' as act;
 import '../multichain/addressbook.dart' as ab;
-import '../multichain/chains/chain_adapter.dart' show AssetRef, Balance;
+import '../multichain/chains/chain_adapter.dart' show AssetRef, Balance, TxHistorySource;
 import '../multichain/chains/evm.dart' show EvmAdapter;
 import '../multichain/prices.dart' show PriceService, priceKey;
 import '../multichain/chains/solana.dart' show SolanaAdapter;
@@ -393,13 +393,43 @@ class WalletController extends ChangeNotifier {
 
   Future<act.ActivityResult> loadActivity({String? cursor, int limit = 25}) async {
     final accounts = await accountsList();
+    // Wire a per-chain history indexer for every chain whose adapter is a
+    // TxHistorySource (EVM/UTXO/Solana/BLOCK/Kaspa/ZKas/...). Chains without one
+    // still get the engine's honest "unavailable" note — never a fake feed.
+    final indexers = <String, Future<dynamic> Function(String address)>{};
+    for (final acc in accounts) {
+      final chain = acc['chain'];
+      if (chain is! String || indexers.containsKey(chain)) continue;
+      final adapter = _mc.registry.adapters[chain];
+      if (adapter is TxHistorySource) {
+        final src = adapter as TxHistorySource;
+        indexers[chain] = (address) => src.history(address);
+      }
+    }
     final ctx = act.ActivityCtx(
       securityConfig: sec.defaultSecurityConfig(),
-      // Per-chain history indexers are the live-integration step; until wired
-      // the engine reports an honest "unavailable" note per chain (never a
-      // fabricated empty feed).
+      indexers: indexers,
+      explorerTx: (chain, txid) async {
+        try {
+          final u = _mc.explorerTxUrl(chain, '$txid');
+          return (u == null || u.isEmpty) ? null : u;
+        } catch (_) {
+          return null;
+        }
+      },
     );
     return act.activity(accounts, ctx, act.ActivityOpts(cursor: cursor, limit: limit));
+  }
+
+  /// The canonical explorer URL for an ADDRESS on [chain] (full authoritative
+  /// history), when the adapter is a TxHistorySource. Empty when none — the UI
+  /// hides the "view all on explorer" affordance in that case.
+  String explorerAddressUrl(String chain, String address) {
+    try {
+      final adapter = _mc.registry.adapters[chain];
+      if (adapter is TxHistorySource) return (adapter as TxHistorySource).explorerAddress(address);
+    } catch (_) {}
+    return '';
   }
 
   // ---- 3. NFTs -------------------------------------------------------------

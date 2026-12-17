@@ -1373,6 +1373,24 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
               for (final row in _activity) _activityTile(row),
             ],
           ),
+        // Authoritative fallback: the full history on the chain's own explorer.
+        // Always reachable (even when the in-app list is partial), except where
+        // no address explorer exists (e.g. shielded ZKas, which returns '').
+        Builder(builder: (ctx) {
+          final addr = _address ?? '';
+          final url = addr.isEmpty
+              ? ''
+              : ctx.read<WalletController>().explorerAddressUrl(_asset.chain, addr);
+          if (url.isEmpty) return const SizedBox.shrink();
+          return Padding(
+            padding: const EdgeInsets.only(top: BkSpace.md),
+            child: BkButton.ghost(
+              label: 'View all on explorer',
+              icon: Icons.open_in_new_rounded,
+              onPressed: () => openExternal(url),
+            ),
+          );
+        }),
       ],
     );
   }

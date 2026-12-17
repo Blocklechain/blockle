@@ -11,7 +11,7 @@ import 'dart:typed_data';
 import 'chain_adapter.dart';
 import 'zkas_ffi.dart';
 
-class KaspaAdapter implements ChainAdapter {
+class KaspaAdapter implements ChainAdapter, TxHistorySource {
   KaspaAdapter({ZkasFfi? ffi, HttpGetFn? httpGet})
       : _ffiOverride = ffi,
         _httpGet = httpGet;
@@ -97,6 +97,67 @@ class KaspaAdapter implements ChainAdapter {
 
   @override
   String explorerTx(String txid) => 'https://explorer.kaspa.org/txs/$txid';
+
+  @override
+  String explorerAddress(String address) => 'https://explorer.kaspa.org/addresses/$address';
+
+  @override
+  Future<List<Map<String, dynamic>>> history(String address) async {
+    final get = _httpGet;
+    if (get == null) return const [];
+    try {
+      // Public Kaspa REST: newest-first transactions touching the address.
+      final body = await get(
+          '/addresses/$address/full-transactions?limit=25&resolve_previous_outpoints=light');
+      final list = jsonDecode(body);
+      if (list is! List) return const [];
+      final rows = <Map<String, dynamic>>[];
+      for (final tx in list.take(25)) {
+        if (tx is! Map) continue;
+        final txid = '${tx['transaction_id'] ?? tx['txid'] ?? ''}';
+        if (txid.isEmpty) continue;
+        final bt = tx['block_time']; // ms since epoch on api.kaspa.org
+        final outs = <Map<String, dynamic>>[];
+        var ownOut = BigInt.zero;
+        String? counterparty;
+        for (final o in (tx['outputs'] as List? ?? const [])) {
+          if (o is! Map) continue;
+          final a = o['script_public_key_address'] ?? o['address'];
+          final v = BigInt.tryParse('${o['amount'] ?? 0}') ?? BigInt.zero;
+          if (a != null) outs.add({'address': '$a', 'value': '$v'});
+          if (a == address) ownOut += v;
+          if (a != null && a != address) counterparty ??= '$a';
+        }
+        final ins = <Map<String, dynamic>>[];
+        var ownIn = BigInt.zero;
+        for (final i in (tx['inputs'] as List? ?? const [])) {
+          if (i is! Map) continue;
+          final a = i['previous_outpoint_address'] ?? i['address'];
+          final v = BigInt.tryParse('${i['previous_outpoint_amount'] ?? 0}') ?? BigInt.zero;
+          if (a != null) ins.add({'address': '$a'});
+          if (a == address) ownIn += v;
+        }
+        final dir = ownIn > BigInt.zero ? 'out' : 'in';
+        final net = ownOut - ownIn;
+        final amount = net.isNegative ? -net : net;
+        rows.add({
+          'txid': txid,
+          'ts': (bt is num) ? bt.round() : 0,
+          'amount': (dir == 'in' ? ownOut : (amount == BigInt.zero ? ownOut : amount)).toString(),
+          'direction': dir,
+          if (counterparty != null) 'counterparty': counterparty,
+          'outputs': outs,
+          'inputs': ins,
+          'ownAddresses': [address],
+          'asset': native.toJson(),
+          'status': 'confirmed',
+        });
+      }
+      return rows;
+    } catch (_) {
+      return const [];
+    }
+  }
 
   static String _toKas(String sompi) {
     final v = BigInt.tryParse(sompi) ?? BigInt.zero;

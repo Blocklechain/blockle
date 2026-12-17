@@ -274,7 +274,7 @@ SignedEvmTx signLegacy155(Map<String, dynamic> tx, List<int> privBytes) {
       '0x${c.bytesToHex(c.keccak256(rawBytes))}', null);
 }
 
-class EvmAdapter extends ChainAdapter with HtlcCapable {
+class EvmAdapter extends ChainAdapter with HtlcCapable implements TxHistorySource {
   EvmAdapter({
     this.id = 'ethereum',
     this.chainId = 1,
@@ -653,6 +653,77 @@ class EvmAdapter extends ChainAdapter with HtlcCapable {
 
   @override
   String explorerTx(String txid) => explorer + txid;
+
+  @override
+  String explorerAddress(String address) =>
+      explorer.replaceFirst(RegExp(r'/tx/?$'), '/address/') + address;
+
+  /// Recent history via Alchemy's getAssetTransfers (native + ERC-20), merging
+  /// incoming + outgoing. Empty when no Alchemy indexer is configured for this
+  /// chain (bnb/avalanche, or a build with no key) — never throws.
+  @override
+  Future<List<Map<String, dynamic>>> history(String address) async {
+    if (!_alchemyEnabled) return const [];
+    try {
+      Future<List<dynamic>> dir(String key) async {
+        final res = await _alchemy('alchemy_getAssetTransfers', [
+          {
+            'fromBlock': '0x0',
+            'toBlock': 'latest',
+            key: address,
+            'category': ['external', 'erc20'],
+            'withMetadata': true,
+            'excludeZeroValue': true,
+            'maxCount': '0x19', // 25
+            'order': 'desc',
+          }
+        ]);
+        return (res is Map ? res['transfers'] : null) as List? ?? const [];
+      }
+
+      final transfers = [...await dir('toAddress'), ...await dir('fromAddress')];
+      final seen = <String>{};
+      final rows = <Map<String, dynamic>>[];
+      for (final t in transfers) {
+        if (t is! Map) continue;
+        final hash = '${t['hash'] ?? ''}';
+        if (hash.isEmpty || !seen.add(hash)) continue;
+        final from = '${t['from'] ?? ''}';
+        final to = '${t['to'] ?? ''}';
+        final rawVal = (t['rawContract'] is Map) ? t['rawContract']['value'] : null;
+        final amount = (rawVal is String && rawVal.startsWith('0x'))
+            ? _big(rawVal).toString()
+            : null;
+        final tsStr = (t['metadata'] is Map) ? '${t['metadata']['blockTimestamp'] ?? ''}' : '';
+        final ts = DateTime.tryParse(tsStr)?.millisecondsSinceEpoch ?? 0;
+        final cat = '${t['category'] ?? ''}';
+        final contract = (t['rawContract'] is Map) ? t['rawContract']['address'] : null;
+        rows.add({
+          'txid': hash,
+          'ts': ts,
+          'from': from,
+          'to': to,
+          if (amount != null) 'amount': amount,
+          'direction': from.toLowerCase() == address.toLowerCase() ? 'out' : 'in',
+          if (cat == 'erc20' && contract != null)
+            'asset': {
+              'chain': id,
+              'kind': 'erc20',
+              'symbol': '${t['asset'] ?? ''}',
+              'decimals': 18,
+              'address': '$contract',
+            }
+          else
+            'asset': native.toJson(),
+          'status': 'confirmed',
+        });
+      }
+      rows.sort((a, b) => (b['ts'] as int).compareTo(a['ts'] as int));
+      return rows.take(25).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
 
   // ---- HTLC (trustless atomic swap) ----------------------------------------
 
