@@ -189,3 +189,44 @@ test("fail-closed: create refused when a chain isn't permitted", async () => {
     /not permitted/,
   );
 });
+
+// A ChainOps that is live only for an explicit allow-set (mirrors HotKeyChainOps,
+// where a chain is live only with a hot key + endpoint). Everything else is
+// fail-closed and must be refused at CREATE — never handed a bad deposit address.
+class PartialOps extends StubChainOps {
+  constructor(private readonly liveSet: Set<string>) { super(); }
+  configuredChains(): string[] { return [...this.liveSet]; }
+  isLive(chain: string): boolean { return this.liveSet.has(chain); }
+}
+
+test("fail-closed: create refused (no bad address) when a chain has no live signer", async () => {
+  const db = openDb(":memory:");
+  const ops = new PartialOps(new Set(["btc"])); // eth has no signer
+  const book = new OrderBook(db, ops, cfg(), () => 1000);
+  assert.deepEqual(book.liveChains(), ["btc"]);
+  await assert.rejects(
+    () => book.createOrder({ orderId: "o1", maker: "M", giveChain: "btc", giveAsset: "BTC", giveAmount: "1", wantChain: "eth", wantAsset: "ETH", wantAmount: "1", receiveTo: "a", refundTo: "b", expirySec: 3600 }),
+    /not available/,
+  );
+  // No row was written, so nothing can later be handed a bad deposit address.
+  assert.equal(book.all().length, 0);
+});
+
+test("fill refused when a leg's signer is gone (both legs must be live)", async () => {
+  const db = openDb(":memory:");
+  const ops = new PartialOps(new Set(["btc", "eth"]));
+  const book = new OrderBook(db, ops, cfg(), () => 1000);
+  const o = await openOrder(book, ops); // o1 open, both legs live
+  // eth signer disappears — a taker who would deposit eth + be paid btc is refused.
+  (ops as any).liveSet = new Set(["btc"]);
+  await assert.rejects(
+    () => book.fillOrder("o1", { fillId: "f1", taker: "T", giveAmount: "500000", receiveTo: "t-btc", refundTo: "t-eth" }),
+    /not available/,
+  );
+  // No fill row was created and the order's remaining is untouched (the reservation
+  // happens after the guard, in the same transaction, so a refusal reserves nothing).
+  const st = book.orderStatus("o1");
+  assert.equal(st.fills.length, 0);
+  assert.equal(st.giveRemaining, "1000000");
+  void o;
+});

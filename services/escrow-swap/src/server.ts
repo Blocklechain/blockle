@@ -17,6 +17,13 @@ export function buildServer(engine: EscrowEngine, book: OrderBook, svcSecret: st
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
+  // Chains the relayer can actually settle on right now (both legs of a swap need
+  // a live signer). The app reads this to only offer fundable pairs and to show a
+  // clear "not available yet" instead of a bad deposit address. Public, safe.
+  app.get("/chains", (_req: Request, res: Response) => {
+    res.json({ chains: book.liveChains() });
+  });
+
   // ===== P2P ORDER BOOK (wait-for-counterparty) =====
 
   // Maker posts an order: deposit `from` (give), receive `to` (want) at the rate

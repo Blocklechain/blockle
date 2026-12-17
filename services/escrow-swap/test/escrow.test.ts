@@ -57,8 +57,8 @@ test("settle: both deposits confirmed → each party paid the other's deposit mi
   const e = new EscrowEngine(db, ops, cfg(), () => 1000);
   await e.create(swap);
   // Fund both relayer deposit addresses at/above the required amount + confs.
-  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
-  ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
+  ops.setDeposit("relayer:chaina:s1:1", 1, "1000000"); // A's per-swap HD deposit (chaina idx 1)
+  ops.setDeposit("relayer:chainb:s1:1", 1, "2000000"); // B's per-swap HD deposit (chainb idx 1)
   await e.tick();
 
   // Side A (idx0) receives B's 2,000,000 ASSETB on chainb: 2_000_000 − 8000 − 3000.
@@ -84,7 +84,7 @@ test("idempotent: ticking again never double-pays", async () => {
   const ops = new StubChainOps();
   const e = new EscrowEngine(db, ops, cfg(), () => 1000);
   await e.create(swap);
-  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
+  ops.setDeposit("relayer:chaina:s1:1", 1, "1000000");
   ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
   await e.tick();
   await e.tick();
@@ -102,7 +102,7 @@ test("daily cap: a payout over the cap is held, not sent", async () => {
       chainb: { confirmations: 1, dailyCapBaseUnits: "100", gasCostBaseUnits: "1000" },
     } }), () => 1000);
   await e.create(swap);
-  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
+  ops.setDeposit("relayer:chaina:s1:1", 1, "1000000");
   ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
   await e.tick();
   assert.ok(!ops.sends.some((s) => s.to === "a-recv"), "capped payout not sent");
@@ -116,7 +116,7 @@ test("refund: a lone deposit past the deadline is refunded (minus gas, no fee)",
   let now = 1000;
   const e = new EscrowEngine(db, ops, cfg(), () => now);
   await e.create(swap);
-  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000"); // only A deposits
+  ops.setDeposit("relayer:chaina:s1:1", 1, "1000000"); // only A deposits
   await e.tick(); // A confirmed, B missing → nothing settles yet
   assert.equal(ops.sends.length, 0);
   now = 1000 + 3601; // past the 1h deadline
@@ -134,7 +134,7 @@ test("deposit detection by address-scan (no reported txid) settles the swap", as
   await e.create(swap);
   // No txid reported — the stub returns a matched deposit (with its own txid) for
   // each relayer address, exactly as an address-scan would.
-  ops.setDeposit("relayer:chaina:s1:0", 1, "1000000");
+  ops.setDeposit("relayer:chaina:s1:1", 1, "1000000");
   ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
   await e.tick();
   assert.equal(e.status("s1").swap.state, "done");
@@ -199,7 +199,7 @@ test("instant swap: user deposit → relayer pays quoted net from float + sweeps
   // gross 1,000,000 − fee 4000 − gas ceil(1000*1.5)=1500 = 994500.
   assert.equal(q.quotedNet, "994500");
   assert.equal(q.quotedFee, "4000");
-  ops.setDeposit("relayer:chaina:i1:0", 1, "1000000");
+  ops.setDeposit("relayer:chaina:i1:1", 1, "1000000");
   await e.tick();
   const toUser = ops.sends.find((s) => s.to === "u-recv")!;
   const toTreasury = ops.sends.find((s) => s.to === "t-b")!;

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Generate the relayer hot wallets, one per chain family, and write them to a
 // git-ignored env file (chmod 600). ONLY public addresses are printed — private
-// keys never touch stdout. The same EVM key serves every EVM chain (same address).
+// keys never touch stdout. The EVM key is a BIP32 SEED (per-swap HD deposit
+// addresses); the same seed serves every EVM chain.
 //
 //   npm run genkeys               # writes ./.hotkeys.env
 //   npm run genkeys -- /secure/path.env
@@ -12,6 +13,7 @@
 import * as fs from "fs";
 import { ethers } from "ethers";
 import { Keypair } from "@solana/web3.js";
+import { deriveEvmKey } from "./chains/evm";
 import * as bitcoin from "bitcoinjs-lib";
 import { ECPairFactory } from "ecpair";
 import * as ecc from "@bitcoinerlab/secp256k1";
@@ -61,7 +63,8 @@ function main(): void {
     "# Relayer hot keys — SECRET. git-ignored. Do not commit or paste.",
     `# generated ${new Date().toISOString()}`,
     "",
-    "# EVM (one key → every EVM chain, same address)",
+    "# EVM (one SEED → every EVM chain; per-swap HD deposit addresses at",
+    "#  m/44'/60'/0'/0/<index>. Index 0 is the primary/float address below.)",
     `ESCROW_HOTKEY_EVM=${evmKey}`,
     "",
     "# Solana (64-byte secret key, hex)",
@@ -84,7 +87,10 @@ function main(): void {
   // Public addresses only — safe to display. Keys stay in the file.
   console.log(`\nWrote hot keys to ${out} (chmod 600 — keep secret, never commit).\n`);
   console.log("Fund these relayer hot addresses (public):");
-  console.log(`  EVM (all EVM chains): ${evm.address}`);
+  // The EVM key is a BIP32 SEED; the primary/float address is the index-0
+  // derivation (NOT the raw key's address). Per-swap deposits derive their own
+  // addresses at index >= 1 and are funded by the depositor, not the operator.
+  console.log(`  EVM float (m/44'/60'/0'/0/0): ${deriveEvmKey(evmKey, 0).address}`);
   console.log(`  Solana:               ${sol.publicKey.toBase58()}`);
   console.log(`  Bitcoin:              ${utxoAddr.bitcoin}`);
   console.log(`  Litecoin:             ${utxoAddr.litecoin}`);

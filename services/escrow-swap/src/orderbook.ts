@@ -13,7 +13,9 @@
 // confirmations and the mainnet gate — every money movement is deduped by a
 // deterministic ledger id, so a crash/retry can never double-pay.
 import type { DB } from "./db";
-import type { ChainOps } from "./chainops";
+import { allocateDepositIndex } from "./db";
+import { depositIndexKey } from "./chains/families";
+import type { ChainOps, DepositInstruction } from "./chainops";
 import { computePayout } from "./payout";
 import { type EscrowConfig, mayMoveFunds } from "./config";
 
@@ -89,6 +91,89 @@ export class OrderBook {
     return true;
   }
 
+  /** Derive + persist a row's per-swap EVM HD deposit address from its stored
+   *  (chain, deposit_index) when it isn't set yet, and return the deposit
+   *  instruction. The address is a deterministic function of the index, so a crash
+   *  between index commit and address write is fully recovered by re-deriving here
+   *  — the index (the only non-reproducible part) was already committed atomically
+   *  with the row. An order derives on its GIVE chain (the maker deposits give); a
+   *  fill on the order's WANT chain (the taker deposits want). Idempotent: once an
+   *  address is stored it is returned unchanged. */
+  private async ensureDepositAddress(kind: "order" | "fill", id: string): Promise<DepositInstruction> {
+    // An order deposits on its OWN give_chain; a fill deposits on the parent
+    // order's want_chain (fills carry no chain column of their own).
+    const tbl = kind === "order" ? "orders" : "fills";
+    const row = (kind === "order"
+      ? this.db.prepare("SELECT give_chain AS chain, deposit_address, memo, deposit_index FROM orders WHERE id=?").get(id)
+      : this.db
+          .prepare(
+            `SELECT o.want_chain AS chain, f.deposit_address AS deposit_address, f.memo AS memo, f.deposit_index AS deposit_index
+             FROM fills f JOIN orders o ON o.id = f.order_id WHERE f.id=?`,
+          )
+          .get(id)) as { chain: string; deposit_address: string | null; memo: string | null; deposit_index: number | null } | undefined;
+    if (!row) throw new Error(`${kind} ${id} not found`);
+    if (row.deposit_address && row.deposit_address.length > 0) {
+      return { address: row.deposit_address, memo: row.memo ?? undefined };
+    }
+    if (row.deposit_index == null) {
+      // No index to derive from (order-book rows always allocate one; this guards a
+      // hand-tampered row rather than fabricating an address).
+      return { address: row.deposit_address ?? "", memo: row.memo ?? undefined };
+    }
+    const dep = await this.ops.depositAddress(row.chain, id, row.deposit_index);
+    // Belt-and-suspenders: a fail-closed chain yields a placeholder `UNCONFIGURED:`
+    // string, never a real address. NEVER persist or hand that back as a deposit
+    // target — a party could send real funds to a non-address and lose them. The
+    // create-time guard (requireLive) should already have refused, but if a swap
+    // slips through (e.g. a signer went away after create), fail loudly here.
+    if (!dep.address || dep.address.startsWith("UNCONFIGURED:")) {
+      throw new Error(`chain not available: no relayer signer configured for ${row.chain}`);
+    }
+    this.db.prepare(`UPDATE ${tbl} SET deposit_address=?, memo=? WHERE id=?`).run(dep.address, dep.memo ?? null, id);
+    return dep;
+  }
+
+  /** Chains the relayer can actually settle on right now (both legs need a live
+   *  signer). Exposed via GET /chains so the app only offers fundable pairs. */
+  liveChains(): string[] {
+    return this.ops.configuredChains?.() ?? [];
+  }
+
+  /** Refuse a swap whose chain has no live relayer signer, BEFORE any row is
+   *  written — so the party never receives an `UNCONFIGURED:` deposit target.
+   *  A backend that doesn't report liveness (the test stub) is treated as live. */
+  private requireLive(chain: string): void {
+    if (this.ops.isLive && !this.ops.isLive(chain)) {
+      throw new Error(`chain not available: no relayer signer configured for ${chain}`);
+    }
+  }
+
+  /** Re-derive any pending_deposit order/fill whose index committed but whose
+   *  address was never written (crash between the two). Called at the top of each
+   *  tick so detection self-heals. */
+  private async recoverDepositAddresses(): Promise<void> {
+    const orders = this.db
+      .prepare("SELECT id FROM orders WHERE state='pending_deposit' AND (deposit_address IS NULL OR deposit_address='') AND deposit_index IS NOT NULL")
+      .all() as { id: string }[];
+    for (const { id } of orders) {
+      try {
+        await this.ensureDepositAddress("order", id);
+      } catch (e) {
+        this.audit(id, "order_addr_recover_error", String((e as Error).message ?? e));
+      }
+    }
+    const fills = this.db
+      .prepare("SELECT id FROM fills WHERE state='pending_deposit' AND (deposit_address IS NULL OR deposit_address='') AND deposit_index IS NOT NULL")
+      .all() as { id: string }[];
+    for (const { id } of fills) {
+      try {
+        await this.ensureDepositAddress("fill", id);
+      } catch (e) {
+        this.audit(id, "fill_addr_recover_error", String((e as Error).message ?? e));
+      }
+    }
+  }
+
   // ---- maker: create an order --------------------------------------------
   async createOrder(r: CreateOrderRequest): Promise<{ orderId: string; depositAddress: string; memo?: string; giveAmount: string; wantAmount: string; expiry: number }> {
     if (this.db.prepare("SELECT id FROM orders WHERE id=?").get(r.orderId)) {
@@ -96,6 +181,12 @@ export class OrderBook {
     }
     if (!mayMoveFunds(this.cfg, r.giveChain)) throw new Error(`chain not permitted: ${r.giveChain}`);
     if (!mayMoveFunds(this.cfg, r.wantChain)) throw new Error(`chain not permitted: ${r.wantChain}`);
+    // BOTH chains must have a live relayer signer: the maker deposits on giveChain
+    // and is paid on wantChain (from the taker's deposit), so a swap can only ever
+    // settle if the relayer can sign on both. Refuse at create rather than hand out
+    // a bad deposit address.
+    this.requireLive(r.giveChain);
+    this.requireLive(r.wantChain);
     if (r.giveChain === r.wantChain && r.giveAsset === r.wantAsset) throw new Error("give and want are the same asset");
     const give = BigInt(r.giveAmount);
     const want = BigInt(r.wantAmount);
@@ -106,17 +197,29 @@ export class OrderBook {
     }
     const created = this.now();
     const expiry = created + clampExpiry(r.expirySec);
-    const dep = await this.ops.depositAddress(r.giveChain, r.orderId, 0);
-    this.db
-      .prepare(
-        `INSERT INTO orders
-         (id, maker, give_chain, give_asset, give_total, give_remaining, want_chain, want_asset,
-          want_total, deposit_address, memo, receive_to, refund_to, state, created, expiry)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending_deposit', ?, ?)`,
-      )
-      .run(r.orderId, r.maker, r.giveChain, r.giveAsset, give.toString(), give.toString(), r.wantChain,
-        r.wantAsset, want.toString(), dep.address, dep.memo ?? null, r.receiveTo, r.refundTo, created, expiry);
-    this.audit(r.orderId, "order_created", { give: give.toString(), want: want.toString(), expiry });
+    // Allocate the maker's per-swap deposit index and insert the row in ONE
+    // transaction, so the index is bound to this order atomically (crash-safe,
+    // never reused). The deposit ADDRESS is a deterministic function of
+    // (give_chain, index), derived + persisted right after — and recoverable on
+    // restart via ensureDepositAddress if a crash lands between the two.
+    let index = 0;
+    const tx = this.db.transaction(() => {
+      // Index space is per SEED, not per chain: EVM chains share one seed, so a
+      // per-chain index would collide across them (same seed+index = same address).
+      index = allocateDepositIndex(this.db, depositIndexKey(r.giveChain));
+      this.db
+        .prepare(
+          `INSERT INTO orders
+           (id, maker, give_chain, give_asset, give_total, give_remaining, want_chain, want_asset,
+            want_total, deposit_address, memo, receive_to, refund_to, state, created, expiry, deposit_index)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending_deposit', ?, ?, ?)`,
+        )
+        .run(r.orderId, r.maker, r.giveChain, r.giveAsset, give.toString(), give.toString(), r.wantChain,
+          r.wantAsset, want.toString(), "", null, r.receiveTo, r.refundTo, created, expiry, index);
+    });
+    tx();
+    const dep = await this.ensureDepositAddress("order", r.orderId);
+    this.audit(r.orderId, "order_created", { give: give.toString(), want: want.toString(), expiry, depositIndex: index });
     return { orderId: r.orderId, depositAddress: dep.address, memo: dep.memo, giveAmount: give.toString(), wantAmount: want.toString(), expiry };
   }
 
@@ -126,6 +229,9 @@ export class OrderBook {
     const o = this.db.prepare("SELECT * FROM orders WHERE id=?").get(orderId) as any;
     if (!o) throw new Error("no such order");
     if (o.state !== "open") throw new Error(`order not open (${o.state})`);
+    // The taker deposits on want_chain and is paid on give_chain; both must be live.
+    this.requireLive(o.want_chain);
+    this.requireLive(o.give_chain);
     const now = this.now();
     if (now >= o.expiry) throw new Error("order expired");
     const give = BigInt(r.giveAmount);
@@ -133,22 +239,27 @@ export class OrderBook {
     if (give <= 0n) throw new Error("fill amount must be positive");
     if (give > remaining) throw new Error(`fill exceeds remaining (${remaining.toString()})`);
     const want = wantForGive(give, BigInt(o.give_total), BigInt(o.want_total));
-    const dep = await this.ops.depositAddress(o.want_chain, r.fillId, 0);
     // Deposit window: the taker's own deadline, never past the order's expiry.
     const expiry = Math.min(o.expiry, now + this.cfg.depositDeadlineSec);
+    // Allocate the taker's per-swap deposit index (on the WANT chain — the taker
+    // deposits want_asset) and reserve + insert in ONE transaction, so the index
+    // is bound to this fill atomically. Address derived deterministically after.
+    let index = 0;
     const tx = this.db.transaction(() => {
+      index = allocateDepositIndex(this.db, depositIndexKey(o.want_chain));
       // RESERVE against the order so it can't be over-sold.
       this.db.prepare("UPDATE orders SET give_remaining=? WHERE id=?").run((remaining - give).toString(), orderId);
       this.db
         .prepare(
           `INSERT INTO fills
-           (id, order_id, taker, give_amount, want_amount, deposit_address, memo, receive_to, refund_to, state, created, expiry)
-           VALUES (?,?,?,?,?,?,?,?,?, 'pending_deposit', ?, ?)`,
+           (id, order_id, taker, give_amount, want_amount, deposit_address, memo, receive_to, refund_to, state, created, expiry, deposit_index)
+           VALUES (?,?,?,?,?,?,?,?,?, 'pending_deposit', ?, ?, ?)`,
         )
-        .run(r.fillId, orderId, r.taker, give.toString(), want.toString(), dep.address, dep.memo ?? null, r.receiveTo, r.refundTo, now, expiry);
+        .run(r.fillId, orderId, r.taker, give.toString(), want.toString(), "", null, r.receiveTo, r.refundTo, now, expiry, index);
     });
     tx();
-    this.audit(orderId, "fill_opened", { fillId: r.fillId, give: give.toString(), want: want.toString() });
+    const dep = await this.ensureDepositAddress("fill", r.fillId);
+    this.audit(orderId, "fill_opened", { fillId: r.fillId, give: give.toString(), want: want.toString(), depositIndex: index });
     return {
       fillId: r.fillId,
       depositAddress: dep.address,
@@ -243,6 +354,11 @@ export class OrderBook {
 
   // ---- watcher ------------------------------------------------------------
   async tick(): Promise<void> {
+    // 0) crash recovery: any pending_deposit row whose deposit_index was committed
+    //    but whose deposit_address wasn't persisted yet re-derives deterministically
+    //    (the index — the only non-reproducible part — is already committed). No-op
+    //    once the address is set.
+    await this.recoverDepositAddresses();
     const orders = this.db
       .prepare("SELECT id FROM orders WHERE state IN ('pending_deposit','open','expiring')")
       .all() as { id: string }[];
@@ -330,7 +446,8 @@ export class OrderBook {
       }
       const remaining = BigInt(o.give_remaining);
       if (remaining > 0n) {
-        const refunded = await this.refundGive(orderId, `orefund:${orderId}:main`, o.give_chain, o.give_asset, remaining, o.refund_to);
+        // Refund the maker's unfilled give FROM the maker's own give-deposit index.
+        const refunded = await this.refundGive(orderId, `orefund:${orderId}:main`, o.give_chain, o.give_asset, remaining, o.refund_to, this.orderBookIndex("order", o.id, o.deposit_index));
         if (refunded) {
           this.db.prepare("UPDATE orders SET give_remaining='0' WHERE id=?").run(orderId);
           o.give_remaining = "0";
@@ -374,9 +491,15 @@ export class OrderBook {
 
     if (f.state === "settling") {
       // Pay the taker the give slice, and the maker the want — each minus fee+gas,
-      // with the fee swept to treasury. Idempotent per leg.
-      const paidTaker = await this.payLeg(`ofill:${fillId}:taker`, o.give_chain, o.give_asset, BigInt(f.give_amount), f.receive_to, f.order_id);
-      const paidMaker = await this.payLeg(`ofill:${fillId}:maker`, o.want_chain, o.want_asset, BigInt(f.want_amount), o.receive_to, f.order_id);
+      // with the fee swept to treasury. Idempotent per leg. DIRECT ESCROW fund
+      // sources: the taker's give-chain payout is funded by the MAKER's give
+      // deposit (o.deposit_index); the maker's want-chain payout by the TAKER's
+      // want deposit (f.deposit_index). Order-book rows always carry a real index;
+      // `?? null` is a safety net (null → index 0 float) and is logged if ever hit.
+      const makerIdx = this.orderBookIndex("order", o.id, o.deposit_index);
+      const takerIdx = this.orderBookIndex("fill", f.id, f.deposit_index);
+      const paidTaker = await this.payLeg(`ofill:${fillId}:taker`, o.give_chain, o.give_asset, BigInt(f.give_amount), f.receive_to, f.order_id, makerIdx);
+      const paidMaker = await this.payLeg(`ofill:${fillId}:maker`, o.want_chain, o.want_asset, BigInt(f.want_amount), o.receive_to, f.order_id, takerIdx);
       if (paidTaker && paidMaker) {
         this.db.prepare("UPDATE fills SET state='done' WHERE id=?").run(fillId);
         this.audit(f.order_id, "fill_settled", { fillId });
@@ -401,13 +524,15 @@ export class OrderBook {
     if (o.state === "open") {
       this.db.prepare("UPDATE orders SET give_remaining=? WHERE id=?").run((BigInt(o.give_remaining) + slice).toString(), o.id);
     } else {
-      await this.refundGive(o.id, `orefund:${o.id}:fill:${f.id}`, o.give_chain, o.give_asset, slice, o.refund_to);
+      // The order already refunded its remainder; this released slice is returned
+      // to the maker FROM the maker's own give-deposit index.
+      await this.refundGive(o.id, `orefund:${o.id}:fill:${f.id}`, o.give_chain, o.give_asset, slice, o.refund_to, this.orderBookIndex("order", o.id, o.deposit_index));
     }
   }
 
   /** Pay [gross] of [asset] on [chain] to [to], minus fee+gas; sweep fee to
    *  treasury. Idempotent via [ledgerId]. Returns true once the payout is sent. */
-  private async payLeg(ledgerId: string, chain: string, asset: string, gross: bigint, to: string, ref: string): Promise<boolean> {
+  private async payLeg(ledgerId: string, chain: string, asset: string, gross: bigint, to: string, ref: string, fromIndex: number | null): Promise<boolean> {
     if (this.handled(ledgerId)) {
       const row = this.db.prepare("SELECT state FROM ledger WHERE id=?").get(ledgerId) as { state: string };
       return row.state === "sent";
@@ -438,7 +563,10 @@ export class OrderBook {
     this.db
       .prepare(`INSERT INTO ledger (id, swap_id, kind, chain, asset, amount, fee, gas, to_addr, state, created, updated) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)`)
       .run(ledgerId, ref, "payout", chain, asset, bd.net.toString(), bd.fee.toString(), bd.gas.toString(), to, now, now);
-    const res = await this.ops.send({ chain, to, asset, amountBaseUnits: bd.net.toString() });
+    // DIRECT ESCROW: this payout is funded by the COUNTERPARTY's deposit, so it is
+    // signed FROM that deposit's derived index (null → the chain's primary/float
+    // key; order-book legs always carry a real index — see tickFill).
+    const res = await this.ops.send({ chain, to, asset, amountBaseUnits: bd.net.toString(), fromIndex });
     this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(res.txid, this.now(), ledgerId);
     this.audit(ref, "payleg_sent", { chain, net: bd.net.toString(), txid: res.txid });
     if (bd.fee > 0n && treasury) {
@@ -448,7 +576,8 @@ export class OrderBook {
         this.db
           .prepare(`INSERT INTO ledger (id, swap_id, kind, chain, asset, amount, fee, gas, to_addr, state, created, updated) VALUES (?,?,?,?,?,?,'0','0',?,'pending',?,?)`)
           .run(feeId, ref, "fee", chain, asset, bd.fee.toString(), treasury, t, t);
-        const fres = await this.ops.send({ chain, to: treasury, asset, amountBaseUnits: bd.fee.toString() });
+        // Fee comes out of the SAME counterparty deposit as the payout above.
+        const fres = await this.ops.send({ chain, to: treasury, asset, amountBaseUnits: bd.fee.toString(), fromIndex });
         this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(fres.txid, this.now(), feeId);
         this.audit(ref, "payleg_fee_swept", { chain, fee: bd.fee.toString(), txid: fres.txid });
       }
@@ -456,8 +585,21 @@ export class OrderBook {
     return true;
   }
 
-  /** Refund [amount] of give (minus gas, NO fee) to the maker. Idempotent. */
-  private async refundGive(ref: string, ledgerId: string, chain: string, asset: string, amount: bigint, to: string): Promise<boolean> {
+  /** Resolve an order-book row's fund-source index. Order-book rows ALWAYS carry a
+   *  real per-swap index (unlike legacy escrow swaps), so a NULL here means the
+   *  index was lost/tampered: we log it and fall back to null (index 0 float) so
+   *  the send is still attempted, but it should never happen in practice. */
+  private orderBookIndex(kind: "order" | "fill", id: string, depositIndex: number | null): number | null {
+    if (depositIndex == null) {
+      this.audit(id, "orderbook_missing_deposit_index", { kind });
+      return null;
+    }
+    return depositIndex;
+  }
+
+  /** Refund [amount] of give (minus gas, NO fee) to the maker, signed FROM the
+   *  maker's own give-deposit index. Idempotent. */
+  private async refundGive(ref: string, ledgerId: string, chain: string, asset: string, amount: bigint, to: string, fromIndex: number | null): Promise<boolean> {
     if (this.handled(ledgerId)) {
       const row = this.db.prepare("SELECT state FROM ledger WHERE id=?").get(ledgerId) as { state: string };
       return row.state === "sent";
@@ -477,7 +619,7 @@ export class OrderBook {
     this.db
       .prepare(`INSERT INTO ledger (id, swap_id, kind, chain, asset, amount, fee, gas, to_addr, state, created, updated) VALUES (?,?,?,?,?,?,'0',?,?,'pending',?,?)`)
       .run(ledgerId, ref, "refund", chain, asset, net.toString(), gas.toString(), to, now, now);
-    const res = await this.ops.send({ chain, to, asset, amountBaseUnits: net.toString() });
+    const res = await this.ops.send({ chain, to, asset, amountBaseUnits: net.toString(), fromIndex });
     this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(res.txid, this.now(), ledgerId);
     this.audit(ref, "refund_sent", { chain, net: net.toString(), txid: res.txid });
     return true;

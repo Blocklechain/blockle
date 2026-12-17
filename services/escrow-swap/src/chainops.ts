@@ -38,6 +38,13 @@ export interface SendRequest {
   asset: string;
   amountBaseUnits: string;
   memo?: string;
+  /** DIRECT-ESCROW fund source (EVM per-swap HD custody). The index of the derived
+   *  key the send must be signed FROM: the counterparty's deposit index for a
+   *  payout/fee-sweep, the side/order's OWN index for a refund. null/undefined →
+   *  the chain's primary/float key (index 0): relayer-float instant payouts and
+   *  legacy NULL-index swaps. Ignored by signers that use one shared hot address
+   *  per chain (Solana/UTXO), where it is harmless. */
+  fromIndex?: number | null;
 }
 
 export interface SendResult {
@@ -61,6 +68,15 @@ export interface ChainOps {
    *  ALREADY written a pending ledger row before calling this (write-before-send),
    *  so this must be safe to call at-most-once per ledger id. */
   send(req: SendRequest): Promise<SendResult>;
+
+  /** Chains with a live relayer signer (both a hot key and an endpoint). Used to
+   *  refuse a swap on a fail-closed chain at CREATE — so a party is never handed
+   *  an `UNCONFIGURED:` string as a deposit target. Optional: a backend that
+   *  doesn't implement it (e.g. the test stub) is treated as "every chain live". */
+  configuredChains?(): string[];
+
+  /** Whether [chain] has a live relayer signer. See [configuredChains]. */
+  isLive?(chain: string): boolean;
 }
 
 /** One chain's relayer signer, keyed by that chain's HOT KEY. The operator
@@ -91,6 +107,10 @@ export class HotKeyChainOps implements ChainOps {
     return [...this.signers.keys()];
   }
 
+  isLive(chain: string): boolean {
+    return this.signers.has(chain);
+  }
+
   private sig(chain: string): ChainSigner | undefined {
     return this.signers.get(chain);
   }
@@ -119,6 +139,12 @@ export class HotKeyChainOps implements ChainOps {
  *  settles) rather than silently moving — or pretending to move — funds. An
  *  operator replaces this with a real per-chain signer (exchange/custody rails). */
 export class UnconfiguredChainOps implements ChainOps {
+  configuredChains(): string[] {
+    return [];
+  }
+  isLive(): boolean {
+    return false;
+  }
   async depositAddress(chain: string, swapId: string, idx: number): Promise<DepositInstruction> {
     return { address: `UNCONFIGURED:${chain}:${swapId}:${idx}` };
   }

@@ -12,8 +12,14 @@ service is the custodial half, on purpose.
    **matched swap**: both sides' deposit chain/asset/amount + each party's signed
    **receive** and **refund** addresses.
 2. Each party deposits their "from" asset to the relayer deposit address for their
-   side (returned in the swap status).
-3. The watcher credits a deposit at the per-chain **reorg-safe confirmation depth**.
+   side (returned in the swap/order status). On EVM chains this is a **UNIQUE
+   per-swap HD address** (`m/44'/60'/0'/0/<index>` from the chain hot SEED) — see
+   *Per-swap HD deposits (EVM)* below. Non-EVM chains (Solana/UTXO) still use one
+   shared hot address disambiguated by the deposit txid / address-scan.
+3. The watcher credits a deposit at the per-chain **reorg-safe confirmation depth**
+   (EVM: `eth_getBalance` of the derived address at a **settled block tag** —
+   `finalized`/`safe`/`tip−N` — so native deposits are detected on plain JSON-RPC,
+   no indexer).
 4. When **both** are confirmed, each party is paid the OTHER's deposit **minus a
    0.40% fee + a gas-cost pass-through** (gas reserves TWO sends). The **fee is
    swept to the chain's treasury address** in the same settlement — the hot wallet
@@ -37,8 +43,10 @@ service is the custodial half, on purpose.
   registry built by `chains/registry.ts` from the environment. A chain is live
   ONLY with both a hot key (`ESCROW_HOTKEY_<CHAIN>` / `ESCROW_HOTKEY_EVM`) and an
   endpoint (`ESCROW_RPC_<CHAIN>` / `ESCROW_UTXO_URL_<CHAIN>`); every other chain
-  refuses to send. No key reaches the engine or this doc. Deposits use ONE shared
-  hot address per chain, disambiguated by the deposit txid the party reports.
+  refuses to send. No key reaches the engine or this doc. **EVM** deposits use a
+  **UNIQUE per-swap HD address** (the hot key is a BIP32 **seed**); **Solana/UTXO**
+  deposits use one shared hot address per chain, disambiguated by the deposit txid
+  the party reports / an address-scan.
 
 ## Config (env)
 
@@ -46,20 +54,70 @@ service is the custodial half, on purpose.
 `ESCROW_DEADLINE_SEC` (3600) · `ESCROW_CHAINS` (JSON: per-chain confirmations /
 dailyCapBaseUnits / gasCostBaseUnits) · `ESCROW_TREASURY` (JSON per-chain) ·
 `ESCROW_SVC_SECRET` (internal-create auth) · `ESCROW_HOTKEY_<CHAIN>` (per-chain
-relayer hot key, hex; never logged) · `ESCROW_MAINNET_ENABLED` /
-`ESCROW_LEGAL_REVIEW` · `ESCROW_DB_PATH` · `ESCROW_PORT` (8950, loopback).
+relayer hot key, hex; never logged — **for EVM it is a BIP32 SEED**, the root of
+the per-swap HD addresses) · `ESCROW_RPC_<CHAIN>` (EVM JSON-RPC URL) ·
+`ESCROW_SETTLED_<CHAIN>` (`finalized`|`safe`|`<N>` for tip−N; default `finalized`)
+· `ESCROW_MAINNET_ENABLED` / `ESCROW_LEGAL_REVIEW` · `ESCROW_DB_PATH` ·
+`ESCROW_PORT` (8950, loopback).
+
+## Per-swap HD deposits (EVM — direct escrow)
+
+Older swaps shared **one** hot address per chain and told deposits apart by txid,
+which plain EVM RPC can't scan. EVM now uses a **unique deposit address per swap
+side / order / fill**, so funds never commingle and leave only from the address
+that received them:
+
+- **Index allocator.** `allocateDepositIndex(db, chain)` (`db.ts`) hands out a
+  **monotonic, per-chain** integer, bumped in the **same transaction** as the row
+  it belongs to (`escrow.create` / `requestInstant`, `orderbook.createOrder` /
+  `fillOrder`). The index commits atomically with its row → never reused, even
+  across a crash. **Index 0 is reserved** for the chain's primary/float key
+  (legacy + relayer-float instant sends); per-swap indices start at **1**.
+- **Address.** `EvmHotSigner.depositAddress(id, index)` (`chains/evm.ts`) derives
+  `m/44'/60'/0'/0/<index>` (BIP32/secp256k1) from `ESCROW_HOTKEY_<CHAIN>` (the hot
+  **seed**). The address is a pure function of the index, so a crash between index
+  commit and address write is recovered by re-derivation (`ensureDepositAddress`,
+  also run at the top of each `tick`).
+- **Detection.** `eth_getBalance(addr, <settled tag>)`; the reported
+  `confirmations` is the settled block's depth below tip (a conservative lower
+  bound), so the reorg-safe gate holds with no tx indexing. `reportDeposit` is now
+  a harmless no-op for EVM detection.
+- **Direct escrow.** A payout is signed **FROM the counterparty's deposit index**
+  (`SendRequest.fromIndex`), a refund **FROM the side's / order's own index**, the
+  fee sweep from the same deposit as its payout leg. In the **order book**: the
+  taker's give-chain payout spends the **maker's** give deposit, the maker's
+  want-chain payout spends the **taker's** want deposit; a remainder/reservation
+  refund spends the **maker's** give deposit. `fromIndex` null → index 0 (float):
+  relayer-float **instant** payouts and **legacy NULL-index** swaps.
+- **Native coins only** (no ERC-20). Derivation is pinned by tests against
+  `@scure/bip32` (independent library), BIP-32 spec vectors, known
+  privkey→address vectors, and the EIP-155 reference transaction — a wrong
+  derivation loses funds.
+
+### DB migration (additive, non-destructive)
+
+`db.ts:migrate()` creates `deposit_index_seq (chain TEXT PRIMARY KEY, next INTEGER)`
+and adds a nullable `deposit_index INTEGER` column to `swap_sides`, `orders` and
+`fills` (each `ALTER` guarded by a `PRAGMA table_info` probe, so it is idempotent).
+No column is dropped or rewritten; legacy `swap_sides` rows stay valid with
+`deposit_index = NULL` and settle via the primary key (`fromIndex` null → index 0).
+The order book has no legacy rows (it always allocates an index at create/fill).
 
 ## Signers (implemented) — `chains/`
 
 **NATIVE COINS ONLY — no ERC-20/SPL tokens.** A swap moves each chain's own coin.
 
-- **EVM** (`chains/evm.ts`, ethers v6): ethereum/base/arbitrum/optimism/polygon/
-  bnb/avalanche/hyperevm — native coin (ETH/POL/BNB/AVAX/…).
+- **EVM** (`chains/evm.ts`, hand-rolled BIP32 + EIP-155 over `@noble`, no ethers):
+  ethereum/base/arbitrum/optimism/polygon/bnb/avalanche/hyperevm — native coin
+  (ETH/POL/BNB/AVAX/…). **Per-swap HD deposit addresses** + `eth_getBalance`
+  settled-tag detection + direct-escrow sends (`fromIndex`) — see *Per-swap HD
+  deposits* above. The hot key is a **seed**.
 - **Solana** (`chains/solana.ts`, @solana/web3.js): native SOL.
 - **UTXO** (`chains/utxo.ts`, bitcoinjs-lib): bitcoin/litecoin (P2WPKH), dogecoin
   (P2PKH), over an Esplora-compatible REST API.
-- **Deposit detection**: by reported txid, or by ADDRESS-SCAN of the hot address
-  (UTXO/Solana over plain RPC; EVM via `alchemy_getAssetTransfers`), matched by
+- **Deposit detection**: EVM reads the per-swap address balance at a settled block
+  tag (no indexer, no cross-credit possible — one address per swap). UTXO/Solana
+  match by reported txid or ADDRESS-SCAN of the shared hot address, by
   amount + time-window + a no-double-credit exclusion set.
 - **Price feed** (`price.ts`): CoinGecko → micro-USD for instant-swap quotes;
   unknown assets return null → the swap is refused (fail-closed).

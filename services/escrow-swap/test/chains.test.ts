@@ -8,12 +8,12 @@ import { secp256k1 } from "@noble/curves/secp256k1";
 import { ed25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha256";
 import { ripemd160 } from "@noble/hashes/ripemd160";
-import { keccak_256 } from "@noble/hashes/sha3";
 import { bech32 } from "bech32";
 import bs58mod from "bs58";
-import { EvmHotSigner } from "../src/chains/evm";
 import { SolanaHotSigner } from "../src/chains/solana";
 import { UtxoHotSigner } from "../src/chains/utxo";
+// EVM is now a per-swap HD signer — its derivation + EIP-155 signing are pinned
+// against @scure/bip32 and the EIP-155 reference tx in evm.test.ts.
 
 const bs58 = (bs58mod as any).default ?? bs58mod;
 const PRIV = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
@@ -29,13 +29,6 @@ function p2wpkh(hrp: string, pub: Uint8Array): string {
   const h160 = ripemd160(sha256(pub));
   return bech32.encode(hrp, [0x00, ...bech32.toWords(h160)]);
 }
-
-test("EVM hot address = keccak256(uncompressed pubkey)[-20:] (independent)", () => {
-  const pub = secp256k1.getPublicKey(PRIV, false); // 65 bytes, 0x04||X||Y
-  const expected = "0x" + hex(keccak_256(pub.slice(1)).slice(-20));
-  const s = new EvmHotSigner({ chain: "ethereum", rpcUrl: DUMMY, nativeSymbol: "ETH", privateKeyHex: PRIV });
-  assert.equal(s.address.toLowerCase(), expected);
-});
 
 test("Solana hot address = base58(ed25519 pubkey) (independent)", () => {
   const pub = ed25519.getPublicKey(PRIV); // seed → 32-byte pubkey
@@ -66,8 +59,6 @@ test("Dogecoin hot address = base58check(0x1e, hash160(pubkey)) (independent)", 
 });
 
 test("depositStatus returns unseen with no txid and no expected amount (no scan to do)", async () => {
-  const evm = new EvmHotSigner({ chain: "base", rpcUrl: DUMMY, nativeSymbol: "ETH", privateKeyHex: PRIV });
-  assert.deepEqual(await evm.depositStatus({ address: evm.address }), { confirmations: 0, amountBaseUnits: "0" });
   const sol = new SolanaHotSigner({ rpcUrl: DUMMY, privateKeyHex: PRIV });
   assert.deepEqual(await sol.depositStatus({ address: sol.address }), { confirmations: 0, amountBaseUnits: "0" });
 });

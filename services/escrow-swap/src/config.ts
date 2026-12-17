@@ -86,6 +86,19 @@ function _defaultChains(): Record<string, ChainPolicy> {
     dogecoin: mk(20, "1000000000000", "100000000"),
     ethereum: mk(12, "5000000000000000000", "300000000000000"), // 5 ETH/day
     base: mk(20, "5000000000000000000", "30000000000000"),
+    // L2 / alt-EVM. All read at the `finalized` block tag (reorg-safe); the
+    // `confirmations` floor below is tuned to each chain's finalized-depth below
+    // tip (measured): arbitrum/optimism finalize deep, so 5 is trivially met;
+    // polygon/bnb/avalanche finalize within ~1-3 blocks; HyperEVM's finalized tag
+    // IS the tip (depth 0), so its floor MUST be 0 or a deposit never credits —
+    // the finalized tag, not the depth, is what makes it reorg-safe. All EVM units
+    // are wei (18 decimals). Operators override via ESCROW_CHAINS.
+    arbitrum: mk(5, "5000000000000000000", "50000000000000"), // 5 ETH/day, ~0.00005 ETH gas
+    optimism: mk(5, "5000000000000000000", "50000000000000"), // 5 ETH/day
+    polygon: mk(1, "10000000000000000000000", "10000000000000000"), // 10k POL/day, ~0.01 POL gas
+    bnb: mk(1, "20000000000000000000", "300000000000000"), // 20 BNB/day, ~0.0003 BNB gas
+    avalanche: mk(1, "500000000000000000000", "1000000000000000"), // 500 AVAX/day, ~0.001 AVAX gas
+    hyperevm: mk(0, "1000000000000000000000", "100000000000000"), // 1000 HYPE/day, ~0.0001 HYPE gas
     solana: mk(32, "50000000000", "5000"), // 50 SOL/day, 5000 lamports
     tron: mk(20, "100000000000", "1100000"), // 100k TRX, ~1.1 TRX gas
     ton: mk(16, "100000000000", "10000000"),

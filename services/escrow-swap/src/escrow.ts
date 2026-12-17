@@ -6,6 +6,8 @@
 // PENDING to the ledger before any send and deduped by a deterministic id, so a
 // crash/retry can NEVER double-pay. Daily caps + mainnet gate are enforced here.
 import type { DB } from "./db";
+import { allocateDepositIndex } from "./db";
+import { depositIndexKey } from "./chains/families";
 import type { ChainOps } from "./chainops";
 import { computePayout } from "./payout";
 import { computeQuote } from "./quote";
@@ -90,26 +92,38 @@ export class EscrowEngine {
     }
     const created = this.now();
     const deadline = created + this.cfg.depositDeadlineSec;
-    const depA = await this.ops.depositAddress(m.a.depositChain, m.swapId, 0);
-    const depB = await this.ops.depositAddress(m.b.depositChain, m.swapId, 1);
+    // Allocate each side's monotonic per-chain deposit index in the SAME
+    // transaction as its row, so an index is bound to its side atomically and can
+    // never be reused (crash-safe). The deposit ADDRESS is a deterministic function
+    // of (chain, index), derived + persisted right after — recoverable on restart
+    // via ensureDepositAddress if a crash lands between the two.
+    let idxA = 0;
+    let idxB = 0;
     const tx = this.db.transaction(() => {
       this.db
         .prepare("INSERT INTO swaps (id, state, created, deadline) VALUES (?,?,?,?)")
         .run(m.swapId, "awaiting_deposits", created, deadline);
+      // Per-SEED index space (EVM chains share one seed → one sequence), so two
+      // EVM sides can never derive the same per-swap deposit address.
+      idxA = allocateDepositIndex(this.db, depositIndexKey(m.a.depositChain));
+      idxB = allocateDepositIndex(this.db, depositIndexKey(m.b.depositChain));
       const ins = this.db.prepare(
         `INSERT INTO swap_sides
          (swap_id, idx, party, deposit_chain, deposit_asset, deposit_amount,
-          deposit_address, memo, payout_chain, payout_asset, payout_to, refund_to)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+          deposit_address, memo, payout_chain, payout_asset, payout_to, refund_to, deposit_index)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       );
       // side 0 pays out side 1's deposit asset; side 1 pays out side 0's.
       ins.run(m.swapId, 0, m.a.party, m.a.depositChain, m.a.depositAsset, m.a.depositAmount,
-        depA.address, depA.memo ?? null, m.b.depositChain, m.b.depositAsset, m.a.payoutTo, m.a.refundTo);
+        "", null, m.b.depositChain, m.b.depositAsset, m.a.payoutTo, m.a.refundTo, idxA);
       ins.run(m.swapId, 1, m.b.party, m.b.depositChain, m.b.depositAsset, m.b.depositAmount,
-        depB.address, depB.memo ?? null, m.a.depositChain, m.a.depositAsset, m.b.payoutTo, m.b.refundTo);
+        "", null, m.a.depositChain, m.a.depositAsset, m.b.payoutTo, m.b.refundTo, idxB);
     });
     tx();
-    this.audit(m.swapId, "created", { deadline });
+    // Derive + persist each side's deposit address (deterministic from its index).
+    await this.ensureDepositAddress(m.swapId, 0);
+    await this.ensureDepositAddress(m.swapId, 1);
+    this.audit(m.swapId, "created", { deadline, depositIndex: { 0: idxA, 1: idxB } });
     return { swapId: m.swapId, deadline };
   }
 
@@ -144,27 +158,33 @@ export class EscrowEngine {
     });
     const created = this.now();
     const deadline = created + this.cfg.depositDeadlineSec;
-    const dep = await this.ops.depositAddress(r.fromChain, r.swapId, 0);
+    // Per-swap deposit index on the user's FROM chain (where they deposit). The
+    // payout is filled from relayer FLOAT on the TO chain, so it signs from the
+    // primary/float key (index 0) — see payoutInstant (no fromIndex).
+    let idx = 0;
     const tx = this.db.transaction(() => {
       this.db.prepare("INSERT INTO swaps (id, state, created, deadline, instant) VALUES (?,?,?,?,1)")
         .run(r.swapId, "awaiting_deposits", created, deadline);
+      idx = allocateDepositIndex(this.db, depositIndexKey(r.fromChain));
       this.db.prepare(
         `INSERT INTO swap_sides
          (swap_id, idx, party, deposit_chain, deposit_asset, deposit_amount, deposit_address, memo,
-          payout_chain, payout_asset, payout_to, refund_to, quoted_net, quoted_fee)
-         VALUES (?,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      ).run(r.swapId, r.party, r.fromChain, r.fromAsset, r.depositAmount, dep.address, dep.memo ?? null,
-        r.toChain, r.toAsset, r.receiveTo, r.refundTo, q.net.toString(), q.fee.toString());
+          payout_chain, payout_asset, payout_to, refund_to, quoted_net, quoted_fee, deposit_index)
+         VALUES (?,0,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(r.swapId, r.party, r.fromChain, r.fromAsset, r.depositAmount, "", null,
+        r.toChain, r.toAsset, r.receiveTo, r.refundTo, q.net.toString(), q.fee.toString(), idx);
     });
     tx();
-    this.audit(r.swapId, "instant_created", { net: q.net.toString(), fee: q.fee.toString() });
+    await this.ensureDepositAddress(r.swapId, 0);
+    const side0 = this.db.prepare("SELECT deposit_address, memo FROM swap_sides WHERE swap_id=? AND idx=0").get(r.swapId) as any;
+    this.audit(r.swapId, "instant_created", { net: q.net.toString(), fee: q.fee.toString(), depositIndex: idx });
     return {
       swapId: r.swapId,
       depositChain: r.fromChain,
       depositAsset: r.fromAsset,
       depositAmount: r.depositAmount,
-      depositAddress: dep.address,
-      memo: dep.memo,
+      depositAddress: side0.deposit_address,
+      memo: side0.memo ?? undefined,
       receiveAsset: r.toAsset,
       receiveChain: r.toChain,
       quotedNet: q.net.toString(),
@@ -193,6 +213,25 @@ export class EscrowEngine {
     return { swap, sides, ledger };
   }
 
+  /** Derive + persist a side's deposit address from its (chain, deposit_index) if
+   *  it isn't set yet. The address is a deterministic function of the index, so a
+   *  crash between index commit and address write is fully recoverable by re-
+   *  deriving here — the index (the only non-reproducible part) was committed
+   *  atomically with the row. Legacy rows (deposit_index NULL) keep their stored
+   *  address and are skipped. */
+  private async ensureDepositAddress(swapId: string, idx: number): Promise<void> {
+    const s = this.db
+      .prepare("SELECT deposit_chain, deposit_address, deposit_index FROM swap_sides WHERE swap_id=? AND idx=?")
+      .get(swapId, idx) as { deposit_chain: string; deposit_address: string; deposit_index: number | null } | undefined;
+    if (!s) return;
+    if (s.deposit_address && s.deposit_address.length > 0) return;
+    if (s.deposit_index == null) return; // legacy: no index → nothing to derive
+    const dep = await this.ops.depositAddress(s.deposit_chain, swapId, s.deposit_index);
+    this.db
+      .prepare("UPDATE swap_sides SET deposit_address=?, memo=? WHERE swap_id=? AND idx=?")
+      .run(dep.address, dep.memo ?? null, swapId, idx);
+  }
+
   // ---- the watcher loop ----------------------------------------------------
 
   /** Advance every non-terminal swap: update deposit confirmations, settle when
@@ -213,7 +252,18 @@ export class EscrowEngine {
   private async tickOne(swapId: string): Promise<void> {
     const swap = this.db.prepare("SELECT * FROM swaps WHERE id=?").get(swapId) as any;
     if (!swap) return;
-    const sides = this.db.prepare("SELECT * FROM swap_sides WHERE swap_id=? ORDER BY idx").all(swapId) as any[];
+    let sides = this.db.prepare("SELECT * FROM swap_sides WHERE swap_id=? ORDER BY idx").all(swapId) as any[];
+
+    // 0) crash recovery: fill any deposit address whose index committed but whose
+    //    address wasn't persisted yet (the address re-derives deterministically).
+    let repaired = false;
+    for (const s of sides) {
+      if ((!s.deposit_address || s.deposit_address.length === 0) && s.deposit_index != null) {
+        await this.ensureDepositAddress(swapId, s.idx);
+        repaired = true;
+      }
+    }
+    if (repaired) sides = this.db.prepare("SELECT * FROM swap_sides WHERE swap_id=? ORDER BY idx").all(swapId) as any[];
 
     // 1) refresh deposit confirmations. If we already have a txid (reported or
     //    previously matched) we pin it; otherwise the signer address-SCANS for an
@@ -374,7 +424,10 @@ export class EscrowEngine {
       )
       .run(ledgerId, swapId, "payout", chain, asset, bd.net.toString(), bd.fee.toString(),
         bd.gas.toString(), recipientSide.payout_to, now, now);
-    const res = await this.ops.send({ chain, to: recipientSide.payout_to, asset, amountBaseUnits: bd.net.toString() });
+    // DIRECT ESCROW: funded by the COUNTERPARTY's deposit → signed FROM that
+    // deposit's derived index (null on legacy → the chain's primary/float key).
+    const fromIndex = depositorSide.deposit_index ?? null;
+    const res = await this.ops.send({ chain, to: recipientSide.payout_to, asset, amountBaseUnits: bd.net.toString(), fromIndex });
     this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(res.txid, this.now(), ledgerId);
     this.audit(swapId, "payout_sent", { idx: recipientSide.idx, chain, net: bd.net.toString(), txid: res.txid });
 
@@ -389,7 +442,8 @@ export class EscrowEngine {
              VALUES (?,?,?,?,?,?,'0','0',?,'pending',?,?)`,
           )
           .run(feeId, swapId, "fee", chain, asset, bd.fee.toString(), treasury, t, t);
-        const fres = await this.ops.send({ chain, to: treasury, asset, amountBaseUnits: bd.fee.toString() });
+        // Fee comes out of the SAME counterparty deposit as the payout above.
+        const fres = await this.ops.send({ chain, to: treasury, asset, amountBaseUnits: bd.fee.toString(), fromIndex });
         this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(fres.txid, this.now(), feeId);
         this.audit(swapId, "fee_swept", { idx: recipientSide.idx, chain, fee: bd.fee.toString(), to: treasury, txid: fres.txid });
       }
@@ -420,8 +474,10 @@ export class EscrowEngine {
       )
       .run(ledgerId, swapId, "refund", chain, side.deposit_asset, amount.toString(),
         gas.toString(), side.refund_to, now, now);
+    // Refund is sent FROM the side's OWN deposit index (null on legacy → primary key).
     const res = await this.ops.send({
       chain, to: side.refund_to, asset: side.deposit_asset, amountBaseUnits: amount.toString(),
+      fromIndex: side.deposit_index ?? null,
     });
     this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?")
       .run(res.txid, this.now(), ledgerId);

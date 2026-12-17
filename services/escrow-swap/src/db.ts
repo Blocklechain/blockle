@@ -155,5 +155,52 @@ function migrate(db: DB): void {
       expiry             INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_fills_order ON fills (order_id, state);
+
+    -- Crash-safe MONOTONIC per-chain deposit-index allocator for EVM per-swap HD
+    -- custody. 'next' is the highest index handed out for a chain; the next
+    -- allocation is next+1, bumped in the SAME transaction as the row it belongs
+    -- to (see allocateDepositIndex), so an index is committed atomically with its
+    -- swap-side / order / fill and can NEVER be reused — even across a crash.
+    -- Index 0 is reserved for the chain's primary/float key (legacy + relayer-
+    -- float sends); per-swap deposit addresses start at 1.
+    CREATE TABLE IF NOT EXISTS deposit_index_seq (
+      chain TEXT PRIMARY KEY,
+      next  INTEGER NOT NULL        -- highest index allocated so far (0 = none yet)
+    );
   `);
+
+  // --- additive column migration (never destructive) -----------------------
+  // Per-swap-side / per-order / per-fill HD deposit index. NULL on legacy rows
+  // (pre-migration single shared-address swaps) — those keep settling via the
+  // chain's primary key (fromIndex null → index 0). The order book has no legacy
+  // rows, but the column is still nullable for uniformity + idempotent re-runs.
+  addColumnIfMissing(db, "swap_sides", "deposit_index", "INTEGER");
+  addColumnIfMissing(db, "orders", "deposit_index", "INTEGER");
+  addColumnIfMissing(db, "fills", "deposit_index", "INTEGER");
+}
+
+/** Add a column only if it isn't already present. SQLite has no
+ *  `ADD COLUMN IF NOT EXISTS`, and ADD COLUMN on an existing name throws, so we
+ *  probe PRAGMA table_info first. Purely additive — existing rows get NULL. */
+function addColumnIfMissing(db: DB, table: string, column: string, decl: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (cols.some((c) => c.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+}
+
+/** Allocate the next monotonic deposit index for [chain]. MUST be called inside
+ *  the same better-sqlite3 transaction that inserts the row it belongs to, so the
+ *  index and its row commit together: a crash either rolls both back (index not
+ *  consumed) or commits both (index bound to that row) — it is never reused and
+ *  never handed to two swaps. Index 0 is reserved (primary/float), so the first
+ *  allocation returns 1. */
+export function allocateDepositIndex(db: DB, chain: string): number {
+  const row = db
+    .prepare(
+      `INSERT INTO deposit_index_seq (chain, next) VALUES (?, 1)
+       ON CONFLICT(chain) DO UPDATE SET next = next + 1
+       RETURNING next`,
+    )
+    .get(chain) as { next: number };
+  return row.next;
 }

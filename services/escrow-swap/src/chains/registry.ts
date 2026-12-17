@@ -3,13 +3,16 @@
 // else is left out and stays fail-closed (HotKeyChainOps refuses to send). No key
 // is ever logged — only the chain names and derived public addresses.
 import type { ChainSigner } from "../chainops";
-import { EvmHotSigner } from "./evm";
+import { EvmHotSigner, HttpEvmRpc, deriveEvmKey, type SettledTag } from "./evm";
 import { SolanaHotSigner } from "./solana";
 import { UtxoHotSigner } from "./utxo";
+import { EVM_CHAINS } from "./families";
 
-/** EVM chains this service knows how to sign for: native symbol per chain. One
- *  hot key may be shared across them (same address) via ESCROW_HOTKEY_EVM. */
-const EVM_CHAINS: Record<string, string> = {
+/** Native symbol per EVM chain (the family list lives in families.ts, the single
+ *  source of truth also used to key the shared deposit-index sequence). One hot
+ *  key may be shared across them (same float address) via ESCROW_HOTKEY_EVM; the
+ *  per-swap deposit addresses are globally unique via the shared "evm" index. */
+const EVM_SYMBOL: Record<string, string> = {
   ethereum: "ETH",
   base: "ETH",
   arbitrum: "ETH",
@@ -33,6 +36,18 @@ function hotKey(chain: string, family?: string): string {
   return env(`ESCROW_HOTKEY_${chain.toUpperCase()}`) || (family ? env(`ESCROW_HOTKEY_${family}`) : "");
 }
 
+/** Parse ESCROW_SETTLED_<CHAIN> into a SettledTag: 'finalized' | 'safe' | a bare
+ *  integer N → tip−N (for chains without finalized/safe tags). Default
+ *  'finalized' (the most conservative reorg-safe choice). */
+function parseSettled(raw: string): SettledTag {
+  const v = raw.trim().toLowerCase();
+  if (v === "safe") return "safe";
+  if (v === "finalized" || v === "") return "finalized";
+  const n = Number(v);
+  if (Number.isInteger(n) && n >= 0) return { tipMinus: n };
+  return "finalized";
+}
+
 export interface BuildResult {
   signers: Map<string, ChainSigner>;
   live: string[];
@@ -43,15 +58,18 @@ export function buildSigners(): BuildResult {
   const signers = new Map<string, ChainSigner>();
   const addresses: Record<string, string> = {};
 
-  // --- EVM ---
-  for (const [chain, nativeSymbol] of Object.entries(EVM_CHAINS)) {
+  // --- EVM (per-swap HD custody; the hot key is a BIP32 SEED) ---
+  for (const chain of EVM_CHAINS) {
     const key = hotKey(chain, "EVM");
     const rpcUrl = env(`ESCROW_RPC_${chain.toUpperCase()}`);
     if (!key || !rpcUrl) continue;
     try {
-      const s = new EvmHotSigner({ chain, rpcUrl, nativeSymbol, privateKeyHex: key });
+      const settled = parseSettled(env(`ESCROW_SETTLED_${chain.toUpperCase()}`));
+      const s = new EvmHotSigner({ seedHex: key, rpc: new HttpEvmRpc(rpcUrl), settled });
       signers.set(chain, s);
-      addresses[chain] = s.address;
+      // The index-0 primary/float address — public, safe to log. Per-swap deposit
+      // addresses are derived on demand at index >= 1 and never logged here.
+      addresses[chain] = deriveEvmKey(key, 0).address;
     } catch (e) {
       console.error(`[escrow-swap] evm(${chain}) signer init failed: ${(e as Error).message}`);
     }
