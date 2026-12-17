@@ -22,9 +22,10 @@ function migrate(db: DB): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS swaps (
       id        TEXT PRIMARY KEY,
-      state     TEXT NOT NULL,          -- awaiting_deposits | paying_out | done | refunding | refunded | failed
+      state     TEXT NOT NULL,          -- awaiting_deposits | paying_out | done | refunding | refunded | failed | expired
       created   INTEGER NOT NULL,
-      deadline  INTEGER NOT NULL
+      deadline  INTEGER NOT NULL,
+      instant   INTEGER NOT NULL DEFAULT 0  -- 1 = relayer-filled instant swap (one user deposit)
     );
 
     -- Two rows per swap (idx 0,1). Each side: one party DEPOSITS depositAsset and
@@ -44,6 +45,10 @@ function migrate(db: DB): void {
       payout_asset     TEXT NOT NULL,
       payout_to        TEXT NOT NULL,        -- this party's signed receive address
       refund_to        TEXT NOT NULL,        -- this party's signed refund address
+      -- Instant swaps (relayer fills from float): the quoted payout is fixed at
+      -- request time rather than derived from a counterparty deposit.
+      quoted_net       TEXT,                 -- net paid to the user (to-asset base units)
+      quoted_fee       TEXT,                 -- fee swept to treasury (to-asset base units)
       PRIMARY KEY (swap_id, idx)
     );
 

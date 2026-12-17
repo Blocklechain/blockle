@@ -1,10 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDb } from "../src/db";
-import { EscrowEngine, type MatchedSwap } from "../src/escrow";
+import { EscrowEngine, type MatchedSwap, type PriceFeed } from "../src/escrow";
 import { StubChainOps } from "../src/chainops";
 import { loadConfig, mayMoveFunds } from "../src/config";
 import { computePayout } from "../src/payout";
+import { computeQuote } from "../src/quote";
+
+class StubPrices implements PriceFeed {
+  constructor(private m: Record<string, bigint>) {}
+  async priceMicro(asset: string): Promise<bigint | null> {
+    return this.m[asset] ?? null;
+  }
+}
 
 function cfg(over: any = {}) {
   return loadConfig({
@@ -131,4 +139,59 @@ test("fail-closed: mainnet without a recorded legal review refuses to move funds
   assert.equal(mayMoveFunds(c, "chaina"), false);
   const c2 = cfg({ mainnetEnabled: true, legalReview: { completed: true } });
   assert.equal(mayMoveFunds(c2, "chaina"), true);
+});
+
+test("computeQuote: price conversion − fee − gas (BigInt-exact)", () => {
+  // 1,000,000 of a $1 asset (6dp) → a $2 asset (6dp): gross = 500,000 (= $1).
+  const q = computeQuote({
+    depositFromBaseUnits: "1000000", decFrom: 6, priceFromMicro: "1000000",
+    decTo: 6, priceToMicro: "2000000", feeBps: 40, gasCostBaseUnits: "0", gasMarginX: 1.5,
+  });
+  assert.equal(q.grossTo.toString(), "500000");
+  assert.equal(q.fee.toString(), "2000");   // 0.40% of gross
+  assert.equal(q.net.toString(), "498000");
+});
+
+test("instant swap: user deposit → relayer pays quoted net from float + sweeps fee (on success only)", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const prices = new StubPrices({ ASSETA: 1000000n, ASSETB: 1000000n }); // both $1
+  const e = new EscrowEngine(db, ops,
+    cfg({ treasury: { chainb: "t-b" }, chains: {
+      chaina: { confirmations: 1, dailyCapBaseUnits: "1000000000", gasCostBaseUnits: "0" },
+      chainb: { confirmations: 1, dailyCapBaseUnits: "1000000000", gasCostBaseUnits: "1000" },
+    } }), () => 1000, prices);
+  const q = await e.requestInstant({
+    swapId: "i1", party: "U", fromChain: "chaina", fromAsset: "ASSETA", fromDecimals: 6,
+    depositAmount: "1000000", toChain: "chainb", toAsset: "ASSETB", toDecimals: 6,
+    receiveTo: "u-recv", refundTo: "u-refund",
+  });
+  // gross 1,000,000 − fee 4000 − gas ceil(1000*1.5)=1500 = 994500.
+  assert.equal(q.quotedNet, "994500");
+  assert.equal(q.quotedFee, "4000");
+  ops.setDeposit("relayer:chaina:i1:0", 1, "1000000");
+  await e.tick();
+  const toUser = ops.sends.find((s) => s.to === "u-recv")!;
+  const toTreasury = ops.sends.find((s) => s.to === "t-b")!;
+  assert.equal(toUser.chain, "chainb");
+  assert.equal(toUser.amountBaseUnits, "994500");
+  assert.equal(toTreasury.amountBaseUnits, "4000");
+  assert.equal(e.status("i1").swap.state, "done");
+});
+
+test("instant swap: no deposit by deadline → expired, NO fee taken, nothing sent", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const prices = new StubPrices({ ASSETA: 1000000n, ASSETB: 1000000n });
+  let now = 1000;
+  const e = new EscrowEngine(db, ops, cfg({ treasury: { chainb: "t-b" } }), () => now, prices);
+  await e.requestInstant({
+    swapId: "i2", party: "U", fromChain: "chaina", fromAsset: "ASSETA", fromDecimals: 6,
+    depositAmount: "1000000", toChain: "chainb", toAsset: "ASSETB", toDecimals: 6,
+    receiveTo: "u-recv", refundTo: "u-refund",
+  });
+  now = 1000 + 3601;
+  await e.tick();
+  assert.equal(ops.sends.length, 0, "nothing paid, no fee taken");
+  assert.equal(e.status("i2").swap.state, "expired");
 });
