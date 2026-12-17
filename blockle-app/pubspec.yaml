@@ -1,7 +1,7 @@
 name: blockle_app
 description: "Blockle — shop with crypto: post-quantum wallet, marketplace & dApp browser"
 publish_to: 'none'
-version: 0.9.14+18
+version: 0.9.15+19
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
