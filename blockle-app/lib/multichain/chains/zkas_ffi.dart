@@ -12,6 +12,7 @@
 //                process image → DynamicLibrary.process().
 //   * Android  — libzkas_mobile_ffi.so bundled in the APK.
 //   * Tests    — ZKAS_FFI_DYLIB points at the host-built dylib.
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
@@ -83,6 +84,41 @@ typedef _SegAnchorC = Int32 Function(
     Pointer<Uint8>, IntPtr, Uint64, Pointer<Uint64>, Pointer<Uint64>);
 typedef _SegAnchorDart = int Function(
     Pointer<Uint8>, int, int, Pointer<Uint64>, Pointer<Uint64>);
+
+// ---- shielded SEND (piece A, circuit build only) --------------------------
+// All OPTIONAL: an engine build without the `circuit` feature exports none of
+// them, so each binds null and `hasShieldedSend` reads false (the UI then hides
+// shielded send rather than the whole adapter failing).
+typedef _ProvingWarmC = Int32 Function();
+typedef _ProvingWarmDart = int Function();
+// (handle, matured_leaves) -> JSON [{position,value}]
+typedef _SpendableNotesC = Pointer<Utf8> Function(Pointer<Void>, Uint64);
+typedef _SpendableNotesDart = Pointer<Utf8> Function(Pointer<Void>, int);
+// (handle) -> JSON {tree_size,frontier_leaf,root}
+typedef _AnchorInfoC = Pointer<Utf8> Function(Pointer<Void>);
+typedef _AnchorInfoDart = Pointer<Utf8> Function(Pointer<Void>);
+// (handle, request_json) -> JSON {selected_positions,fee,change,total_in,enough} | {error}
+typedef _EstimateC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>);
+typedef _EstimateDart = Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>);
+// (handle, root, root_len, request_json) -> JSON {bundle_hex,txid,positions,fee,outflow} | {error}
+typedef _BuildSendC = Pointer<Utf8> Function(
+    Pointer<Void>, Pointer<Uint8>, IntPtr, Pointer<Utf8>);
+typedef _BuildSendDart = Pointer<Utf8> Function(
+    Pointer<Void>, Pointer<Uint8>, int, Pointer<Utf8>);
+// (handle, positions_json, txid_hex, submitted_daa, outflow) -> parked count | neg err
+typedef _MarkSpentC = Int32 Function(
+    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, Uint64, Uint64);
+typedef _MarkSpentDart = int Function(
+    Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>, int, int);
+// ---- park-reclaim lifecycle -----------------------------------------------
+typedef _LastDaaC = Uint64 Function(Pointer<Void>);
+typedef _LastDaaDart = int Function(Pointer<Void>);
+// (handle, now_daa, max_age_daa) -> JSON (expiring: [txid]; settle/reclaim: see below)
+typedef _ReclaimReadC = Pointer<Utf8> Function(Pointer<Void>, Uint64, Uint64);
+typedef _ReclaimReadDart = Pointer<Utf8> Function(Pointer<Void>, int, int);
+// (handle, txid_hex, since_daa) -> renewed count | neg err
+typedef _RenewC = Int32 Function(Pointer<Void>, Pointer<Utf8>, Uint64);
+typedef _RenewDart = int Function(Pointer<Void>, Pointer<Utf8>, int);
 
 /// One hash-checked segment to feed the scanner, in manifest order.
 class ZkasSegment {
@@ -158,7 +194,43 @@ class ZkasFfi {
             lib.lookupFunction<_ScannerFromFrontierC, _ScannerFromFrontierDart>(
                 'zkas_scanner_new_from_fvk_frontier'),
         _segAnchor = lib.lookupFunction<_SegAnchorC, _SegAnchorDart>(
-            'zkas_segment_time_anchor');
+            'zkas_segment_time_anchor'),
+        // OPTIONAL shielded-send group (circuit build only). Bound null-safe so a
+        // scan-only engine build keeps address derivation + balance working.
+        _provingWarm = lib.providesSymbol('zkas_proving_warm')
+            ? lib.lookupFunction<_ProvingWarmC, _ProvingWarmDart>('zkas_proving_warm')
+            : null,
+        _spendableNotes = lib.providesSymbol('zkas_scanner_spendable_notes')
+            ? lib.lookupFunction<_SpendableNotesC, _SpendableNotesDart>(
+                'zkas_scanner_spendable_notes')
+            : null,
+        _anchorInfo = lib.providesSymbol('zkas_scanner_anchor_info')
+            ? lib.lookupFunction<_AnchorInfoC, _AnchorInfoDart>('zkas_scanner_anchor_info')
+            : null,
+        _estimateSend = lib.providesSymbol('zkas_estimate_send')
+            ? lib.lookupFunction<_EstimateC, _EstimateDart>('zkas_estimate_send')
+            : null,
+        _buildSend = lib.providesSymbol('zkas_build_send')
+            ? lib.lookupFunction<_BuildSendC, _BuildSendDart>('zkas_build_send')
+            : null,
+        _markSpent = lib.providesSymbol('zkas_scanner_mark_spent')
+            ? lib.lookupFunction<_MarkSpentC, _MarkSpentDart>('zkas_scanner_mark_spent')
+            : null,
+        _lastDaa = lib.providesSymbol('zkas_scanner_last_daa')
+            ? lib.lookupFunction<_LastDaaC, _LastDaaDart>('zkas_scanner_last_daa')
+            : null,
+        _expiringSpends = lib.providesSymbol('zkas_scanner_expiring_spends')
+            ? lib.lookupFunction<_ReclaimReadC, _ReclaimReadDart>('zkas_scanner_expiring_spends')
+            : null,
+        _renewSpend = lib.providesSymbol('zkas_scanner_renew_spend')
+            ? lib.lookupFunction<_RenewC, _RenewDart>('zkas_scanner_renew_spend')
+            : null,
+        _settleSeen = lib.providesSymbol('zkas_scanner_settle_seen')
+            ? lib.lookupFunction<_ReclaimReadC, _ReclaimReadDart>('zkas_scanner_settle_seen')
+            : null,
+        _reclaimExpired = lib.providesSymbol('zkas_scanner_reclaim_expired')
+            ? lib.lookupFunction<_ReclaimReadC, _ReclaimReadDart>('zkas_scanner_reclaim_expired')
+            : null;
 
   final _AddrFromSeedDart _addressFromSeed;
   final _AddrFromSeedDart _addressFromRootSeed;
@@ -181,6 +253,17 @@ class ZkasFfi {
   final _ScannerFromFrontierDart _scannerFromRootFrontier;
   final _ScannerFromFrontierDart _scannerFromFvkFrontier;
   final _SegAnchorDart _segAnchor;
+  final _ProvingWarmDart? _provingWarm;
+  final _SpendableNotesDart? _spendableNotes;
+  final _AnchorInfoDart? _anchorInfo;
+  final _EstimateDart? _estimateSend;
+  final _BuildSendDart? _buildSend;
+  final _MarkSpentDart? _markSpent;
+  final _LastDaaDart? _lastDaa;
+  final _ReclaimReadDart? _expiringSpends;
+  final _RenewDart? _renewSpend;
+  final _ReclaimReadDart? _settleSeen;
+  final _ReclaimReadDart? _reclaimExpired;
 
   /// Whether the linked engine exports on-device history (zkas_scanner_history).
   /// False on an engine build that predates it — history degrades to empty.
@@ -574,5 +657,213 @@ class ZkasFfi {
     } finally {
       freeScanner(handle);
     }
+  }
+
+  // ---- shielded SEND (piece A) ---------------------------------------------
+  //
+  // Non-custodial, the Zashi/librustzcash model: the device selects its own
+  // notes, builds their matured-anchor witnesses, and Halo 2-proves the spend
+  // locally. buildSend PROVES and returns the wire bytes + txid but moves no
+  // coins and changes no wallet state; the caller submits the bundle itself,
+  // then markSpent parks the inputs so a second send can't re-select them. If
+  // the submit never lands, the periodic reclaim pass returns them to spendable.
+  //
+  // CONCURRENCY: the scanner handle is a single mutable pointer. buildSend /
+  // markSpent / reclaim must be serialized per wallet (a lock in the caller),
+  // never run against a handle another isolate is mutating.
+
+  /// Whether the linked engine ships the on-device shielded-send + reclaim API
+  /// (the `circuit` build). False on a scan-only build — the UI hides send.
+  bool get hasShieldedSend =>
+      _buildSend != null &&
+      _markSpent != null &&
+      _spendableNotes != null &&
+      _reclaimExpired != null &&
+      _lastDaa != null;
+
+  /// Warm the process-wide Orchard proving key (multi-second Halo 2 keygen) off
+  /// the UI thread at unlock, so the first real send doesn't pay for it. No-op
+  /// on a scan-only build.
+  void provingWarm() => _provingWarm?.call();
+
+  /// `(position, value)` of every note spendable against a matured anchor of
+  /// [maturedLeaves]. Empty on a scan-only build.
+  List<({int position, int value})> spendableNotes(
+      Pointer<Void> handle, int maturedLeaves) {
+    final fn = _spendableNotes;
+    if (fn == null) return const [];
+    final list = _readJson(fn(handle, maturedLeaves));
+    if (list is! List) return const [];
+    return [
+      for (final e in list)
+        (position: (e['position'] as num).toInt(), value: (e['value'] as num).toInt()),
+    ];
+  }
+
+  /// The scanner's current tip tree `{tree_size, frontier_leaf, root}`, so the
+  /// send flow can cross-check its signed-manifest anchor before proving. Null on
+  /// a scan-only build or a null result.
+  Map<String, dynamic>? anchorInfo(Pointer<Void> handle) {
+    final fn = _anchorInfo;
+    if (fn == null) return null;
+    final v = _readJson(fn(handle));
+    return v is Map<String, dynamic> ? v : null;
+  }
+
+  /// Estimate a send without proving. Returns the parsed JSON map — either
+  /// `{selected_positions, fee, change, total_in, enough}` or `{error}` (the real
+  /// reason). `{error:'shielded send unavailable'}` on a scan-only build.
+  Map<String, dynamic> estimateSend(Pointer<Void> handle, String requestJson) {
+    final fn = _estimateSend;
+    if (fn == null) return {'error': 'shielded send unavailable in this build'};
+    final req = requestJson.toNativeUtf8();
+    try {
+      final v = _readJson(fn(handle, req));
+      return v is Map<String, dynamic> ? v : {'error': 'malformed estimate result'};
+    } finally {
+      malloc.free(req);
+    }
+  }
+
+  /// Prove + sign a shielded send. [rootSeed] is the BIP39 root (the spending
+  /// key source, copied into native memory for the call only). Returns the parsed
+  /// JSON map — `{bundle_hex, txid, positions, fee, outflow}` on success, or
+  /// `{error}` with the real reason. Moves no coins; the caller submits then parks.
+  Map<String, dynamic> buildSend(
+      Pointer<Void> handle, Uint8List rootSeed, String requestJson) {
+    final fn = _buildSend;
+    if (fn == null) return {'error': 'shielded send unavailable in this build'};
+    final rootBuf = malloc<Uint8>(rootSeed.isEmpty ? 1 : rootSeed.length);
+    final req = requestJson.toNativeUtf8();
+    try {
+      if (rootSeed.isNotEmpty) rootBuf.asTypedList(rootSeed.length).setAll(0, rootSeed);
+      // Native order: (handle, root, root_len, request_json).
+      final v = _readJson(fn(handle, rootBuf, rootSeed.length, req));
+      return v is Map<String, dynamic> ? v : {'error': 'malformed build result'};
+    } finally {
+      // Wipe the copied root before freeing (defence in depth).
+      final n = rootSeed.isEmpty ? 1 : rootSeed.length;
+      rootBuf.asTypedList(n).fillRange(0, n, 0);
+      malloc.free(rootBuf);
+      malloc.free(req);
+    }
+  }
+
+  /// Park [positions] as spent under [txidHex], expiry clock starting at
+  /// [submittedDaa] (MUST be > 0 — a real tip/anchor DAA), recording [outflow]
+  /// (amount + fee) so the input remainder returns as change. Returns the number
+  /// of notes actually parked (compare to positions.length to catch a mismatch),
+  /// or negative on error (-1 null handle, -2 bad arg, -3 DAA 0). -99 on a
+  /// scan-only build.
+  int markSpent(Pointer<Void> handle, List<int> positions, String txidHex,
+      int submittedDaa, int outflow) {
+    final fn = _markSpent;
+    if (fn == null) return -99;
+    final pj = jsonEncode(positions).toNativeUtf8();
+    final tj = txidHex.toNativeUtf8();
+    try {
+      return fn(handle, pj, tj, submittedDaa, outflow);
+    } finally {
+      malloc.free(pj);
+      malloc.free(tj);
+    }
+  }
+
+  /// The wallet's DAA clock (highest folded block score), used as `now_daa` for
+  /// the reclaim pass. 0 on a scan-only build or a wallet that saw no dated meta.
+  int lastDaa(Pointer<Void> handle) => _lastDaa?.call(handle) ?? 0;
+
+  /// Txid hex of pending spends older than [maxAgeDaa] (against [nowDaa]) that a
+  /// reclaim would hand back. Ask the node about each before reclaiming.
+  List<String> expiringSpends(Pointer<Void> handle, int nowDaa, int maxAgeDaa) {
+    final fn = _expiringSpends;
+    if (fn == null) return const [];
+    final v = _readJson(fn(handle, nowDaa, maxAgeDaa));
+    return v is List ? [for (final e in v) e as String] : const [];
+  }
+
+  /// Restart the expiry clock of pending spends of [txidHex] at [sinceDaa] (a tx
+  /// the node still holds in its mempool). Returns how many renewed, or negative.
+  int renewSpend(Pointer<Void> handle, String txidHex, int sinceDaa) {
+    final fn = _renewSpend;
+    if (fn == null) return -99;
+    final tj = txidHex.toNativeUtf8();
+    try {
+      return fn(handle, tj, sinceDaa);
+    } finally {
+      malloc.free(tj);
+    }
+  }
+
+  /// Drop (as truly spent, NOT reclaimed) expired spends the chain already
+  /// claimed. Call right before [reclaimExpired]. Returns `(txid, value)` list.
+  List<({String txid, int value})> settleSeen(
+      Pointer<Void> handle, int nowDaa, int maxAgeDaa) {
+    final fn = _settleSeen;
+    if (fn == null) return const [];
+    return _txidValueList(fn(handle, nowDaa, maxAgeDaa));
+  }
+
+  /// Return expired pending spends to the spendable set. Call ONLY when caught up
+  /// to tip, and AFTER [settleSeen] + renewing any tx still in a mempool. Returns
+  /// the reclaimed `(txid, value)` list and the current pending-change total.
+  ({List<({String txid, int value})> reclaimed, int pendingChange}) reclaimExpired(
+      Pointer<Void> handle, int nowDaa, int maxAgeDaa) {
+    final fn = _reclaimExpired;
+    if (fn == null) return (reclaimed: const [], pendingChange: 0);
+    final v = _readJson(fn(handle, nowDaa, maxAgeDaa));
+    if (v is! Map) return (reclaimed: const [], pendingChange: 0);
+    final rec = v['reclaimed'];
+    final list = rec is List
+        ? [
+            for (final e in rec)
+              (txid: e['txid'] as String, value: (e['value'] as num).toInt()),
+          ]
+        : <({String txid, int value})>[];
+    return (reclaimed: list, pendingChange: (v['pending_change'] as num?)?.toInt() ?? 0);
+  }
+
+  /// Run the full park-reclaim pass in the fund-safe order, given [stillInMempool]
+  /// — the subset of [expiringSpends] the node confirms it still holds (the caller
+  /// does that network check). Order: settle chain-spent → renew in-mempool →
+  /// reclaim the rest. Returns the reclaimed `(txid, value)` list. Caller MUST
+  /// hold the per-wallet lock and only call this when caught up to tip.
+  List<({String txid, int value})> reclaimPass(
+    Pointer<Void> handle, {
+    required int nowDaa,
+    required int maxAgeDaa,
+    required Set<String> stillInMempool,
+  }) {
+    if (!hasShieldedSend) return const [];
+    // 1) notes the chain already spent but our scan missed → dropped, not reclaimed.
+    settleSeen(handle, nowDaa, maxAgeDaa);
+    // 2) a tx still in a mempool is NOT lost → restart its clock so it's skipped.
+    for (final txid in stillInMempool) {
+      renewSpend(handle, txid, nowDaa);
+    }
+    // 3) everything else that's expired → back to spendable.
+    return reclaimExpired(handle, nowDaa, maxAgeDaa).reclaimed;
+  }
+
+  /// Parse a native JSON C string (freed here) into a Dart value; null → null.
+  dynamic _readJson(Pointer<Utf8> p) {
+    if (p == nullptr) return null;
+    try {
+      return jsonDecode(p.toDartString());
+    } catch (_) {
+      return null;
+    } finally {
+      _stringFree(p);
+    }
+  }
+
+  List<({String txid, int value})> _txidValueList(Pointer<Utf8> p) {
+    final v = _readJson(p);
+    return v is List
+        ? [
+            for (final e in v)
+              (txid: e['txid'] as String, value: (e['value'] as num).toInt()),
+          ]
+        : const [];
   }
 }
