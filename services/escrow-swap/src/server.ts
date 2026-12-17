@@ -1,0 +1,80 @@
+// HTTP surface. The security boundary is the INTERNAL create endpoint (shared
+// secret, used by the matcher/relay to hand over a matched swap) + the on-chain
+// deposits. Party-facing endpoints are status + a deposit HINT only — they never
+// move money (the watcher credits from chain state regardless), so they need no
+// auth. Settlement decisions depend solely on confirmed deposits + the signed
+// receive/refund addresses in the matched spec.
+import express, { type Express, type Request, type Response } from "express";
+import type { EscrowEngine, MatchedSwap } from "./escrow";
+
+export function buildServer(engine: EscrowEngine, svcSecret: string): Express {
+  const app = express();
+  app.use(express.json({ limit: "64kb" }));
+
+  app.get("/healthz", (_req, res) => res.json({ ok: true }));
+
+  // Matcher/relay → create a matched swap. Requires the shared secret.
+  app.post("/internal/swaps", async (req: Request, res: Response) => {
+    if (!svcSecret || req.header("x-escrow-secret") !== svcSecret) {
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    try {
+      const m = req.body as MatchedSwap;
+      if (!m?.swapId || !m.a || !m.b) return res.status(400).json({ error: "bad matched swap" });
+      const r = await engine.create(m);
+      // Return each side's deposit instruction so the relay can relay it onward.
+      const s = engine.status(m.swapId);
+      return res.json({ ...r, sides: s.sides.map(_sideInstruction) });
+    } catch (e) {
+      return res.status(400).json({ error: String((e as Error).message ?? e) });
+    }
+  });
+
+  // Party status — includes the deposit instruction for each side. A party finds
+  // its side by its own party address.
+  app.get("/swaps/:id", (req: Request, res: Response) => {
+    const s = engine.status(req.params.id);
+    if (!s) return res.status(404).json({ error: "not found" });
+    return res.json({
+      swapId: req.params.id,
+      state: s.swap.state,
+      deadline: s.swap.deadline,
+      sides: s.sides.map((x: any) => ({
+        party: x.party,
+        ..._sideInstruction(x),
+        depositConfirmed: !!x.deposit_confirmed,
+      })),
+      payouts: s.ledger
+        .filter((l: any) => l.kind === "payout")
+        .map((l: any) => ({ to: l.to_addr, amount: l.amount, txid: l.txid, state: l.state })),
+      refunds: s.ledger
+        .filter((l: any) => l.kind === "refund")
+        .map((l: any) => ({ to: l.to_addr, amount: l.amount, txid: l.txid, state: l.state })),
+    });
+  });
+
+  // Deposit hint (optional; the watcher confirms on-chain regardless).
+  app.post("/swaps/:id/deposited", (req: Request, res: Response) => {
+    try {
+      const { party, txid } = req.body ?? {};
+      if (!party || !txid) return res.status(400).json({ error: "party + txid required" });
+      engine.markDeposited(req.params.id, party, txid);
+      return res.json({ ok: true });
+    } catch (e) {
+      return res.status(400).json({ error: String((e as Error).message ?? e) });
+    }
+  });
+
+  return app;
+}
+
+function _sideInstruction(x: any) {
+  return {
+    idx: x.idx,
+    depositChain: x.deposit_chain,
+    depositAsset: x.deposit_asset,
+    depositAmount: x.deposit_amount,
+    depositAddress: x.deposit_address,
+    memo: x.memo ?? undefined,
+  };
+}
