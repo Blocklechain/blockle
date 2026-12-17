@@ -225,6 +225,22 @@ abstract class ChainAdapter {
   String explorerTx(String txid);
 }
 
+/// Opt-in capability for adapters that can fetch an address's transaction
+/// history + link its explorer page. Kept OUT of [ChainAdapter] so the many
+/// `implements ChainAdapter` adapters don't all have to define it; the activity
+/// layer checks `adapter is TxHistorySource`. A missing source → the engine
+/// shows an honest "unavailable" note, never a fake-empty feed.
+abstract class TxHistorySource {
+  /// Best-effort recent history for [address], newest-first, as raw rows the
+  /// activity engine decodes: at least `{txid, ts(ms), value|amount}` and, where
+  /// known, `{from, to, asset, fee, direction, status}` (UTXO rows add
+  /// `outputs`/`inputs`/`ownAddresses`). MUST NOT throw — return `[]` on error.
+  Future<List<Map<String, dynamic>>> history(String address);
+
+  /// The canonical explorer URL for [address] (full authoritative history).
+  String explorerAddress(String address);
+}
+
 /// Minimal injectable JSON-RPC transport (EVM / Solana). The default uses
 /// `package:http`; tests inject a stub so no network is touched.
 typedef JsonRpcFn = Future<dynamic> Function(String method, List<dynamic> params);

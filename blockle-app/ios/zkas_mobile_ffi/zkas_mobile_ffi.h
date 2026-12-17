@@ -141,8 +141,19 @@ struct Scanner *zkas_scanner_new_from_root_checkpoint(const uint8_t *root,
 uint8_t *zkas_scanner_checkpoint(const struct Scanner *handle, uintptr_t *out_len);
 
 /**
- * Free a buffer returned by [`zkas_scanner_checkpoint`]. `len` MUST be the value
- * that call wrote to `*out_len`. Passing null is a no-op.
+ * Serialize the scanner's recorded shielded history (see [`Scanner::history_blob`])
+ * to a heap buffer: writes the length to `*out_len` and returns bytes the caller
+ * MUST release with [`zkas_bytes_free`] (same length). Null handle/out_len → null.
+ * A zero-length result (4-byte count == 0) is normal (no history this session).
+ *
+ * # Safety
+ * `handle` must be a live scanner (or null); `out_len` must be writable.
+ */
+uint8_t *zkas_scanner_history(const struct Scanner *handle, uintptr_t *out_len);
+
+/**
+ * Free a buffer returned by [`zkas_scanner_checkpoint`] or [`zkas_scanner_history`].
+ * `len` MUST be the value that call wrote to `*out_len`. Passing null is a no-op.
  *
  * # Safety
  * `p` must be null, or a pointer `zkas_scanner_checkpoint` returned with this

@@ -684,7 +684,7 @@ String _fmt(String baseStr, int decimals) {
   return f.isNotEmpty ? '$i.$f' : i;
 }
 
-class UtxoAdapter implements ChainAdapter {
+class UtxoAdapter implements ChainAdapter, TxHistorySource {
   UtxoAdapter(dynamic netOrId, {String? esplora, HttpGetFn? httpGet, HttpPostFn? httpPost})
       : net = netOrId is String ? networks[netOrId]! : netOrId as UtxoNetwork,
         _esploraOverride = esplora,
@@ -893,4 +893,79 @@ class UtxoAdapter implements ChainAdapter {
 
   @override
   String explorerTx(String txid) => net.explorer + txid;
+
+  @override
+  String explorerAddress(String address) {
+    // net.explorer is a `.../tx/` (or `/transaction/`) base — swap to the address
+    // page on the same explorer host.
+    final base =
+        net.explorer.replaceFirst(RegExp(r'/(tx|transaction)/?$'), '/address/');
+    return '$base${_apiAddr(address)}';
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> history(String address) async {
+    // Esplora (Blockstream/mempool/coin.blockle.org) and Haskoin (BCH) only.
+    if (net.esplora == null) return const [];
+    try {
+      final addr = _apiAddr(address);
+      final isHaskoin = net.apiStyle == 'haskoin';
+      final raw = isHaskoin
+          ? await _apiGet('/address/$addr/transactions/full?limit=25')
+          : await _apiGet('/address/$addr/txs');
+      final list = jsonDecode(raw);
+      if (list is! List) return const [];
+      final rows = <Map<String, dynamic>>[];
+      for (final tx in list.take(25)) {
+        if (tx is! Map) continue;
+        final txid = '${tx['txid'] ?? tx['hash'] ?? ''}';
+        if (txid.isEmpty) continue;
+        // Timestamp (ms). Esplora: status.block_time (s). Haskoin: time (s).
+        num tsec = 0;
+        final st = tx['status'];
+        if (st is Map && st['block_time'] is num) tsec = st['block_time'] as num;
+        if (tsec == 0 && tx['time'] is num) tsec = tx['time'] as num;
+        final own = {address, addr};
+        final outs = <Map<String, dynamic>>[];
+        var ownOut = BigInt.zero;
+        String? counterparty;
+        for (final o in (tx['vout'] as List? ?? tx['outputs'] as List? ?? const [])) {
+          if (o is! Map) continue;
+          final a = o['scriptpubkey_address'] ?? o['address'];
+          final v = BigInt.tryParse('${o['value'] ?? 0}') ?? BigInt.zero;
+          if (a != null) outs.add({'address': '$a', 'value': '$v'});
+          if (a != null && own.contains('$a')) ownOut += v;
+          if (a != null && !own.contains('$a')) counterparty ??= '$a';
+        }
+        final ins = <Map<String, dynamic>>[];
+        var ownIn = BigInt.zero;
+        for (final i in (tx['vin'] as List? ?? tx['inputs'] as List? ?? const [])) {
+          if (i is! Map) continue;
+          final pv = i['prevout'] ?? i;
+          final a = (pv is Map) ? (pv['scriptpubkey_address'] ?? pv['address']) : null;
+          final v = (pv is Map) ? BigInt.tryParse('${pv['value'] ?? 0}') ?? BigInt.zero : BigInt.zero;
+          if (a != null) ins.add({'address': '$a'});
+          if (a != null && own.contains('$a')) ownIn += v;
+        }
+        final net = ownOut - ownIn; // >0 received, <0 sent (approx when vin values absent)
+        final dir = ownIn > BigInt.zero ? 'out' : 'in';
+        final amount = (net.isNegative ? -net : net);
+        rows.add({
+          'txid': txid,
+          'ts': (tsec * 1000).round(),
+          'amount': (dir == 'in' ? ownOut : (amount == BigInt.zero ? ownOut : amount)).toString(),
+          'direction': dir,
+          if (counterparty != null) 'counterparty': counterparty,
+          'outputs': outs,
+          'inputs': ins,
+          'ownAddresses': [address, addr],
+          'asset': native.toJson(),
+          'status': 'confirmed',
+        });
+      }
+      return rows;
+    } catch (_) {
+      return const []; // best-effort: engine shows "unavailable", never throws
+    }
+  }
 }

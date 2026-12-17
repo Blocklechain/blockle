@@ -261,7 +261,7 @@ List<int> zkasMissingSegments(
   return out;
 }
 
-class ZkasAdapter implements ChainAdapter {
+class ZkasAdapter implements ChainAdapter, TxHistorySource {
   ZkasAdapter({
     ZkasFfi? ffi,
     this.explorerBase = '',
@@ -1220,6 +1220,34 @@ class ZkasAdapter implements ChainAdapter {
     } catch (_) {
       // History is best-effort — never throw into the scan/balance path.
     }
+  }
+
+  /// Shielded chains have no public per-tx explorer (notes are private), so the
+  /// in-app scanned history IS the authoritative view. No address explorer URL.
+  @override
+  String explorerAddress(String address) => '';
+
+  /// Activity-engine history rows for [address], mapped from the on-device
+  /// scanned shielded history. ZKas has no from/to (shielded), so direction is
+  /// explicit (received/coinbase → in, sent → out).
+  @override
+  Future<List<Map<String, dynamic>>> history(String address) async {
+    final rows = await historyRows(address);
+    final out = <Map<String, dynamic>>[];
+    for (final r in rows) {
+      final kind = (r['kind'] as String?) ?? 'received';
+      final fee = (r['fee'] as int?) ?? 0;
+      out.add({
+        'txid': r['txid'],
+        'ts': r['ts'] ?? 0,
+        'amount': r['amount'] ?? 0,
+        if (fee > 0) 'fee': fee,
+        'direction': kind == 'sent' ? 'out' : 'in',
+        'asset': native.toJson(),
+        'status': 'confirmed',
+      });
+    }
+    return out;
   }
 
   /// The persisted shielded history rows for [address], newest-first. Each row:
