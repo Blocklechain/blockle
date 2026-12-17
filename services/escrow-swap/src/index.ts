@@ -5,34 +5,31 @@
 import { loadConfig } from "./config";
 import { openDb } from "./db";
 import { EscrowEngine } from "./escrow";
-import { HotKeyChainOps, type ChainOps, type ChainSigner } from "./chainops";
+import { HotKeyChainOps } from "./chainops";
+import { buildSigners } from "./chains/registry";
+import { priceFeedFromEnv } from "./price";
 import { buildServer } from "./server";
-
-function makeChainOps(): ChainOps {
-  // HOT KEYS PER CHAIN. Register one ChainSigner per chain here, each holding
-  // that chain's relayer hot key via loadHotKeyHex('<chain>') (env
-  // ESCROW_HOTKEY_<CHAIN>). Any chain with no signer is fail-closed (can't move
-  // funds). Example:
-  //   signers.set('ethereum', new EvmHotSigner(loadHotKeyHex('ethereum'), rpcUrl));
-  const signers = new Map<string, ChainSigner>();
-  // (left empty until the operator wires per-chain signers — fail-closed)
-  return new HotKeyChainOps(signers);
-}
 
 function main(): void {
   const cfg = loadConfig();
   const db = openDb(cfg.dbPath);
-  const ops = makeChainOps();
-  const engine = new EscrowEngine(db, ops, cfg);
 
-  const configured = ops instanceof HotKeyChainOps ? ops.configuredChains() : [];
-  if (configured.length === 0) {
+  // HOT KEYS PER CHAIN. buildSigners() constructs one ChainSigner per chain that
+  // has both a hot key (ESCROW_HOTKEY_<CHAIN> / ESCROW_HOTKEY_EVM) and an endpoint
+  // (ESCROW_RPC_<CHAIN> / ESCROW_UTXO_URL_<CHAIN>). Any chain missing either is
+  // left out and stays fail-closed (HotKeyChainOps refuses to send).
+  const { signers, live, addresses } = buildSigners();
+  const ops = new HotKeyChainOps(signers);
+  const engine = new EscrowEngine(db, ops, cfg, undefined, priceFeedFromEnv());
+
+  if (live.length === 0) {
     console.warn(
-      "[escrow-swap] WARNING: no per-chain hot-key signer registered — the service " +
-        "is fail-closed and will not settle any swap. Register signers in makeChainOps().",
+      "[escrow-swap] WARNING: no per-chain hot-key signer configured — the service " +
+        "is fail-closed and will not settle any swap. Set ESCROW_HOTKEY_* and ESCROW_RPC_*/ESCROW_UTXO_URL_*.",
     );
   } else {
-    console.warn(`[escrow-swap] hot-key signers: ${configured.join(", ")}`);
+    console.warn(`[escrow-swap] live hot-key signers: ${live.join(", ")}`);
+    for (const c of live) console.warn(`[escrow-swap]   ${c} hot address: ${addresses[c]}`);
   }
   console.warn(
     `[escrow-swap] fee=${cfg.feeBps}bps gasMargin=${cfg.gasMarginX}x ` +

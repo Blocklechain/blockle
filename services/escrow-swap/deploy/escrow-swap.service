@@ -1,0 +1,36 @@
+[Unit]
+Description=Blockle escrow-swap (custodial cross-chain swap settlement, relayer wallets)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=escrow
+Group=escrow
+WorkingDirectory=/opt/blockle/escrow-swap
+# Secrets (hot keys, RPC urls, svc secret, mainnet gate) live in these files,
+# chmod 600, owned by the escrow user — NOT in this unit and NOT in git.
+EnvironmentFile=/opt/blockle/escrow-swap/.env
+EnvironmentFile=/opt/blockle/escrow-swap/.hotkeys.env
+ExecStart=/usr/bin/node dist/src/index.js
+Restart=on-failure
+RestartSec=5
+
+# Hardening — this process holds hot keys; keep its blast radius small.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/opt/blockle/escrow-swap/data
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

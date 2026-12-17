@@ -33,10 +33,12 @@ service is the custodial half, on purpose.
 - **Fail-closed.** An unknown chain is refused at create. On **mainnet**, nothing
   moves until `ESCROW_LEGAL_REVIEW=completed` is recorded — this path is custodial
   and takes a fee, i.e. **money transmission**; get the compliance review first.
-- **Hot keys per chain; fail-closed.** Ships with `HotKeyChainOps` over an EMPTY
-  per-chain signer registry — every chain refuses to send until a `ChainSigner`
-  holding that chain's hot key is registered in `makeChainOps()`. No key ever
-  reaches the engine or this doc.
+- **Hot keys per chain; fail-closed.** `HotKeyChainOps` sits over a signer
+  registry built by `chains/registry.ts` from the environment. A chain is live
+  ONLY with both a hot key (`ESCROW_HOTKEY_<CHAIN>` / `ESCROW_HOTKEY_EVM`) and an
+  endpoint (`ESCROW_RPC_<CHAIN>` / `ESCROW_UTXO_URL_<CHAIN>`); every other chain
+  refuses to send. No key reaches the engine or this doc. Deposits use ONE shared
+  hot address per chain, disambiguated by the deposit txid the party reports.
 
 ## Config (env)
 
@@ -47,22 +49,39 @@ dailyCapBaseUnits / gasCostBaseUnits) · `ESCROW_TREASURY` (JSON per-chain) ·
 relayer hot key, hex; never logged) · `ESCROW_MAINNET_ENABLED` /
 `ESCROW_LEGAL_REVIEW` · `ESCROW_DB_PATH` · `ESCROW_PORT` (8950, loopback).
 
+## Signers (implemented) — `chains/`
+
+- **EVM** (`chains/evm.ts`, ethers v6): ethereum/base/arbitrum/optimism/polygon/
+  bnb/avalanche/hyperevm. Native + ERC-20 (token map via `ESCROW_TOKENS_<CHAIN>`).
+- **Solana** (`chains/solana.ts`, @solana/web3.js): SOL + SPL (USDC/USDT).
+- **UTXO** (`chains/utxo.ts`, bitcoinjs-lib): bitcoin/litecoin (P2WPKH), dogecoin
+  (P2PKH), over an Esplora-compatible REST API.
+- **Price feed** (`price.ts`): CoinGecko → micro-USD for instant-swap quotes;
+  unknown assets return null → the swap is refused (fail-closed).
+
+Transaction building/signing uses audited libraries, never hand-rolled. Address
+derivation is cross-checked against independent `@noble`/bech32/bs58 derivations in
+`test/chains.test.ts` (a wrong payout address loses funds).
+
 ## Run / test
 
 ```bash
-npm install && npm run build && npm test   # 8 tests: payout math, settle, idempotency, caps, refund, gates
+npm install && npm run build && npm test   # 20 tests: payout/quote math, settle, idempotency,
+                                            # caps, refund, gates, per-chain address derivation
+npm run genkeys                             # create the relayer hot wallets (.hotkeys.env, chmod 600)
 npm start                                   # 127.0.0.1:8950, fail-closed until a signer is wired
 ```
 
-## To go live (operator)
+## To go live (operator) — see DEPLOY.md
 
-1. Implement a `ChainSigner` per chain (deposit addresses, confirmations, signed
-   sends) holding that chain's hot key via `loadHotKeyHex('<chain>')`; register
-   each in `makeChainOps()`. Unregistered chains stay fail-closed.
-2. Set `ESCROW_CHAINS` / `ESCROW_TREASURY` (fee sweep target — required) /
-   `ESCROW_SVC_SECRET` / `ESCROW_HOTKEY_<CHAIN>`.
-3. Point the matcher/relay at `POST /internal/swaps`, and the wallet's EscrowClient
-   at this service (via the relay).
-4. Record the compliance review and flip `ESCROW_MAINNET_ENABLED=true` +
-   `ESCROW_LEGAL_REVIEW=completed`. **No contract deployments needed** — relayer
-   wallets only.
+1. `npm run genkeys` → fund the printed hot addresses. **Matched-P2P needs no
+   float** (each swap's deposits fund both payouts; keep only enough native coin
+   for gas). An instant-swap float is optional inventory you choose to seed.
+2. Fill `.env` from `.env.example`: `ESCROW_SVC_SECRET`, per-chain `ESCROW_RPC_*` /
+   `ESCROW_UTXO_URL_*`, token maps, caps. Treasury is already in `treasury.json`.
+3. **Testnet-verify a real swap end to end** (the unit tests cover math + address
+   derivation, not live broadcast).
+4. Point the matcher/relay at `POST /internal/swaps` (or let the app hit
+   `POST /swaps/request` for instant), reverse-proxy `/escrow` → `127.0.0.1:8950`.
+5. Record the compliance review and flip `ESCROW_MAINNET_ENABLED=true` +
+   `ESCROW_LEGAL_REVIEW=completed`. **No contract deployments** — relayer wallets.

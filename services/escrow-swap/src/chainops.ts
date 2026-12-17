@@ -33,10 +33,11 @@ export interface ChainOps {
   depositAddress(chain: string, swapId: string, idx: number): Promise<DepositInstruction>;
 
   /** Observe the deposit for a side: confirmations + amount seen. Best-effort;
-   *  the engine only credits at/above the configured confirmation depth. */
+   *  the engine only credits at/above the configured confirmation depth. [asset]
+   *  lets a signer verify the RIGHT asset landed (native vs a specific token). */
   depositStatus(
     chain: string,
-    where: { address: string; memo?: string; txid?: string },
+    where: { address: string; memo?: string; txid?: string; asset?: string },
   ): Promise<DepositStatus>;
 
   /** Estimate the network cost of a payout send, base units. Null → use config. */
@@ -53,7 +54,7 @@ export interface ChainOps {
  *  only ever sees the [ChainOps] facade over the registry, never a key. */
 export interface ChainSigner {
   depositAddress(swapId: string, idx: number): Promise<DepositInstruction>;
-  depositStatus(where: { address: string; memo?: string; txid?: string }): Promise<DepositStatus>;
+  depositStatus(where: { address: string; memo?: string; txid?: string; asset?: string }): Promise<DepositStatus>;
   estimateGasCost?(): Promise<string | null>;
   send(req: SendRequest): Promise<SendResult>;
 }
@@ -84,7 +85,7 @@ export class HotKeyChainOps implements ChainOps {
     if (!s) return { address: `UNCONFIGURED:${chain}:${swapId}:${idx}` };
     return s.depositAddress(swapId, idx);
   }
-  async depositStatus(chain: string, where: { address: string; memo?: string; txid?: string }): Promise<DepositStatus> {
+  async depositStatus(chain: string, where: { address: string; memo?: string; txid?: string; asset?: string }): Promise<DepositStatus> {
     const s = this.sig(chain);
     if (!s) return { confirmations: 0, amountBaseUnits: "0" };
     return s.depositStatus(where);

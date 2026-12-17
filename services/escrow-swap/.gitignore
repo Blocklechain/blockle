@@ -3,3 +3,9 @@ dist/
 data/
 *.db
 *.db-*
+# relayer hot keys — SECRET, never commit
+.hotkeys.env
+*.hotkeys.env
+.env
+.env.*
+!.env.example

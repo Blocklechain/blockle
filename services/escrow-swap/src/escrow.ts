@@ -222,6 +222,7 @@ export class EscrowEngine {
         address: s.deposit_address,
         memo: s.memo ?? undefined,
         txid: s.deposit_txid ?? undefined,
+        asset: s.deposit_asset,
       });
       const need = this.cfg.chains[s.deposit_chain]?.confirmations ?? Number.MAX_SAFE_INTEGER;
       const enough =
