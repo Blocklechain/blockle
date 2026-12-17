@@ -7,6 +7,7 @@ import 'services/dapp_link.dart';
 import 'services/open_url.dart' as ou;
 import 'state/bots_controller.dart';
 import 'state/multichain_controller.dart';
+import 'state/swap_controller.dart';
 import 'state/wallet_controller.dart';
 import 'state/liquidity_controller.dart';
 import 'state/dev_settings.dart';
@@ -91,6 +92,11 @@ void main() {
         // running agent channel's gate via the MultichainController.
         ChangeNotifierProvider<BotsController>(
           create: (ctx) => BotsController(ctx.read<MultichainController>()),
+        ),
+        // Cross-chain atomic-swap suite (preview; fail-closed until the relay +
+        // HTLC contracts are deployed). Drives refunds of any expired locks.
+        ChangeNotifierProvider<SwapController>(
+          create: (ctx) => SwapController(ctx.read<MultichainController>())..init(),
         ),
         // The multi-chain WALLET view-model: a thin adapter over the real engines
         // (portfolio / activity / nft / walletconnect / addressbook / security).

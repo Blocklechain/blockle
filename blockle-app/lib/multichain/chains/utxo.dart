@@ -19,6 +19,7 @@ import '../crypto/crypto_core.dart' as c;
 import '../crypto/hd.dart' as hd;
 import '../crypto/secp256k1.dart' as s;
 import 'chain_adapter.dart';
+import '../swap/htlc.dart';
 
 class UtxoNetwork {
   const UtxoNetwork({
@@ -329,6 +330,64 @@ Uint8List pushData(List<int> data) {
 
 Uint8List _revHex(String txidHex) =>
     Uint8List.fromList(c.hexToBytes(txidHex).reversed.toList());
+
+// ---- HTLC (BIP-199-style hash-timelock) — pure, golden-testable ------------
+//
+//   OP_IF   OP_SHA256 <H> OP_EQUALVERIFY <receiverPub> OP_CHECKSIG
+//   OP_ELSE <locktime> OP_CHECKLOCKTIMEVERIFY OP_DROP <refundPub> OP_CHECKSIG
+//   OP_ENDIF
+//
+// Deliberately OP_SHA256 (NOT OP_HASH160) so the hashlock is the canonical
+// sha256(preimage) every other chain's leg uses (see exchange relay legHints).
+// Spend (receiver): witness [sig, preimage, 0x01, script]. Refund: witness
+// [sig, <empty>, script] with nLockTime >= locktime and sequence < 0xffffffff.
+
+/// Minimal CScriptNum encoding of a non-negative integer (little-endian, with a
+/// trailing 0x00 when the high bit is set so it stays positive). Used for the
+/// CLTV locktime push.
+Uint8List encodeScriptNum(int n) {
+  if (n <= 0) return Uint8List(0);
+  final out = <int>[];
+  var v = n;
+  while (v > 0) {
+    out.add(v & 0xff);
+    v >>= 8;
+  }
+  if ((out.last & 0x80) != 0) out.add(0x00);
+  return Uint8List.fromList(out);
+}
+
+/// Build the HTLC witness/redeem script.
+Uint8List htlcWitnessScript({
+  required Uint8List hash, // 32-byte sha256(preimage)
+  required Uint8List receiverPub, // 33-byte compressed secp256k1
+  required Uint8List refundPub,
+  required int locktime, // unix seconds (or height for height-locked chains)
+}) {
+  return c.concatBytes([
+    Uint8List.fromList([0x63, 0xa8]), // OP_IF OP_SHA256
+    pushData(hash),
+    Uint8List.fromList([0x88]), // OP_EQUALVERIFY
+    pushData(receiverPub),
+    Uint8List.fromList([0xac, 0x67]), // OP_CHECKSIG OP_ELSE
+    pushData(encodeScriptNum(locktime)),
+    Uint8List.fromList([0xb1, 0x75]), // OP_CHECKLOCKTIMEVERIFY OP_DROP
+    pushData(refundPub),
+    Uint8List.fromList([0xac, 0x68]), // OP_CHECKSIG OP_ENDIF
+  ]);
+}
+
+/// The HTLC deposit address for a script: P2WSH (bech32) on segwit chains, else
+/// P2SH (base58check). This is the lockRef the swap counterparty pays into.
+String htlcAddress(Uint8List script, UtxoNetwork net) {
+  if (net.segwit && net.hrp != null) {
+    return addr.segwitEncode(net.hrp!, 0, c.sha256(script));
+  }
+  return c.base58checkEncode(c.concatBytes([
+    Uint8List.fromList([net.p2sh]),
+    c.hash160(script),
+  ]));
+}
 
 // scriptPubKey builders
 Uint8List p2wpkhScript(List<int> h160) => c.concatBytes([
@@ -684,7 +743,7 @@ String _fmt(String baseStr, int decimals) {
   return f.isNotEmpty ? '$i.$f' : i;
 }
 
-class UtxoAdapter implements ChainAdapter, TxHistorySource {
+class UtxoAdapter extends ChainAdapter with HtlcCapable implements TxHistorySource {
   UtxoAdapter(dynamic netOrId, {String? esplora, HttpGetFn? httpGet, HttpPostFn? httpPost})
       : net = netOrId is String ? networks[netOrId]! : netOrId as UtxoNetwork,
         _esploraOverride = esplora,
@@ -967,5 +1026,130 @@ class UtxoAdapter implements ChainAdapter, TxHistorySource {
     } catch (_) {
       return const []; // best-effort: engine shows "unavailable", never throws
     }
+  }
+
+  // ---- HTLC (trustless atomic swap) ----------------------------------------
+
+  @override
+  int get htlcLockConfirmations => net.segwit ? 1 : 2;
+
+  @override
+  Future<HtlcLock> buildHtlcLock(DerivedAccount account, HtlcLockRequest req) async {
+    final recvPubHex = req.receiverPubKeyHex;
+    if (recvPubHex == null) {
+      throw StateError('${net.id} HTLC: missing counterparty public key');
+    }
+    final script = htlcWitnessScript(
+      hash: req.hashlock,
+      receiverPub: c.hexToBytes(recvPubHex),
+      refundPub: c.hexToBytes(account.publicKey),
+      locktime: req.timelock.value,
+    );
+    final address = htlcAddress(script, net);
+    // The lock is a normal send into the per-swap HTLC script address.
+    final lockTx = await buildSend(
+        account, SendRequest(to: address, amount: req.amount, asset: native));
+    return HtlcLock(
+      lockTx: lockTx,
+      lockRef: address,
+      extra: {
+        'witnessScript': c.bytesToHex(script),
+        'locktime': req.timelock.value,
+        'isHeight': req.timelock.isHeight,
+        'segwit': net.segwit,
+      },
+    );
+  }
+
+  // The P2WSH/P2SH address is deterministic from the script, known at build.
+  @override
+  Future<String?> resolveLockRef(String provisionalRef, String broadcastTxid,
+          {Map<String, dynamic>? extra}) async =>
+      provisionalRef;
+
+  @override
+  Future<HtlcStatus> watchHtlc(String lockRef, {Map<String, dynamic>? extra}) async {
+    try {
+      final us = await utxos(lockRef);
+      // Funded + unspent → locked; funded then emptied → withdrawn/refunded.
+      return us.isNotEmpty
+          ? const HtlcStatus(state: HtlcState.locked, confirmations: 1)
+          : const HtlcStatus(state: HtlcState.withdrawn, confirmations: 1);
+    } catch (e) {
+      return HtlcStatus(state: HtlcState.none, confirmations: 0, error: e.toString());
+    }
+  }
+
+  @override
+  Future<BuiltTx> buildHtlcWithdraw(
+          DerivedAccount account, String lockRef, Uint8List preimage,
+          {Map<String, dynamic>? extra}) =>
+      _spendHtlc(account, lockRef, extra, preimage: preimage);
+
+  @override
+  Future<BuiltTx> buildHtlcRefund(DerivedAccount account, String lockRef,
+          {Map<String, dynamic>? extra}) =>
+      _spendHtlc(account, lockRef, extra, preimage: null);
+
+  /// Spend every output at the HTLC [htlcAddr] to our own address, with the
+  /// custom HTLC witness. [preimage] != null → the receiver (IF) branch; null →
+  /// the refund (ELSE) branch (sets nLockTime = the HTLC locktime, sequence <
+  /// 0xffffffff so CLTV is enforced). Segwit (P2WSH) only in this build.
+  Future<BuiltTx> _spendHtlc(DerivedAccount account, String htlcAddr,
+      Map<String, dynamic>? extra, {Uint8List? preimage}) async {
+    if (!net.segwit) {
+      throw UnsupportedError(
+          '${net.id}: non-segwit HTLC claim/refund is not implemented in this '
+          'build (the lock works; claim/refund lands with the P2SH spend path).');
+    }
+    final scriptHex = extra?['witnessScript'] as String?;
+    if (scriptHex == null) throw StateError('${net.id} HTLC spend: missing witnessScript');
+    final script = c.hexToBytes(scriptHex);
+    final isRefund = preimage == null;
+    final locktime = isRefund ? ((extra?['locktime'] as int?) ?? 0) : 0;
+    final node = _nodeFor(account.index);
+    final us = await utxos(htlcAddr);
+    if (us.isEmpty) throw StateError('${net.id} HTLC: no funding UTXO at $htlcAddr');
+
+    final inputs = <UtxoInput>[];
+    var inSum = BigInt.zero;
+    for (final u in us) {
+      inputs.add(UtxoInput(u['txid'] as String, u['vout'] as int,
+          isRefund ? 0xfffffffe : 0xffffffff, BigInt.parse(u['value'].toString())));
+      inSum += BigInt.parse(u['value'].toString());
+    }
+    // Fee: HTLC witness is heavy (sig + preimage + full script) — budget ~160
+    // vbytes per input + ~40 overhead/output.
+    const feeRate = 10.0;
+    final vbytes = 40 + inputs.length * 160;
+    final fee = BigInt.from((vbytes * feeRate).ceil());
+    final outValue = inSum - fee;
+    if (outValue <= BigInt.from(546)) {
+      throw StateError('${net.id} HTLC: value too low to cover the spend fee');
+    }
+    final outputs = [UtxoOutput(addressToScript(account.address, net), outValue)];
+
+    final signed = <SignedUtxoInput>[];
+    for (var i = 0; i < inputs.length; i++) {
+      final sh = sighashSegwit(1, inputs, outputs, i, script, inputs[i].value!,
+          inputs[i].sequence, locktime, 0x01);
+      final sig = s.sign(sh, node.privateKey!);
+      final sigPlus = c.concatBytes([sig.der, Uint8List.fromList([0x01])]);
+      final witness = isRefund
+          ? <Uint8List>[sigPlus, Uint8List(0), script] // ELSE (refund)
+          : <Uint8List>[sigPlus, preimage, Uint8List.fromList([0x01]), script]; // IF (claim)
+      signed.add(SignedUtxoInput(inputs[i].txid, inputs[i].vout, inputs[i].sequence,
+          Uint8List(0), witness, sh, sig));
+    }
+    final raw = serializeTx(1, signed, outputs, locktime, true);
+    final txid = c.bytesToHex(
+        c.hash256(serializeTx(1, signed, outputs, locktime, false)).reversed.toList());
+    return BuiltTx(
+      chain: net.id,
+      raw: c.bytesToHex(raw),
+      txid: txid,
+      fee: fee.toString(),
+      summary: SendRequest(to: account.address, amount: outValue.toString(), asset: native),
+    );
   }
 }
