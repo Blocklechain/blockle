@@ -193,6 +193,10 @@ export class EscrowEngine {
       this.audit(swapId, "payout_blocked", { idx: recipientSide.idx, chain });
       return;
     }
+    // "Never hold the fee": settlement sweeps the fee to the chain's treasury, so
+    // the hot wallet keeps nothing. No treasury address → fail-closed (do NOT pay
+    // the recipient and silently keep the fee). Operator provides treasury later.
+    const treasury = this.cfg.treasury[chain];
     const gasCost = (await this.ops.estimateGasCost?.(chain)) ?? policy.gasCostBaseUnits;
     let bd;
     try {
@@ -201,18 +205,22 @@ export class EscrowEngine {
         feeBps: this.cfg.feeBps,
         gasCostBaseUnits: gasCost,
         gasMarginX: this.cfg.gasMarginX,
+        numSends: this.cfg.feeBps > 0 ? 2 : 1, // payout + fee sweep
       });
     } catch (e) {
       this.audit(swapId, "payout_unpayable", { idx: recipientSide.idx, error: String((e as Error).message) });
       return; // deposit can't cover fee+gas → leave for refund/manual
     }
-    // Daily cap (on the NET amount leaving the relayer).
-    if (!this.reserveDaily(chain, bd.net)) {
+    if (bd.fee > 0n && !treasury) {
+      this.audit(swapId, "payout_no_treasury", { idx: recipientSide.idx, chain });
+      return; // fail-closed: won't settle until a treasury address is configured
+    }
+    // Daily cap on everything leaving the relayer this leg (net + fee).
+    if (!this.reserveDaily(chain, bd.net + bd.fee)) {
       this.audit(swapId, "payout_capped", { idx: recipientSide.idx, chain, net: bd.net.toString() });
       return; // retried next tick / next UTC day
     }
-    // WRITE-BEFORE-SEND: insert pending; a crash here never double-pays because a
-    // pending row with this id already exists on restart and is NOT auto-resent.
+    // WRITE-BEFORE-SEND (never double-pays: a pending row on restart is not resent).
     const now = this.now();
     this.db
       .prepare(
@@ -221,18 +229,26 @@ export class EscrowEngine {
       )
       .run(ledgerId, swapId, "payout", chain, asset, bd.net.toString(), bd.fee.toString(),
         bd.gas.toString(), recipientSide.payout_to, now, now);
-    const res = await this.ops.send({
-      chain,
-      to: recipientSide.payout_to,
-      asset,
-      amountBaseUnits: bd.net.toString(),
-    });
-    this.db
-      .prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?")
-      .run(res.txid, this.now(), ledgerId);
-    this.audit(swapId, "payout_sent", {
-      idx: recipientSide.idx, chain, net: bd.net.toString(), fee: bd.fee.toString(), txid: res.txid,
-    });
+    const res = await this.ops.send({ chain, to: recipientSide.payout_to, asset, amountBaseUnits: bd.net.toString() });
+    this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(res.txid, this.now(), ledgerId);
+    this.audit(swapId, "payout_sent", { idx: recipientSide.idx, chain, net: bd.net.toString(), txid: res.txid });
+
+    // Sweep the fee to treasury (own idempotent ledger id).
+    if (bd.fee > 0n && treasury) {
+      const feeId = `fee:${swapId}:${recipientSide.idx}`;
+      if (!this.alreadyHandled(feeId)) {
+        const t = this.now();
+        this.db
+          .prepare(
+            `INSERT INTO ledger (id, swap_id, kind, chain, asset, amount, fee, gas, to_addr, state, created, updated)
+             VALUES (?,?,?,?,?,?,'0','0',?,'pending',?,?)`,
+          )
+          .run(feeId, swapId, "fee", chain, asset, bd.fee.toString(), treasury, t, t);
+        const fres = await this.ops.send({ chain, to: treasury, asset, amountBaseUnits: bd.fee.toString() });
+        this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(fres.txid, this.now(), feeId);
+        this.audit(swapId, "fee_swept", { idx: recipientSide.idx, chain, fee: bd.fee.toString(), to: treasury, txid: fres.txid });
+      }
+    }
   }
 
   private async refund(swapId: string, side: any): Promise<void> {

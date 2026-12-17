@@ -48,6 +48,57 @@ export interface ChainOps {
   send(req: SendRequest): Promise<SendResult>;
 }
 
+/** One chain's relayer signer, keyed by that chain's HOT KEY. The operator
+ *  implements one per chain (real tx build + sign + broadcast); the escrow engine
+ *  only ever sees the [ChainOps] facade over the registry, never a key. */
+export interface ChainSigner {
+  depositAddress(swapId: string, idx: number): Promise<DepositInstruction>;
+  depositStatus(where: { address: string; memo?: string; txid?: string }): Promise<DepositStatus>;
+  estimateGasCost?(): Promise<string | null>;
+  send(req: SendRequest): Promise<SendResult>;
+}
+
+/** Read a chain's relayer HOT KEY (hex) from the environment
+ *  (`ESCROW_HOTKEY_<CHAIN>`, upper-cased). Never logged. Returns '' when absent
+ *  so the caller fails closed rather than running key-less. */
+export function loadHotKeyHex(chain: string): string {
+  return (process.env[`ESCROW_HOTKEY_${chain.toUpperCase()}`] ?? "").trim();
+}
+
+/** ChainOps backed by a per-chain [ChainSigner] registry (the hot-keys-per-chain
+ *  model). A chain with no registered signer is FAIL-CLOSED: deposits read as
+ *  unseen and any send throws, so an unconfigured chain can never move funds. */
+export class HotKeyChainOps implements ChainOps {
+  constructor(private signers: Map<string, ChainSigner>) {}
+
+  /** Chains with a registered hot-key signer (the rest are fail-closed). */
+  configuredChains(): string[] {
+    return [...this.signers.keys()];
+  }
+
+  private sig(chain: string): ChainSigner | undefined {
+    return this.signers.get(chain);
+  }
+  async depositAddress(chain: string, swapId: string, idx: number): Promise<DepositInstruction> {
+    const s = this.sig(chain);
+    if (!s) return { address: `UNCONFIGURED:${chain}:${swapId}:${idx}` };
+    return s.depositAddress(swapId, idx);
+  }
+  async depositStatus(chain: string, where: { address: string; memo?: string; txid?: string }): Promise<DepositStatus> {
+    const s = this.sig(chain);
+    if (!s) return { confirmations: 0, amountBaseUnits: "0" };
+    return s.depositStatus(where);
+  }
+  async estimateGasCost(chain: string): Promise<string | null> {
+    return (await this.sig(chain)?.estimateGasCost?.()) ?? null;
+  }
+  async send(req: SendRequest): Promise<SendResult> {
+    const s = this.sig(req.chain);
+    if (!s) throw new Error(`escrow: no hot-key signer for ${req.chain} — refusing to send (fail-closed)`);
+    return s.send(req);
+  }
+}
+
 /** The safe production default until a real relayer signer is wired: it reports
  *  no deposits and REFUSES to send, so the service is fail-closed (nothing ever
  *  settles) rather than silently moving — or pretending to move — funds. An

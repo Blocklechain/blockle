@@ -5,13 +5,18 @@
 import { loadConfig } from "./config";
 import { openDb } from "./db";
 import { EscrowEngine } from "./escrow";
-import { UnconfiguredChainOps, type ChainOps } from "./chainops";
+import { HotKeyChainOps, type ChainOps, type ChainSigner } from "./chainops";
 import { buildServer } from "./server";
 
 function makeChainOps(): ChainOps {
-  // Operators: return a real ChainOps here (relayer hot wallets per chain,
-  // reusing exchange/custody rails). Until then, fail-closed.
-  return new UnconfiguredChainOps();
+  // HOT KEYS PER CHAIN. Register one ChainSigner per chain here, each holding
+  // that chain's relayer hot key via loadHotKeyHex('<chain>') (env
+  // ESCROW_HOTKEY_<CHAIN>). Any chain with no signer is fail-closed (can't move
+  // funds). Example:
+  //   signers.set('ethereum', new EvmHotSigner(loadHotKeyHex('ethereum'), rpcUrl));
+  const signers = new Map<string, ChainSigner>();
+  // (left empty until the operator wires per-chain signers — fail-closed)
+  return new HotKeyChainOps(signers);
 }
 
 function main(): void {
@@ -20,11 +25,14 @@ function main(): void {
   const ops = makeChainOps();
   const engine = new EscrowEngine(db, ops, cfg);
 
-  if (ops instanceof UnconfiguredChainOps) {
+  const configured = ops instanceof HotKeyChainOps ? ops.configuredChains() : [];
+  if (configured.length === 0) {
     console.warn(
-      "[escrow-swap] WARNING: no relayer signer configured — the service is " +
-        "fail-closed and will not settle any swap. Wire a real ChainOps to go live.",
+      "[escrow-swap] WARNING: no per-chain hot-key signer registered — the service " +
+        "is fail-closed and will not settle any swap. Register signers in makeChainOps().",
     );
+  } else {
+    console.warn(`[escrow-swap] hot-key signers: ${configured.join(", ")}`);
   }
   console.warn(
     `[escrow-swap] fee=${cfg.feeBps}bps gasMargin=${cfg.gasMarginX}x ` +
