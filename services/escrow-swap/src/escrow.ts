@@ -8,7 +8,42 @@
 import type { DB } from "./db";
 import type { ChainOps } from "./chainops";
 import { computePayout } from "./payout";
+import { computeQuote } from "./quote";
 import { type EscrowConfig, mayMoveFunds } from "./config";
+
+/** Price source for instant-swap quotes: micro-numeraire (e.g. micro-USD) per 1
+ *  whole unit of an asset. Returns null when unknown (→ the swap is refused). */
+export interface PriceFeed {
+  priceMicro(asset: string): Promise<bigint | null>;
+}
+
+export interface InstantRequest {
+  swapId: string;
+  party: string;
+  fromChain: string;
+  fromAsset: string;
+  fromDecimals: number;
+  depositAmount: string; // base units the user will deposit
+  toChain: string;
+  toAsset: string;
+  toDecimals: number;
+  receiveTo: string; // user's address on toChain
+  refundTo: string; // user's address on fromChain
+}
+
+export interface InstantQuote {
+  swapId: string;
+  depositChain: string;
+  depositAsset: string;
+  depositAmount: string;
+  depositAddress: string;
+  memo?: string;
+  receiveAsset: string;
+  receiveChain: string;
+  quotedNet: string; // what the user gets
+  quotedFee: string; // relayer profit (taken ONLY on success)
+  deadline: number;
+}
 
 export interface MatchedSide {
   party: string; // depositor identity (their address on the deposit chain)
@@ -33,6 +68,7 @@ export class EscrowEngine {
     private ops: ChainOps,
     private cfg: EscrowConfig,
     private now: NowFn = () => Math.floor(Date.now() / 1000),
+    private prices?: PriceFeed,
   ) {}
 
   private audit(swapId: string | null, event: string, detail?: unknown): void {
@@ -75,6 +111,66 @@ export class EscrowEngine {
     tx();
     this.audit(m.swapId, "created", { deadline });
     return { swapId: m.swapId, deadline };
+  }
+
+  /** Instant swap (relayer fills from float): quote the user's deposit into the
+   *  `to` asset (price − 0.40% fee − gas), create a one-sided swap, and return the
+   *  deposit instruction + the quoted receive. The fee is only taken when the
+   *  payout succeeds (see tickOne's instant branch). */
+  async requestInstant(r: InstantRequest): Promise<InstantQuote> {
+    if (this.db.prepare("SELECT id FROM swaps WHERE id=?").get(r.swapId)) {
+      throw new Error(`swap ${r.swapId} already exists`);
+    }
+    if (!mayMoveFunds(this.cfg, r.fromChain)) throw new Error(`chain not permitted: ${r.fromChain}`);
+    if (!mayMoveFunds(this.cfg, r.toChain)) throw new Error(`chain not permitted: ${r.toChain}`);
+    if (this.cfg.feeBps > 0 && !this.cfg.treasury[r.toChain]) {
+      throw new Error(`no treasury for ${r.toChain}`); // need a fee-sweep target
+    }
+    if (!this.prices) throw new Error("no price feed configured");
+    const pf = await this.prices.priceMicro(r.fromAsset);
+    const pt = await this.prices.priceMicro(r.toAsset);
+    if (pf == null || pt == null) throw new Error("price unavailable for one of the assets");
+    const policy = this.cfg.chains[r.toChain]!;
+    const gasCost = (await this.ops.estimateGasCost?.(r.toChain)) ?? policy.gasCostBaseUnits;
+    const q = computeQuote({
+      depositFromBaseUnits: r.depositAmount,
+      decFrom: r.fromDecimals,
+      priceFromMicro: pf,
+      decTo: r.toDecimals,
+      priceToMicro: pt,
+      feeBps: this.cfg.feeBps,
+      gasCostBaseUnits: gasCost,
+      gasMarginX: this.cfg.gasMarginX,
+    });
+    const created = this.now();
+    const deadline = created + this.cfg.depositDeadlineSec;
+    const dep = await this.ops.depositAddress(r.fromChain, r.swapId, 0);
+    const tx = this.db.transaction(() => {
+      this.db.prepare("INSERT INTO swaps (id, state, created, deadline, instant) VALUES (?,?,?,?,1)")
+        .run(r.swapId, "awaiting_deposits", created, deadline);
+      this.db.prepare(
+        `INSERT INTO swap_sides
+         (swap_id, idx, party, deposit_chain, deposit_asset, deposit_amount, deposit_address, memo,
+          payout_chain, payout_asset, payout_to, refund_to, quoted_net, quoted_fee)
+         VALUES (?,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(r.swapId, r.party, r.fromChain, r.fromAsset, r.depositAmount, dep.address, dep.memo ?? null,
+        r.toChain, r.toAsset, r.receiveTo, r.refundTo, q.net.toString(), q.fee.toString());
+    });
+    tx();
+    this.audit(r.swapId, "instant_created", { net: q.net.toString(), fee: q.fee.toString() });
+    return {
+      swapId: r.swapId,
+      depositChain: r.fromChain,
+      depositAsset: r.fromAsset,
+      depositAmount: r.depositAmount,
+      depositAddress: dep.address,
+      memo: dep.memo,
+      receiveAsset: r.toAsset,
+      receiveChain: r.toChain,
+      quotedNet: q.net.toString(),
+      quotedFee: q.fee.toString(),
+      deadline,
+    };
   }
 
   /** A party reports it broadcast its deposit (hint for the watcher). */
@@ -139,8 +235,33 @@ export class EscrowEngine {
       }
     }
 
-    const bothIn = sides.every((s) => s.deposit_confirmed);
     const nowSec = this.now();
+
+    // Instant swap (relayer fills from float): one user deposit → pay the quoted
+    // net from float, then (only on success) sweep the fee. No fee if it expires.
+    if (swap.instant) {
+      const side = sides[0];
+      if (side.deposit_confirmed) {
+        if (swap.state === "awaiting_deposits") {
+          this.db.prepare("UPDATE swaps SET state='paying_out' WHERE id=?").run(swapId);
+        }
+        await this.payoutInstant(swapId, side);
+        const sent = this.db
+          .prepare("SELECT COUNT(*) c FROM ledger WHERE swap_id=? AND kind='payout' AND state='sent'")
+          .get(swapId) as { c: number };
+        if (sent.c >= 1) {
+          this.db.prepare("UPDATE swaps SET state='done' WHERE id=?").run(swapId);
+          this.audit(swapId, "settled_instant");
+        }
+      } else if (nowSec >= swap.deadline && !side.deposit_txid) {
+        // User never deposited → expire. Nothing was taken (no fee on failure).
+        this.db.prepare("UPDATE swaps SET state='expired' WHERE id=?").run(swapId);
+        this.audit(swapId, "expired");
+      }
+      return;
+    }
+
+    const bothIn = sides.every((s) => s.deposit_confirmed);
 
     // 2) both deposits in → settle (pay each party the other's deposit).
     if (bothIn) {
@@ -281,6 +402,59 @@ export class EscrowEngine {
     this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?")
       .run(res.txid, this.now(), ledgerId);
     this.audit(swapId, "refund_sent", { idx: side.idx, chain, amount: amount.toString(), txid: res.txid });
+  }
+
+  /** Instant settlement: pay the quoted net to the user from float, then — ONLY
+   *  after that send succeeds — sweep the quoted fee to treasury. So the fee is
+   *  never taken unless the user's payout actually went out. Idempotent. */
+  private async payoutInstant(swapId: string, side: any): Promise<void> {
+    const ledgerId = `payout:${swapId}:0`;
+    if (this.alreadyHandled(ledgerId)) return;
+    const chain = side.payout_chain;
+    const asset = side.payout_asset;
+    const policy = this.cfg.chains[chain];
+    if (!mayMoveFunds(this.cfg, chain) || !policy) {
+      this.audit(swapId, "payout_blocked", { chain });
+      return;
+    }
+    const net = BigInt(side.quoted_net ?? "0");
+    const fee = BigInt(side.quoted_fee ?? "0");
+    const treasury = this.cfg.treasury[chain];
+    if (fee > 0n && !treasury) {
+      this.audit(swapId, "payout_no_treasury", { chain });
+      return;
+    }
+    if (!this.reserveDaily(chain, net + fee)) {
+      this.audit(swapId, "payout_capped", { chain });
+      return;
+    }
+    const now = this.now();
+    this.db
+      .prepare(
+        `INSERT INTO ledger (id, swap_id, kind, chain, asset, amount, fee, gas, to_addr, state, created, updated)
+         VALUES (?,?,?,?,?,?,?,'0',?,'pending',?,?)`,
+      )
+      .run(ledgerId, swapId, "payout", chain, asset, net.toString(), fee.toString(), side.payout_to, now, now);
+    const res = await this.ops.send({ chain, to: side.payout_to, asset, amountBaseUnits: net.toString() });
+    this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(res.txid, this.now(), ledgerId);
+    this.audit(swapId, "payout_sent", { chain, net: net.toString(), txid: res.txid });
+
+    // Fee sweep — reached ONLY because the user payout above succeeded.
+    if (fee > 0n && treasury) {
+      const feeId = `fee:${swapId}:0`;
+      if (!this.alreadyHandled(feeId)) {
+        const t = this.now();
+        this.db
+          .prepare(
+            `INSERT INTO ledger (id, swap_id, kind, chain, asset, amount, fee, gas, to_addr, state, created, updated)
+             VALUES (?,?,?,?,?,?,'0','0',?,'pending',?,?)`,
+          )
+          .run(feeId, swapId, "fee", chain, asset, fee.toString(), treasury, t, t);
+        const fres = await this.ops.send({ chain, to: treasury, asset, amountBaseUnits: fee.toString() });
+        this.db.prepare("UPDATE ledger SET state='sent', txid=?, updated=? WHERE id=?").run(fres.txid, this.now(), feeId);
+        this.audit(swapId, "fee_swept", { chain, fee: fee.toString(), txid: fres.txid });
+      }
+    }
   }
 
   /** A ledger id already exists → it was attempted; do NOT act again (anti

@@ -4,14 +4,43 @@
 // move money (the watcher credits from chain state regardless), so they need no
 // auth. Settlement decisions depend solely on confirmed deposits + the signed
 // receive/refund addresses in the matched spec.
+import * as crypto from "crypto";
 import express, { type Express, type Request, type Response } from "express";
-import type { EscrowEngine, MatchedSwap } from "./escrow";
+import type { EscrowEngine, MatchedSwap, InstantRequest } from "./escrow";
 
 export function buildServer(engine: EscrowEngine, svcSecret: string): Express {
   const app = express();
   app.use(express.json({ limit: "64kb" }));
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
+
+  // Party-facing INSTANT swap: user deposits `from`, the relayer fills `to` from
+  // float at a quoted rate (price − 0.40% fee − gas). Returns the deposit
+  // instruction + the quoted receive. Fail-closed on unknown chains / no price.
+  app.post("/swaps/request", async (req: Request, res: Response) => {
+    try {
+      const b = req.body ?? {};
+      const required = ["party", "fromChain", "fromAsset", "depositAmount", "toChain", "toAsset", "receiveTo", "refundTo"];
+      for (const k of required) if (!b[k]) return res.status(400).json({ error: `missing ${k}` });
+      const r: InstantRequest = {
+        swapId: b.swapId || `isw_${crypto.randomBytes(12).toString("hex")}`,
+        party: `${b.party}`,
+        fromChain: `${b.fromChain}`,
+        fromAsset: `${b.fromAsset}`,
+        fromDecimals: Number(b.fromDecimals ?? 18),
+        depositAmount: `${b.depositAmount}`,
+        toChain: `${b.toChain}`,
+        toAsset: `${b.toAsset}`,
+        toDecimals: Number(b.toDecimals ?? 18),
+        receiveTo: `${b.receiveTo}`,
+        refundTo: `${b.refundTo}`,
+      };
+      const q = await engine.requestInstant(r);
+      return res.json(q);
+    } catch (e) {
+      return res.status(400).json({ error: String((e as Error).message ?? e) });
+    }
+  });
 
   // Matcher/relay → create a matched swap. Requires the shared secret.
   app.post("/internal/swaps", async (req: Request, res: Response) => {
