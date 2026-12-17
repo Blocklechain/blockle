@@ -407,4 +407,18 @@ class EscrowClient {
     final j = await _json(HttpReq('GET', _u('/orders/${Uri.encodeComponent(orderId)}'), headers: _headers()));
     return j == null ? null : (j as Map).cast<String, dynamic>();
   }
+
+  /// Report the txid of a deposit the app broadcast (lets plain-RPC chains like
+  /// EVM settle without an indexer). The service re-verifies it on-chain.
+  Future<bool> reportOrderDeposit(String orderId, String txid) async {
+    final j = await _json(HttpReq('POST', _u('/orders/${Uri.encodeComponent(orderId)}/deposited'),
+        headers: _headers(), body: jsonEncode({'txid': txid})));
+    return (j is Map) && j['applied'] == true;
+  }
+
+  Future<bool> reportFillDeposit(String fillId, String txid) async {
+    final j = await _json(HttpReq('POST', _u('/fills/${Uri.encodeComponent(fillId)}/deposited'),
+        headers: _headers(), body: jsonEncode({'txid': txid})));
+    return (j is Map) && j['applied'] == true;
+  }
 }

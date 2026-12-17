@@ -75,6 +75,27 @@ export function buildServer(engine: EscrowEngine, book: OrderBook, svcSecret: st
     return res.json(s);
   });
 
+  // Report the txid of a deposit the app broadcast (lets plain-RPC chains like
+  // EVM settle without an indexer; the watcher still re-verifies on-chain).
+  app.post("/orders/:id/deposited", (req: Request, res: Response) => {
+    try {
+      const txid = `${(req.body ?? {}).txid ?? ""}`;
+      if (!txid) return res.status(400).json({ error: "missing txid" });
+      return res.json({ applied: book.reportDeposit("order", req.params.id, txid) });
+    } catch (e) {
+      return res.status(400).json({ error: String((e as Error).message ?? e) });
+    }
+  });
+  app.post("/fills/:id/deposited", (req: Request, res: Response) => {
+    try {
+      const txid = `${(req.body ?? {}).txid ?? ""}`;
+      if (!txid) return res.status(400).json({ error: "missing txid" });
+      return res.json({ applied: book.reportDeposit("fill", req.params.id, txid) });
+    } catch (e) {
+      return res.status(400).json({ error: String((e as Error).message ?? e) });
+    }
+  });
+
   // Taker fills an order (partial allowed): deposit the proportional want_asset,
   // receive the give_asset slice. Returns the taker's deposit instruction.
   app.post("/orders/:id/fill", async (req: Request, res: Response) => {

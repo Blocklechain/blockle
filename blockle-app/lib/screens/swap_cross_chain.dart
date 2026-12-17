@@ -334,6 +334,10 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
       instruction: 'Send exactly $amt ${giveA?.symbol ?? ''} to:',
       address: d.depositAddress,
       memo: d.memo,
+      chain: _from!,
+      amountBase: d.giveAmount,
+      isOrder: true,
+      id: d.orderId,
       footer: 'Once your deposit confirms, your order appears in the book for other '
           'users to fill. Unfilled by ${_fmtClock(d.expiryUnix)} → refunded (minus gas).',
     );
@@ -348,13 +352,27 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
       instruction: 'Send exactly $amt ${d.depositAsset} to:',
       address: d.depositAddress,
       memo: d.memo,
+      chain: _from!,
+      amountBase: d.depositAmount,
+      isOrder: false,
+      id: d.fillId,
       footer: 'As soon as your deposit confirms, the relayer pays you and the maker. '
           'Not sent by ${_fmtClock(d.expiryUnix)} → the order is released and nothing is charged.',
     );
   }
 
   Widget _depositCard(BuildContext context,
-      {required String title, required String instruction, required String address, String? memo, required String footer}) {
+      {required String title,
+      required String instruction,
+      required String address,
+      String? memo,
+      required String chain,
+      required String amountBase,
+      required bool isOrder,
+      required String id,
+      required String footer}) {
+    final swap = context.watch<SwapController>();
+    final sent = swap.depositTxid != null;
     return BkCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -367,6 +385,34 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
           if (memo != null) ...[
             BkSpace.gapXs,
             Text('Memo / tag: $memo', style: BkType.bodySm),
+          ],
+          BkSpace.gapMd,
+          // Send the deposit straight from this wallet so the app can report the
+          // txid (lets EVM & other no-indexer chains settle on plain RPC).
+          if (sent)
+            const BkNotice(
+              tone: BkTone.good,
+              icon: Icons.check_circle_outline_rounded,
+              message: 'Deposit broadcast. The relayer will confirm it on-chain and settle.',
+            )
+          else
+            BkButton.primary(
+              label: swap.depositSending ? 'Sending…' : 'Send deposit from my wallet',
+              expand: true,
+              loading: swap.depositSending,
+              onPressed: swap.depositSending
+                  ? null
+                  : () => context.read<SwapController>().sendDepositAndReport(
+                        chain: chain,
+                        amountBaseUnits: amountBase,
+                        toAddress: address,
+                        isOrder: isOrder,
+                        id: id,
+                      ),
+            ),
+          if (swap.depositError != null) ...[
+            BkSpace.gapSm,
+            Text(swap.depositError!, style: BkType.caption),
           ],
           BkSpace.gapMd,
           Row(

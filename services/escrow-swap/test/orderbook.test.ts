@@ -155,6 +155,32 @@ test("idempotent: ticking a settled fill repeatedly never double-pays", async ()
   assert.equal(ops.sends.length, 4); // taker payout + maker payout + 2 fee sweeps
 });
 
+test("reportDeposit: write-once txid lets a plain-RPC deposit confirm", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const book = new OrderBook(db, ops, cfg(), () => 1000);
+  const o = await book.createOrder({
+    orderId: "o1", maker: "M", giveChain: "btc", giveAsset: "BTC", giveAmount: "1000000",
+    wantChain: "eth", wantAsset: "ETH", wantAmount: "15000000", receiveTo: "m-eth", refundTo: "m-btc", expirySec: 3600,
+  });
+  assert.equal(book.reportDeposit("order", "o1", "rawtx-1"), true);
+  assert.equal(book.reportDeposit("order", "o1", "rawtx-2"), false); // write-once: not overwritten
+  assert.equal(book.orderStatus("o1").state, "pending_deposit");
+  // The watcher verifies the deposit on-chain regardless of the reported txid.
+  ops.setDeposit(o.depositAddress, 1, "1000000", "rawtx-1");
+  await book.tick();
+  assert.equal(book.orderStatus("o1").state, "open");
+});
+
+test("reportDeposit: refused once the deposit is resolved / unknown id", async () => {
+  const db = openDb(":memory:");
+  const ops = new StubChainOps();
+  const book = new OrderBook(db, ops, cfg(), () => 1000);
+  await openOrder(book, ops); // deposits + opens o1
+  assert.throws(() => book.reportDeposit("order", "o1", "late"), /already resolved/);
+  assert.throws(() => book.reportDeposit("order", "nope", "x"), /not found/);
+});
+
 test("fail-closed: create refused when a chain isn't permitted", async () => {
   const db = openDb(":memory:");
   const book = new OrderBook(db, new StubChainOps(), cfg({ mainnetEnabled: true, legalReview: { completed: false } }), () => 1000);

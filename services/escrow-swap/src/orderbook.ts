@@ -161,6 +161,27 @@ export class OrderBook {
     };
   }
 
+  // ---- deposit txid report (plain-RPC chains, e.g. EVM) -------------------
+  /// Record the txid of a deposit the app broadcast, so the watcher can verify it
+  /// by txid on a plain RPC (EVM native transfers aren't listable without an
+  /// indexer). WRITE-ONCE: only sets it while the row is still awaiting its
+  /// deposit and has none recorded — a second report can't overwrite or cross-
+  /// credit. The watcher still re-verifies on-chain (to-address, amount, confs),
+  /// so a wrong/forged txid can never credit anyone.
+  reportDeposit(kind: "order" | "fill", id: string, txid: string): boolean {
+    const tbl = kind === "order" ? "orders" : "fills";
+    const row = this.db.prepare(`SELECT state, deposit_txid FROM ${tbl} WHERE id=?`).get(id) as
+      | { state: string; deposit_txid: string | null }
+      | undefined;
+    if (!row) throw new Error("not found");
+    if (row.state !== "pending_deposit") throw new Error(`deposit already resolved (${row.state})`);
+    const res = this.db
+      .prepare(`UPDATE ${tbl} SET deposit_txid=? WHERE id=? AND deposit_txid IS NULL`)
+      .run(txid, id);
+    this.audit(id, "deposit_reported", { kind, txid, applied: res.changes > 0 });
+    return res.changes > 0;
+  }
+
   // ---- public reads -------------------------------------------------------
   private orderView(o: any): any {
     return {
