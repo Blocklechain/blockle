@@ -220,6 +220,48 @@ void _zkasScanIsolate(SendPort toMain) {
           final leaf = ffi!.scannerFrontierLeaf(handle!);
           toMain.send(
               ['snapshot', TransferableTypedData.fromList([cp]), ts, leaf]);
+        // ---- shielded SEND ops (piece A) — run on the live scanner at tip ----
+        // The spending ROOT is passed per-op (the scanner itself may be watch-only
+        // during a balance scan, but a send is always seed-backed). mark_spent /
+        // reclaim park-state is persisted by the adapter in pending_sends.json,
+        // independent of the fragile tree checkpoint, and RE-APPLIED on each build.
+        case 'reapply_pending':
+          // Re-park previously-recorded in-flight sends so a rescan (which may have
+          // discarded the checkpoint) never re-selects notes a send already spent.
+          // Idempotent: a note already mined is gone from `notes`, so parks nothing.
+          final pend = (jsonDecode(m[1] as String) as List).cast<Map>();
+          for (final p in pend) {
+            final positions = (p['positions'] as List).cast<int>();
+            ffi!.markSpent(handle!, positions, p['txid'] as String,
+                (p['submittedDaa'] as num).toInt(), (p['outflow'] as num).toInt());
+          }
+          toMain.send(const ['op_ok']);
+        case 'tip_info':
+          toMain.send(['op_tip', ffi!.scannerTreeSize(handle!), ffi!.lastDaa(handle!)]);
+        case 'spendable':
+          final notes = ffi!.spendableNotes(handle!, m[1] as int);
+          toMain.send(['op_json', jsonEncode([
+            for (final n in notes) {'position': n.position, 'value': n.value}
+          ])]);
+        case 'build_send':
+          final root = m[1] as Uint8List;
+          final out = ffi!.buildSend(handle!, root, m[2] as String);
+          toMain.send(['op_json', jsonEncode(out)]);
+        case 'mark_spent':
+          final n = ffi!.markSpent(handle!, (m[1] as List).cast<int>(),
+              m[2] as String, m[3] as int, m[4] as int);
+          toMain.send(['op_int', n]);
+        case 'expiring':
+          toMain.send(['op_json',
+              jsonEncode(ffi!.expiringSpends(handle!, m[1] as int, m[2] as int))]);
+        case 'reclaim_pass':
+          final reclaimed = ffi!.reclaimPass(handle!,
+              nowDaa: m[1] as int,
+              maxAgeDaa: m[2] as int,
+              stillInMempool: (m[3] as List).cast<String>().toSet());
+          toMain.send(['op_json', jsonEncode([
+            for (final r in reclaimed) {'txid': r.txid, 'value': r.value}
+          ])]);
         case 'finish':
           final bal = ffi!.scannerBalance(handle!);
           // Dump the shielded history this scan folded in (before freeing the
@@ -261,14 +303,47 @@ List<int> zkasMissingSegments(
   return out;
 }
 
+/// A minimal async mutex (no extra package): serializes send/park/reclaim so the
+/// single native scanner handle is never driven by two operations at once.
+class _Mutex {
+  Future<void> _tail = Future.value();
+  Future<T> synchronized<T>(Future<T> Function() fn) {
+    final done = Completer<void>();
+    final prior = _tail;
+    _tail = done.future;
+    return prior.then((_) => fn()).whenComplete(done.complete);
+  }
+}
+
 class ZkasAdapter implements ChainAdapter, TxHistorySource {
   ZkasAdapter({
     ZkasFfi? ffi,
     this.explorerBase = '',
     this.chainFilesBase = 'https://zkas.info/shielded-chain',
+    this.submitRelayBase = 'https://the.blockle.org/zkas',
     Future<Directory?> Function()? cacheRoot,
+    http.Client? httpClient,
   })  : _ffiOverride = ffi,
-        _cacheRootOverride = cacheRoot;
+        _cacheRootOverride = cacheRoot,
+        _http = httpClient ?? http.Client();
+
+  /// The thin non-custodial broadcast relay (zkas-submit-relay). The device
+  /// proves + signs locally and POSTs the bundle to
+  /// `$submitRelayBase/api/shielded/submit`; the relay wraps + forwards it to a
+  /// zkasd node. No secret; it only broadcasts already-proven bytes.
+  final String submitRelayBase;
+  final http.Client _http;
+
+  /// How many of the newest leaves to treat as UNMATURED when selecting a spend
+  /// anchor. A spend roots at `tree_size - this`, comfortably behind any plausible
+  /// reorg so the anchor is one every honest node already agrees on.
+  static const int _reorgMargin = 200;
+
+  /// A pending (parked) spend older than this many DAA with no sign of landing is
+  /// reclaimed. Set well beyond mempool lifetime so "old and unseen" means dropped;
+  /// reclaim is fund-safe regardless (the engine re-removes a note if its spend
+  /// later mines, and the node rejects any payment that re-used it meanwhile).
+  static const int _reclaimMaxAgeDaa = 7200; // ~2h at ~1 block/s
 
   /// Live progress of the active shielded scan (null when idle). The UI shows a
   /// real loading bar + percentage by listening here. See [ZkasScanProgress].
@@ -300,8 +375,11 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   /// the multi-GB first sync (each segment is several MB).
   static const int _fetchConcurrency = 8;
 
-  // Held to derive the viewing key for scanning and (Phase 4) spend proving.
+  // Held to derive the viewing key for scanning and spend proving.
   RootSecret? _root;
+
+  // Serializes shielded send/park/reclaim on the single native scanner handle.
+  final _Mutex _sendLock = _Mutex();
 
   // Memoized scan: re-scan only when the wallet or the published chain tip
   // (last segment file) changes. Scanning is expensive (fetch + O(chain)).
@@ -377,8 +455,18 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     // spending seed. Best-effort, fail-soft, and off the scan's critical path.
     unawaited(_persistFvk(address, seedBytes));
     try {
-      final sompi =
-          await _scanToBalance(address: address, cred: seedBytes, isFvk: false);
+      // Serialize with send/park/reclaim on this instance so two scans never
+      // race scan.cp / the memo (a park scan writing a checkpoint under a balance
+      // scan's feet). Cross-instance (a background-sync adapter) overlap is a
+      // pre-existing property of the shared cache, unchanged by this.
+      final sompi = await _sendLock.synchronized(
+          () => _scanToBalance(address: address, cred: seedBytes, isFvk: false));
+      // Opportunistically reclaim any in-flight send that never landed — the
+      // scanner is now caught up to tip. Fired AFTER releasing the lock (it takes
+      // the lock itself); no-op without the send engine or when nothing is parked.
+      if (_ffi.hasShieldedSend) {
+        unawaited(runReclaimPass(address));
+      }
       return [_confirmed(sompi)];
     } catch (_) {
       // Never surface a wrong number or throw into the UI. Show the last known
@@ -404,6 +492,8 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     required String address,
     required Uint8List cred,
     required bool isFvk,
+    Future<void> Function(SendPort toWorker, Future<dynamic> Function() next)?
+        preFinishOp,
   }) async {
     final dir = await _cacheDirectory();
     final mf = await _fetchManifest(dir);
@@ -413,7 +503,11 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     // Serve a memoized result if nothing changed. After _loadMemo this also
     // fires on the FIRST call of a fresh launch, so an unchanged chain tip costs
     // a single (conditional) manifest GET instead of any scan.
-    if (_memoAddress == address && _memoTip == tip && _memoSompi != null) {
+    // A SEND op needs a LIVE scanner, so it never takes the memo short-circuit.
+    if (preFinishOp == null &&
+        _memoAddress == address &&
+        _memoTip == tip &&
+        _memoSompi != null) {
       return _memoSompi!;
     }
 
@@ -527,6 +621,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           onSnapshot: (uptoIndex, cpBytes, treeSize, leaf) => _persistCheckpoint(
               dir, address, segs, uptoIndex, cpBytes, treeSize, leaf),
           onHistory: (blob) => _mergeHistory(dir, address, blob),
+          preFinishOp: preFinishOp,
         );
       } finally {
         await prefetch; // let the prefetcher settle before the pass returns
@@ -681,6 +776,13 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
             int uptoIndex, Uint8List cp, int treeSize, Uint8List? leaf)
         onSnapshot,
     Future<void> Function(Uint8List historyBlob)? onHistory,
+    // Runs on the LIVE scanner at tip (all segments ingested) just before it is
+    // finished + freed — the shielded SEND hook. Given the worker port and an
+    // awaitable `next()`, it drives the build_send / mark_spent / reclaim ops and
+    // captures their results in its own closure. Errors propagate (abort the send).
+    Future<void> Function(
+            SendPort toWorker, Future<dynamic> Function() next)?
+        preFinishOp,
   }) async {
     final fromWorker = ReceivePort();
     final isolate = await Isolate.spawn(_zkasScanIsolate, fromWorker.sendPort);
@@ -759,6 +861,12 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
               (snap[1] as TransferableTypedData).materialize().asUint8List();
           await onSnapshot(i, cp, snap[2] as int, snap[3] as Uint8List?);
         }
+      }
+
+      // SEND hook: the scanner is now at tip. Run the shielded-send ops on the
+      // live handle before it is finished + freed.
+      if (preFinishOp != null) {
+        await preFinishOp(toWorker, next);
       }
 
       toWorker.send(const ['finish']);
@@ -1418,14 +1526,260 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
 
   @override
   Future<BuiltTx> buildSend(DerivedAccount account, SendRequest req) async {
-    // Phase 4: on-device Halo 2 proving. Disabled (not faked) until then.
-    throw StateError(
-        'ZKas sending is not enabled yet — on-device Halo 2 proving lands in a later build');
+    if (!_ffi.hasShieldedSend) {
+      throw StateError('This build does not include the ZKas shielded-send engine');
+    }
+    final root = _root?.seed;
+    if (root == null) {
+      throw StateError('Unlock the wallet to send ZKas (the spending key is required)');
+    }
+    if (req.sendMax) {
+      // Send-max needs the fee folded into note selection against the live set;
+      // not wired yet. Refuse rather than silently send the wrong amount.
+      throw StateError('Send-max is not supported for ZKas yet — enter an amount');
+    }
+    final amount = int.tryParse(req.amount) ?? 0;
+    if (amount <= 0) throw StateError('Enter an amount greater than zero');
+
+    // One serialized send per wallet: the native scanner handle is a single
+    // mutable pointer; concurrent build/park/reclaim would race it.
+    //
+    // NOTE (known, node-guarded): build does NOT durably reserve its inputs — only
+    // broadcast records them to pending_sends.json. So building two sends without
+    // broadcasting the first can prove two bundles over the same note. This cannot
+    // lose funds: the shielded nullifier is unique, so the node accepts at most one
+    // and refuses the other as a nullifier conflict (a clean "send failed", never a
+    // double spend). The common build→review→broadcast flow is unaffected.
+    return _sendLock.synchronized(() async {
+      Map<String, dynamic>? built;
+      await _scanToBalance(
+        address: account.address,
+        cred: root,
+        isFvk: false,
+        preFinishOp: (toWorker, next) async {
+          // Re-park any still-in-flight sends FIRST so selection can't re-pick a
+          // note an unconfirmed send already spent.
+          final pending = await _loadPendingSends();
+          toWorker.send(['reapply_pending', jsonEncode(pending)]);
+          await _expectOp(next, 'op_ok');
+          // Tip tree size + DAA → a matured anchor behind the reorg margin.
+          toWorker.send(const ['tip_info']);
+          final tipMsg = await _expectOp(next, 'op_tip');
+          final treeSize = tipMsg[1] as int;
+          final tipDaa = tipMsg[2] as int;
+          if (tipDaa <= 0) {
+            throw StateError('the wallet has no confirmed chain position yet; try again after it syncs');
+          }
+          final matured = treeSize > _reorgMargin ? treeSize - _reorgMargin : 0;
+          final reqJson = jsonEncode({
+            'payees': [
+              {'to': req.to, 'amount': amount, 'memo': req.memo ?? ''}
+            ],
+            'matured_leaves': matured,
+            // Self-anchor: the engine uses its own matured root (no manifest root
+            // to fetch); the node is the final authority. anchor_root_hex omitted.
+          });
+          toWorker.send(['build_send', root, reqJson]);
+          final r = await _expectOp(next, 'op_json');
+          final out = jsonDecode(r[1] as String) as Map<String, dynamic>;
+          if (out['error'] != null) {
+            throw StateError('could not build the payment: ${out['error']}');
+          }
+          out['submittedDaa'] = tipDaa;
+          built = out;
+        },
+      );
+      final b = built;
+      if (b == null) throw StateError('the send could not be built');
+      final feeSompi = (b['fee'] as num).toInt();
+      return BuiltTx(
+        chain: id,
+        raw: b['bundle_hex'] as String,
+        txid: b['txid'] as String,
+        fee: feeSompi.toString(),
+        summary: req,
+        extra: {
+          'positions': (b['positions'] as List).cast<int>(),
+          'outflow': (b['outflow'] as num).toInt(),
+          'submittedDaa': (b['submittedDaa'] as num).toInt(),
+          'address': account.address,
+        },
+      );
+    });
   }
 
   @override
   Future<BroadcastResult> broadcast(BuiltTx tx) async {
-    throw StateError('ZKas broadcast is not enabled yet');
+    final root = _root?.seed;
+    if (root == null) throw StateError('Unlock the wallet to broadcast');
+    final extra = tx.extra ?? const {};
+    final positions = (extra['positions'] as List?)?.cast<int>() ?? const <int>[];
+    final outflow = (extra['outflow'] as num?)?.toInt() ?? 0;
+    final submittedDaa = (extra['submittedDaa'] as num?)?.toInt() ?? 0;
+    final address = extra['address'] as String? ?? '';
+    if (positions.isEmpty || submittedDaa <= 0) {
+      throw StateError('this transaction is missing its park metadata; rebuild it');
+    }
+
+    return _sendLock.synchronized(() async {
+      // 1) Broadcast the already-proven bundle through the non-custodial relay.
+      final resp = await _http.post(
+        Uri.parse('$submitRelayBase/api/shielded/submit'),
+        headers: const {'content-type': 'application/json'},
+        body: jsonEncode({'bundle_hex': tx.raw}),
+      );
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        String why = 'HTTP ${resp.statusCode}';
+        try {
+          final j = jsonDecode(resp.body);
+          if (j is Map && j['error'] != null) why = '${j['error']}';
+        } catch (_) {}
+        throw StateError('broadcast failed: $why');
+      }
+      // The txid is the DETERMINISTIC, bundle-derived id the engine computed
+      // (payment_tx(bundle).id()); it is what the network knows the tx by. NEVER
+      // trust the relay's echoed value for local fund-safety state — a buggy or
+      // hostile relay could otherwise corrupt park tracking (park under a wrong id,
+      // or an unparkable one). The relay is untrusted; its reply only confirms the
+      // broadcast was accepted/queued.
+      final txid = tx.txid;
+
+      // 2) Record the in-flight send to durable storage BEFORE parking, so a crash
+      //    between here and the park still lets a later re-apply + reclaim find it.
+      await _addPendingSend({
+        'txid': txid,
+        'positions': positions,
+        'submittedDaa': submittedDaa,
+        'outflow': outflow,
+      });
+
+      // 3) Park the spent notes on the scanner + persist (so they can't be
+      //    re-selected). A fresh scan-to-tip, then mark_spent on the live handle.
+      try {
+        await _scanToBalance(
+          address: address,
+          cred: root,
+          isFvk: false,
+          preFinishOp: (toWorker, next) async {
+            final pending = await _loadPendingSends();
+            toWorker.send(['reapply_pending', jsonEncode(pending)]);
+            await _expectOp(next, 'op_ok');
+            toWorker.send(['mark_spent', positions, txid, submittedDaa, outflow]);
+            await _expectOp(next, 'op_int');
+          },
+        );
+      } catch (_) {
+        // The broadcast succeeded and the pending record is saved; parking will be
+        // re-applied on the next scan. Never fail a sent payment on a park hiccup.
+      }
+      // Balance changed — the memo is stale.
+      _memoSompi = null;
+      return BroadcastResult(txid, true);
+    });
+  }
+
+  /// Reclaim the notes of any in-flight send that never landed, returning them to
+  /// spendable. Safe to call opportunistically (e.g. after a balance sync) when
+  /// the wallet is caught up to tip. No-op without the shielded-send engine or a
+  /// spending key. Prunes reclaimed sends from durable storage.
+  Future<void> runReclaimPass(String address) async {
+    if (!_ffi.hasShieldedSend) return;
+    final root = _root?.seed;
+    if (root == null) return;
+    final pending = await _loadPendingSends();
+    if (pending.isEmpty) return;
+    await _sendLock.synchronized(() async {
+      List<String> reclaimedTxids = const [];
+      try {
+        await _scanToBalance(
+          address: address,
+          cred: root,
+          isFvk: false,
+          preFinishOp: (toWorker, next) async {
+            final pend = await _loadPendingSends();
+            toWorker.send(['reapply_pending', jsonEncode(pend)]);
+            await _expectOp(next, 'op_ok');
+            toWorker.send(const ['tip_info']);
+            final tip = await _expectOp(next, 'op_tip');
+            final tipDaa = tip[2] as int;
+            if (tipDaa <= 0) return;
+            // stillInMempool is empty: reclaim is fund-safe regardless (a late-
+            // mining spend is re-removed on the next scan), so we don't need a
+            // per-tx node mempool probe — the generous max-age already clears
+            // anything still live. See _reclaimMaxAgeDaa.
+            toWorker.send(['reclaim_pass', tipDaa, _reclaimMaxAgeDaa, const <String>[]]);
+            final r = await _expectOp(next, 'op_json');
+            final list = (jsonDecode(r[1] as String) as List).cast<Map>();
+            reclaimedTxids = [for (final e in list) e['txid'] as String];
+          },
+        );
+      } catch (_) {
+        return; // best-effort
+      }
+      if (reclaimedTxids.isNotEmpty) {
+        await _removePendingSends(reclaimedTxids.toSet());
+        _memoSompi = null;
+      }
+    });
+  }
+
+  // ---- durable in-flight (parked) send record -------------------------------
+  // Kept SEPARATE from the tree checkpoint: a manifest change discards the
+  // checkpoint and forces a rescan, which would otherwise wipe the parked state
+  // and let a sent-but-unconfirmed note be re-selected (double spend). This file
+  // is re-applied (mark_spent) on every scanner build, so parking survives any
+  // rescan until the send confirms (notes gone → parks nothing) or is reclaimed.
+
+  Future<File?> _pendingFile() async {
+    final dir = await _cacheDirectory();
+    if (dir == null) return null;
+    return File('${dir.path}/pending_sends.json');
+  }
+
+  Future<List<Map<String, dynamic>>> _loadPendingSends() async {
+    try {
+      final f = await _pendingFile();
+      if (f == null || !await f.exists()) return [];
+      final j = jsonDecode(await f.readAsString());
+      return j is List ? j.cast<Map<String, dynamic>>() : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _savePendingSends(List<Map<String, dynamic>> list) async {
+    final f = await _pendingFile();
+    if (f == null) return;
+    // ATOMIC write: this file IS the double-spend guard, so a crash mid-write must
+    // never truncate it to invalid JSON (which reapply_pending would read as [] →
+    // park nothing → a sent note re-selectable). Write a temp, fsync, then rename
+    // over the target (rename is atomic on the same filesystem).
+    final tmp = File('${f.path}.tmp');
+    await tmp.writeAsString(jsonEncode(list), flush: true);
+    await tmp.rename(f.path);
+  }
+
+  Future<void> _addPendingSend(Map<String, dynamic> rec) async {
+    final list = await _loadPendingSends();
+    if (list.any((e) => e['txid'] == rec['txid'])) return; // idempotent
+    list.add(rec);
+    await _savePendingSends(list);
+  }
+
+  Future<void> _removePendingSends(Set<String> txids) async {
+    final list = await _loadPendingSends();
+    list.removeWhere((e) => txids.contains(e['txid']));
+    await _savePendingSends(list);
+  }
+
+  /// Await the next worker message and assert its tag, surfacing worker errors.
+  Future<List> _expectOp(Future<dynamic> Function() next, String tag) async {
+    final m = await next() as List;
+    if (m.isNotEmpty && m[0] == 'error') throw StateError('${m[1]}');
+    if (m.isEmpty || m[0] != tag) {
+      throw StateError('unexpected worker reply ${m.isEmpty ? '(empty)' : m[0]} (wanted $tag)');
+    }
+    return m;
   }
 
   @override

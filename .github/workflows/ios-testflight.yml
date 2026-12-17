@@ -67,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          gh release download zkas-mobile-engine-v6 --repo "$GITHUB_REPOSITORY" \
+          gh release download zkas-mobile-engine-v8 --repo "$GITHUB_REPOSITORY" \
             --pattern 'ZkasMobile.xcframework.zip' --clobber
           rm -rf ZkasMobile.xcframework
           ditto -x -k ZkasMobile.xcframework.zip .

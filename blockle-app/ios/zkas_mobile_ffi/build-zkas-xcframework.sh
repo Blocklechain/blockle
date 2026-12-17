@@ -17,18 +17,29 @@ export PATH="$PATH:$HOME/.cargo/bin"
 export CARGO_PROFILE_RELEASE_LTO=false
 export CARGO_PROFILE_RELEASE_STRIP=false
 
+# `circuit` turns on the on-device Orchard (Halo 2) proving path — piece A, the
+# shielded SEND. WITHOUT it the dylib ships NONE of the zkas_build_send /
+# zkas_scanner_mark_spent / zkas_scanner_reclaim_* symbols and a shielded send is
+# impossible. aarch64-apple-ios is native std+atomics, so multicore proving
+# compiles there. The feature is passed to BOTH cbindgen (so the header declares
+# the send API) and every cargo build below (so the symbols exist to link).
+ZKAS_FEATURES="circuit"
+
 INSTALL_NAME="@rpath/ZkasMobile.framework/ZkasMobile"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 cd "$RUSTY"
 (cd zkas-mobile-ffi && cbindgen --lang c --quiet -o include/zkas_mobile_ffi.h .)
+# cbindgen 0.29 emits the circuit-gated send/reclaim decls regardless of feature
+# flags, so the single header above already covers them; the dylib below is what
+# must carry the symbols, hence --features on every cargo build.
 
 # Build one ZkasMobile.framework for a given target triple + platform.
 build_framework() {
   local triple="$1" platform="$2" destdir="$3"
-  echo "[zkas] building $triple ($platform)"
-  cargo build -p zkas-mobile-ffi --release --target "$triple"
+  echo "[zkas] building $triple ($platform) [features: $ZKAS_FEATURES]"
+  cargo build -p zkas-mobile-ffi --release --target "$triple" --features "$ZKAS_FEATURES"
   local dylib="$RUSTY/target/$triple/release/libzkas_mobile_ffi.dylib"
 
   local fw="$destdir/ZkasMobile.framework"
