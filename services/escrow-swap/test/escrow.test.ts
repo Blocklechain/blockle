@@ -28,11 +28,15 @@ const swap: MatchedSwap = {
   b: { party: "B", depositChain: "chainb", depositAsset: "ASSETB", depositAmount: "2000000", payoutTo: "b-recv", refundTo: "b-refund" },
 };
 
-test("computePayout: fee + gas pass-through + net", () => {
+test("computePayout: fee + gas pass-through (2 sends: payout + fee sweep) + net", () => {
   const bd = computePayout({ depositedBaseUnits: "1000000", feeBps: 40, gasCostBaseUnits: "1000", gasMarginX: 1.5 });
   assert.equal(bd.fee.toString(), "4000"); // 0.40%
-  assert.equal(bd.gas.toString(), "1500"); // ceil(1000 * 1.5)
-  assert.equal(bd.net.toString(), "994500");
+  assert.equal(bd.gas.toString(), "3000"); // 2 × ceil(1000 * 1.5)
+  assert.equal(bd.net.toString(), "993000");
+  // A refund is a single send, no fee sweep.
+  const one = computePayout({ depositedBaseUnits: "1000000", feeBps: 40, gasCostBaseUnits: "1000", gasMarginX: 1.5, numSends: 1 });
+  assert.equal(one.gas.toString(), "1500");
+  assert.equal(one.net.toString(), "994500");
 });
 
 test("computePayout: refuses a deposit that can't cover fee+gas", () => {
@@ -49,19 +53,22 @@ test("settle: both deposits confirmed → each party paid the other's deposit mi
   ops.setDeposit("relayer:chainb:s1:1", 1, "2000000");
   await e.tick();
 
-  // Side A (idx0) receives B's 2,000,000 ASSETB on chainb: 2_000_000 − 8000 − 1500.
-  // Side B (idx1) receives A's 1,000,000 ASSETA on chaina: 1_000_000 − 4000 − 1500.
+  // Side A (idx0) receives B's 2,000,000 ASSETB on chainb: 2_000_000 − 8000 − 3000.
+  // Side B (idx1) receives A's 1,000,000 ASSETA on chaina: 1_000_000 − 4000 − 3000.
   const toA = ops.sends.find((s) => s.to === "a-recv")!;
   const toB = ops.sends.find((s) => s.to === "b-recv")!;
   assert.equal(toA.chain, "chainb");
-  assert.equal(toA.amountBaseUnits, "1990500");
+  assert.equal(toA.amountBaseUnits, "1989000");
   assert.equal(toB.chain, "chaina");
-  assert.equal(toB.amountBaseUnits, "994500");
+  assert.equal(toB.amountBaseUnits, "993000");
   const st = e.status("s1");
   assert.equal(st.swap.state, "done");
-  // Fee recorded in the ledger (the profit).
-  const feeA = st.ledger.find((l: any) => l.to_addr === "a-recv").fee;
-  assert.equal(feeA, "8000");
+  // The fee is SWEPT to the treasury (never held by the hot wallet).
+  const feeToB = ops.sends.find((s) => s.to === "t-b"); // B's deposit asset fee, chainb
+  const feeToA = ops.sends.find((s) => s.to === "t-a"); // A's deposit asset fee, chaina
+  assert.equal(feeToB!.amountBaseUnits, "8000");
+  assert.equal(feeToA!.amountBaseUnits, "4000");
+  assert.equal(ops.sends.length, 4); // 2 payouts + 2 fee sweeps
 });
 
 test("idempotent: ticking again never double-pays", async () => {
@@ -74,7 +81,7 @@ test("idempotent: ticking again never double-pays", async () => {
   await e.tick();
   await e.tick();
   await e.tick();
-  assert.equal(ops.sends.length, 2, "exactly two payouts, ever");
+  assert.equal(ops.sends.length, 4, "2 payouts + 2 fee sweeps, ever (no double-send)");
 });
 
 test("daily cap: a payout over the cap is held, not sent", async () => {
