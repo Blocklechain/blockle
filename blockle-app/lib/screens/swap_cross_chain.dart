@@ -73,7 +73,15 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
                 const Text('To', style: BkType.labelSm),
                 _chainDropdown(chains, _to, (v) => setState(() => _to = v)),
                 BkSpace.gapMd,
-                BkField(label: 'Amount', controller: _amount, keyboardType: TextInputType.number),
+                BkField(
+                  label: 'Amount',
+                  controller: _amount,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  // Rebuild as the user types so "Get quote" enables/disables live
+                  // (nothing else listens to this field — without it the button
+                  // stays greyed out until another rebuild).
+                  onChanged: (_) => setState(() {}),
+                ),
               ],
             ),
           ),
@@ -99,6 +107,10 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
                 ? null
                 : () => _getQuote(context, mc),
           ),
+          if (!swap.requesting && !_canQuote(mc)) ...[
+            BkSpace.gapSm,
+            Text(_quoteBlockReason(mc), style: BkType.caption),
+          ],
           if (swap.requestError != null) ...[
             BkSpace.gapMd,
             BkNotice(
@@ -156,6 +168,16 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     if (_from == null || _to == null || _from == _to) return false;
     final a = _amount.text.trim();
     return a.isNotEmpty && (double.tryParse(a) ?? 0) > 0;
+  }
+
+  /// Why "Get quote" is disabled, in plain language, so a greyed-out button never
+  /// looks broken.
+  String _quoteBlockReason(MultichainController mc) {
+    if (_from == null || _to == null) return 'Pick the two chains to swap between.';
+    if (_from == _to) return 'Choose two different chains.';
+    final a = _amount.text.trim();
+    if (a.isEmpty || (double.tryParse(a) ?? 0) <= 0) return 'Enter an amount to get a quote.';
+    return '';
   }
 
   Future<void> _getQuote(BuildContext context, MultichainController mc) async {
