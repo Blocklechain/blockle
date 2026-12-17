@@ -571,6 +571,7 @@ class ChainRegistry {
     // balance from the public Kaspa REST indexer. Send lands in a later phase.
     adapters['kaspa'] = KaspaAdapter(
       httpGet: getFor(ep['kaspa']?.api ?? 'https://api.kaspa.org'),
+      httpPost: postFor(ep['kaspa']?.api ?? 'https://api.kaspa.org'),
     );
     // The Blockle-listed small PoW coins. Same adapter, same dialect — the
     // only thing that differs per coin is the base URL and the chain params

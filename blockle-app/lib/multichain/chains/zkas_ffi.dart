@@ -22,6 +22,9 @@ typedef _AddrFromSeedC = Pointer<Utf8> Function(Pointer<Uint8>, IntPtr);
 typedef _AddrFromSeedDart = Pointer<Utf8> Function(Pointer<Uint8>, int);
 typedef _StringFreeC = Void Function(Pointer<Utf8>);
 typedef _StringFreeDart = void Function(Pointer<Utf8>);
+// KAS transparent send: (root, root_len, request_json) -> submit JSON (or null).
+typedef _KaspaSendC = Pointer<Utf8> Function(Pointer<Uint8>, IntPtr, Pointer<Utf8>);
+typedef _KaspaSendDart = Pointer<Utf8> Function(Pointer<Uint8>, int, Pointer<Utf8>);
 
 // On-device shielded balance scanner (opaque handle). The viewing key is
 // derived natively from the root seed — it never enters Dart and never leaves
@@ -102,6 +105,10 @@ class ZkasFfi {
                 'zkas_kaspa_address_from_root_seed'),
         _stringFree =
             lib.lookupFunction<_StringFreeC, _StringFreeDart>('zkas_string_free'),
+        // OPTIONAL: KAS transparent send (absent on engine builds before it).
+        _kaspaBuildSignedTx = lib.providesSymbol('zkas_kaspa_build_signed_tx')
+            ? lib.lookupFunction<_KaspaSendC, _KaspaSendDart>('zkas_kaspa_build_signed_tx')
+            : null,
         _scannerNewFromRoot =
             lib.lookupFunction<_ScannerNewC, _ScannerNewDart>(
                 'zkas_scanner_new_from_root'),
@@ -157,6 +164,7 @@ class ZkasFfi {
   final _AddrFromSeedDart _addressFromRootSeed;
   final _AddrFromSeedDart _kaspaAddressFromRootSeed;
   final _StringFreeDart _stringFree;
+  final _KaspaSendDart? _kaspaBuildSignedTx;
   final _ScannerNewDart _scannerNewFromRoot;
   final _IngestSegmentDart _scannerIngestSegment;
   final _ScannerBalanceDart _scannerBalance;
@@ -233,6 +241,33 @@ class ZkasFfi {
       throw ArgumentError('Kaspa root seed must not be empty');
     }
     return _derive(_kaspaAddressFromRootSeed, rootSeed);
+  }
+
+  /// Whether the linked engine exports the KAS transparent send.
+  bool get hasKaspaSend => _kaspaBuildSignedTx != null;
+
+  /// Build + sign a transparent KAS transaction on-device. [requestJson] is
+  /// `{"recipient","amount","fee","utxos":[{txid,index,amount,daa,isCoinbase}]}`.
+  /// Returns the submit-ready RpcTransaction JSON, or null on any failure
+  /// (unsupported engine build, bad request, insufficient funds, bad recipient).
+  String? kaspaBuildSignedTx(Uint8List rootSeed, String requestJson) {
+    final fn = _kaspaBuildSignedTx;
+    if (fn == null || rootSeed.isEmpty) return null;
+    final buf = malloc<Uint8>(rootSeed.length);
+    final req = requestJson.toNativeUtf8();
+    try {
+      buf.asTypedList(rootSeed.length).setAll(0, rootSeed);
+      final out = fn(buf, rootSeed.length, req);
+      if (out == nullptr) return null;
+      try {
+        return out.toDartString();
+      } finally {
+        _stringFree(out);
+      }
+    } finally {
+      malloc.free(buf);
+      malloc.free(req);
+    }
   }
 
   String _derive(_AddrFromSeedDart fn, Uint8List input) {
