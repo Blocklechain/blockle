@@ -42,7 +42,12 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => _reloadBook());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // Learn which chains the relayer can actually settle on, so the pair
+      // pickers only offer fundable chains (the rest are fail-closed server-side).
+      context.read<SwapController>().loadLiveChains();
+      _reloadBook();
+    });
   }
 
   @override
@@ -66,9 +71,18 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
   Widget build(BuildContext context) {
     final mc = context.watch<MultichainController>();
     final swap = context.watch<SwapController>();
-    final chains = mc.ready ? mc.displayChains() : const <String>[];
+    // Only offer chains the relayer can settle on (both legs need a live signer).
+    // Until GET /chains has loaded, liveChains is empty → show all (don't block).
+    final allChains = mc.ready ? mc.displayChains() : const <String>[];
+    final chains = swap.liveChains.isEmpty
+        ? allChains
+        : allChains.where((c) => swap.liveChains.contains(c)).toList();
+    // Drop a previously-chosen chain that isn't fundable (e.g. default picked
+    // before the live set loaded), so the dropdown value is always valid.
+    if (_from != null && chains.isNotEmpty && !chains.contains(_from)) _from = null;
+    if (_to != null && chains.isNotEmpty && !chains.contains(_to)) _to = null;
     _from ??= chains.isNotEmpty ? chains.first : null;
-    _to ??= chains.length > 1 ? chains[1] : null;
+    _to ??= chains.length > 1 ? chains.firstWhere((c) => c != _from, orElse: () => chains.first) : null;
     final fromA = _from == null ? null : mc.registry.adapters[_from!]?.native;
     final toA = _to == null ? null : mc.registry.adapters[_to!]?.native;
 
@@ -101,6 +115,14 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
                       _to = v;
                       _reloadBook();
                     })),
+                if (swap.liveChains.isNotEmpty) ...[
+                  BkSpace.gapSm,
+                  Text(
+                    'Showing the ${swap.liveChains.length} chains the relayer can '
+                    'settle right now. More are being added.',
+                    style: BkType.caption,
+                  ),
+                ],
               ],
             ),
           ),
