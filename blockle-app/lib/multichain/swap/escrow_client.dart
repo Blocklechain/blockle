@@ -403,6 +403,17 @@ class EscrowClient {
     return list.map((e) => OrderBookEntry.fromJson((e as Map).cast<String, dynamic>())).toList();
   }
 
+  /// The chains the relayer can actually settle on right now (both legs of a swap
+  /// need a live signer). The app offers ONLY these as swap pairs — anything else
+  /// is fail-closed server-side (no deposit address is issued), so showing it
+  /// would be a dead end / a bad address. Empty list on error → the UI falls back
+  /// to showing all chains rather than blocking swaps entirely.
+  Future<List<String>> chains() async {
+    final j = await _json(HttpReq('GET', _u('/chains'), headers: _headers()));
+    final list = (j is Map) ? (j['chains'] as List? ?? const []) : const [];
+    return list.map((e) => '$e').toList();
+  }
+
   Future<Map<String, dynamic>?> orderStatus(String orderId) async {
     final j = await _json(HttpReq('GET', _u('/orders/${Uri.encodeComponent(orderId)}'), headers: _headers()));
     return j == null ? null : (j as Map).cast<String, dynamic>();

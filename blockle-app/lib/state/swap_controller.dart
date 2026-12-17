@@ -206,6 +206,30 @@ class SwapController extends ChangeNotifier {
   OrderDeposit? postedOrder;
   FillDeposit? openedFill;
 
+  /// Chains the relayer can actually settle on right now (from GET /chains).
+  /// Empty until loaded or on error — the UI treats empty as "don't filter yet"
+  /// so a transient failure never blocks swapping, but once loaded the swap page
+  /// offers ONLY these chains (the rest are fail-closed server-side and would be
+  /// a dead end / bad address).
+  Set<String> liveChains = const {};
+  bool liveChainsLoaded = false;
+
+  /// Load the relayer's live chain set (best-effort; cached after first success).
+  Future<void> loadLiveChains({bool force = false}) async {
+    if (liveChainsLoaded && !force) return;
+    await init();
+    try {
+      final c = await _escrow!.chains();
+      if (c.isNotEmpty) {
+        liveChains = c.toSet();
+        liveChainsLoaded = true;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Leave liveChains empty → UI falls back to showing all chains.
+    }
+  }
+
   /// Load the orders a user swapping [fromChain]/[fromAsset] → [toChain]/[toAsset]
   /// can take (orders that give the to-asset and want the from-asset).
   Future<void> loadBookFor(String fromChain, String fromAsset, String toChain, String toAsset) async {
