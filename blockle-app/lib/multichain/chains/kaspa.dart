@@ -107,12 +107,23 @@ class KaspaAdapter implements ChainAdapter, TxHistorySource {
     if (get == null) return const [];
     try {
       // Public Kaspa REST: newest-first transactions touching the address.
-      final body = await get(
-          '/addresses/$address/full-transactions?limit=25&resolve_previous_outpoints=light');
-      final list = jsonDecode(body);
-      if (list is! List) return const [];
+      // PAGINATE — a single limit=25 call silently dropped older transactions
+      // (reported as "missing transactions"). Walk pages via offset up to a bound
+      // so a busy address shows its full recent history, not just the last 25.
+      const pageSize = 100;
+      const maxTotal = 1000;
+      final list = <dynamic>[];
+      for (var offset = 0; offset < maxTotal; offset += pageSize) {
+        final body = await get(
+            '/addresses/$address/full-transactions?limit=$pageSize&offset=$offset&resolve_previous_outpoints=light');
+        final page = jsonDecode(body);
+        if (page is! List || page.isEmpty) break;
+        list.addAll(page);
+        if (page.length < pageSize) break; // last page
+      }
+      if (list.isEmpty) return const [];
       final rows = <Map<String, dynamic>>[];
-      for (final tx in list.take(25)) {
+      for (final tx in list) {
         if (tx is! Map) continue;
         final txid = '${tx['transaction_id'] ?? tx['txid'] ?? ''}';
         if (txid.isEmpty) continue;
