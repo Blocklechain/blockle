@@ -40,12 +40,18 @@ class HtlcLockRequest {
     required this.amount,
     required this.refundAddress,
     this.contractAddress,
+    this.receiverPubKeyHex,
   });
 
   /// For contract-based chains (EVM, Solana program, BLOCK), the deployed HTLC
   /// contract/program address for this chain+network, supplied by the relay.
   /// Null for UTXO/Kaspa, where the lock is a per-swap script address.
   final String? contractAddress;
+
+  /// For Bitcoin-Script HTLC legs (UTXO/Kaspa), the counterparty's COMPRESSED
+  /// secp256k1 public key (hex) — the script's OP_CHECKSIG needs the receiver's
+  /// pubkey, which an address (a hash) can't supply. The relay exchanges these.
+  final String? receiverPubKeyHex;
 
   /// 32-byte H = hash(preimage). sha256 for SHA-256 chains, blake2b-256 for BLOCK.
   final Uint8List hashlock;

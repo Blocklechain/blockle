@@ -34,6 +34,7 @@ import 'blockshot_screen.dart';
 import 'send.dart';
 import 'receive.dart';
 import 'moonpay_swap.dart';
+import 'swap_cross_chain.dart';
 import 'queue.dart';
 import 'wallet/wallet_widgets.dart';
 
@@ -356,6 +357,13 @@ class _WalletTabState extends State<WalletTab> {
             onTap: () => Navigator.push(context,
                     MaterialPageRoute<void>(builder: (_) => const MoonPaySwapScreen()))
                 .then((_) => _refresh()),
+          ),
+          BkTile(
+            icon: Icons.sync_alt_rounded,
+            title: 'Cross-chain swap',
+            subtitle: 'Atomic swaps between chains (preview)',
+            onTap: () => Navigator.push(context,
+                MaterialPageRoute<void>(builder: (_) => const SwapCrossChainScreen())),
           ),
           BkTile(
             icon: Icons.add_card_rounded,
