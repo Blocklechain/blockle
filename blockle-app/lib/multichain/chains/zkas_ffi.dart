@@ -119,9 +119,15 @@ class ZkasFfi {
         _scannerCheckpoint =
             lib.lookupFunction<_ScannerCheckpointC, _ScannerCheckpointDart>(
                 'zkas_scanner_checkpoint'),
-        _scannerHistory =
-            lib.lookupFunction<_ScannerCheckpointC, _ScannerCheckpointDart>(
-                'zkas_scanner_history'),
+        // OPTIONAL: on-device history is a non-critical add-on. If the linked
+        // engine build doesn't export it, bind null rather than throwing from the
+        // constructor — otherwise a missing history symbol would break the ENTIRE
+        // adapter (address derivation included) and make ZKas AND Kaspa read as
+        // "not available". Degrade to "no history", never to "no wallet".
+        _scannerHistory = lib.providesSymbol('zkas_scanner_history')
+            ? lib.lookupFunction<_ScannerCheckpointC, _ScannerCheckpointDart>(
+                'zkas_scanner_history')
+            : null,
         _bytesFree =
             lib.lookupFunction<_BytesFreeC, _BytesFreeDart>('zkas_bytes_free'),
         _scannerTreeSize =
@@ -157,7 +163,7 @@ class ZkasFfi {
   final _ScannerFreeDart _scannerFree;
   final _ScannerFromCpDart _scannerFromCheckpoint;
   final _ScannerCheckpointDart _scannerCheckpoint;
-  final _ScannerCheckpointDart _scannerHistory;
+  final _ScannerCheckpointDart? _scannerHistory;
   final _BytesFreeDart _bytesFree;
   final _ScannerTreeSizeDart _scannerTreeSize;
   final _ScannerFrontierLeafDart _scannerFrontierLeaf;
@@ -167,6 +173,10 @@ class ZkasFfi {
   final _ScannerFromFrontierDart _scannerFromRootFrontier;
   final _ScannerFromFrontierDart _scannerFromFvkFrontier;
   final _SegAnchorDart _segAnchor;
+
+  /// Whether the linked engine exports on-device history (zkas_scanner_history).
+  /// False on an engine build that predates it — history degrades to empty.
+  bool get hasHistory => _scannerHistory != null;
 
   static ZkasFfi? _instance;
 
@@ -353,9 +363,11 @@ class ZkasFfi {
   /// / `Scanner::history_blob`). Returns the raw bytes (u32 count + fixed 65-byte
   /// records); an empty/`[0,0,0,0]` result just means no history this session.
   Uint8List scannerHistory(Pointer<Void> handle) {
+    final fn = _scannerHistory;
+    if (fn == null) return Uint8List(0); // engine build without history support
     final lenOut = malloc<IntPtr>();
     try {
-      final ptr = _scannerHistory(handle, lenOut);
+      final ptr = fn(handle, lenOut);
       if (ptr == nullptr) return Uint8List(0);
       final len = lenOut.value;
       try {
