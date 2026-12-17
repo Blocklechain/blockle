@@ -25,23 +25,26 @@ These were chosen explicitly by the operator and drive the design:
 
 ---
 
-## 2. Two swap models
+## 2. Swap model — RELAYER (escrow) WALLETS, NO SMART CONTRACTS
 
-The suite ships **both** and picks the best available per swap. Prefer trustless; fall back to
-escrow only when a leg's chain can't do a native HTLC.
+> **OPERATOR CONSTRAINT (set 2026-12-16, repeated): no smart contracts — use relayer
+> (escrow) wallets.** The swap mechanism must NOT depend on deploying or using on-chain HTLC
+> contracts/scripts. This is the single model the suite ships. Upside: it removes every
+> contract-deployment blocker — the relayer only needs funded hot wallets + the escrow service,
+> and works on every chain via plain `buildSend`. Trade-off: custodial during the swap window
+> (already accepted for the Blockle venue), disclosed in the UI.
 
-### 2a. HTLC (trustless, non-custodial) — PREFERRED when both legs support it
+### 2a. (Dormant — NOT the model) HTLC / trustless
 
-Reuses the existing machinery in `exchange/contracts` + `exchange/server`:
-one 32-byte preimage `s`, hashlock `H = hash(s)`, paired timelocks `T2 < T1`, 0.1% fee taken
-on-chain at claim. Already implemented for **EVM, Solana, BLOCK, BTC, Sui**. Both legs must share
-the same hash: EVM/Solana/BTC/Sui = SHA-256 (mutually compatible); BLOCK = BLAKE2b
-(BLOCK⇄BLOCK only until §Phase 5). No relay custody — the relay only coordinates the handshake.
+HTLC builders for EVM (`HTLC.sol`) and the UTXO family (P2WSH/P2SH scripts) are implemented and
+golden-tested in the app, but they are **dormant** under the no-smart-contracts constraint — they
+are NOT the shipped route and no contracts are deployed. Kept only as a possible future trustless
+upgrade if the operator ever reverses the constraint. Everything below is the actual model.
 
-### 2b. Relay-escrow (custodial, UNIVERSAL) — fallback for every other chain
+### 2b. Relayer-escrow (the model) — custodial, UNIVERSAL
 
-Works on **any chain with a working `buildSend`** (i.e. all wallet chains except Kaspa & ZKas,
-whose send is disabled today). The relay operates a per-chain hot wallet ("relay wallet").
+Works on **any chain with a working `buildSend`** (every wallet chain except Kaspa & ZKas, whose
+send is disabled today). The relayer operates a per-chain hot wallet ("relayer wallet").
 
 Flow (swap of A↔B between maker M and taker T):
 1. M and T match on the order book (price-time priority).

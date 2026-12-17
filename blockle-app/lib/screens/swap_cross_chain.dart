@@ -8,8 +8,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../multichain/chains/chain_adapter.dart' show ChainAdapter;
-import '../multichain/swap/htlc.dart' show HtlcCapable;
 import '../multichain/swap/swap_models.dart';
 import '../state/multichain_controller.dart';
 import '../state/swap_controller.dart';
@@ -44,12 +42,6 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     super.dispose();
   }
 
-  bool _isHtlc(MultichainController mc, String? chain) {
-    if (chain == null) return false;
-    final ChainAdapter? a = mc.registry.adapters[chain];
-    return a is HtlcCapable;
-  }
-
   @override
   Widget build(BuildContext context) {
     final mc = context.watch<MultichainController>();
@@ -59,12 +51,9 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     _to ??= chains.length > 1 ? chains[1] : null;
 
     // Trust model for the selected route: trustless when BOTH legs do HTLC.
-    final bothHtlc = _isHtlc(mc, _from) && _isHtlc(mc, _to);
-    final trustless = bothHtlc;
-
     return BkScaffold(
       title: 'Cross-chain swap',
-      subtitle: 'Swap between chains, non-custodially where possible.',
+      subtitle: 'Swap between chains through a Blockle relayer.',
       child: ListView(
         padding: const EdgeInsets.all(BkSpace.lg),
         children: [
@@ -73,9 +62,9 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
               tone: BkTone.info,
               icon: Icons.hourglass_empty_rounded,
               message:
-                  'Cross-chain atomic swaps are in PREVIEW. The non-custodial relay '
-                  'is not live yet, so swaps can’t run — this screen can’t move funds. '
-                  'It lights up automatically once the relay + contracts are deployed.',
+                  'Cross-chain swaps are in PREVIEW. The Blockle relayer isn’t live '
+                  'yet, so swaps can’t run — this screen can’t move funds. It lights '
+                  'up automatically once the relayer wallets are funded and online.',
             ),
           BkSpace.gapLg,
 
@@ -98,15 +87,15 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
           ),
           BkSpace.gapMd,
 
-          // ---- trust badge ----
-          BkNotice(
-            tone: trustless ? BkTone.good : BkTone.warn,
-            icon: trustless ? Icons.lock_outline_rounded : Icons.account_balance_wallet_outlined,
-            message: trustless
-                ? 'Trustless (atomic HTLC): neither side can take your funds — the '
-                    'swap either completes or you reclaim your coins after the timeout.'
-                : 'Escrow route: a Blockle-run service holds the funds between the two '
-                    'deposits and pays both out. This leg is CUSTODIAL for the swap window.',
+          // ---- trust badge (relayer/escrow model — custodial during the swap) ----
+          const BkNotice(
+            tone: BkTone.warn,
+            icon: Icons.account_balance_wallet_outlined,
+            message:
+                'Relayer swap: a Blockle-run relayer wallet holds the funds between '
+                'the two deposits and pays both out, refunding you if the other side '
+                'doesn’t show. It is CUSTODIAL for the swap window — your funds are '
+                'with the relayer until it completes.',
           ),
           BkSpace.gapLg,
 
