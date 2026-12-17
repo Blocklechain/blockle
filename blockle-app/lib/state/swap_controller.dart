@@ -12,6 +12,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../multichain/chains/chain_adapter.dart' show SendRequest;
 import '../multichain/swap/escrow_client.dart';
 import '../multichain/swap/relay_client.dart';
 import '../multichain/swap/swap_models.dart';
@@ -311,7 +312,57 @@ class SwapController extends ChangeNotifier {
     postedOrder = null;
     openedFill = null;
     requestError = null;
+    depositTxid = null;
+    depositError = null;
     notifyListeners();
+  }
+
+  // ---- send the deposit THROUGH the app + report its txid -----------------
+  // Lets plain-RPC chains (EVM) settle without an indexer: the app broadcasts the
+  // deposit, captures the txid, and reports it so the service can verify by txid.
+  bool depositSending = false;
+  String? depositTxid; // set once the deposit is broadcast (disables re-send)
+  String? depositError;
+
+  /// Build + broadcast the EXACT deposit to [toAddress] on [chain] (native coin,
+  /// never sendMax — a drained send would underpay and never confirm), then
+  /// report the txid for the order (isOrder) or fill. Returns the txid, or null
+  /// on error (→ [depositError]).
+  Future<String?> sendDepositAndReport({
+    required String chain,
+    required String amountBaseUnits,
+    required String toAddress,
+    required bool isOrder,
+    required String id,
+  }) async {
+    if (depositTxid != null) return depositTxid; // already sent — never twice
+    await init();
+    depositSending = true;
+    depositError = null;
+    notifyListeners();
+    try {
+      final acct = await _mc.accounts.accountFor(chain);
+      final adapter = _mc.registry.get(chain);
+      final built = await adapter.buildSend(
+        acct,
+        SendRequest(to: toAddress, amount: amountBaseUnits, sendMax: false),
+      );
+      final res = await adapter.broadcast(built);
+      depositTxid = res.txid;
+      // Best-effort report; the watcher also scans where it can, so a failed
+      // report isn't fatal — but surface it.
+      final ok = isOrder
+          ? await _escrow!.reportOrderDeposit(id, res.txid)
+          : await _escrow!.reportFillDeposit(id, res.txid);
+      if (!ok) depositError = 'Deposit sent, but the service didn’t record it — it may already be tracking it.';
+      return res.txid;
+    } catch (e) {
+      depositError = _friendly(e);
+      return null;
+    } finally {
+      depositSending = false;
+      notifyListeners();
+    }
   }
 
   String _friendly(Object e) {
