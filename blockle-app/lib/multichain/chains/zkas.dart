@@ -1192,28 +1192,27 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
       if (f == null) return;
       final fresh = decodeHistoryBlob(blob);
       if (fresh.isEmpty) return;
-      final store = <String, Map<String, dynamic>>{};
-      if (await f.exists()) {
-        final existing = jsonDecode(await f.readAsString());
-        final byAddr = (existing is Map) ? existing[address] : null;
-        if (byAddr is List) {
-          for (final r in byAddr.cast<Map>()) {
-            store[_histKey(r.cast<String, dynamic>())] = r.cast<String, dynamic>();
-          }
-        }
-      }
-      for (final r in fresh) {
-        store[_histKey(r)] = r;
-      }
-      final merged = store.values.toList()
-        ..sort((a, b) => (b['daa'] as int).compareTo(a['daa'] as int));
-      // Preserve other addresses' history in the same file.
+      // SINGLE read-modify-write. Reading the file twice (once for this address,
+      // once for "all") let a concurrent writer's entries, added between the two
+      // reads, be clobbered when we wrote a stale merged list back — dropping
+      // transactions. Read once, merge fresh into it, write once.
       Map<String, dynamic> all = {};
       if (await f.exists()) {
         final existing = jsonDecode(await f.readAsString());
         if (existing is Map) all = existing.cast<String, dynamic>();
       }
-      all[address] = merged;
+      final store = <String, Map<String, dynamic>>{};
+      final prior = all[address];
+      if (prior is List) {
+        for (final r in prior.cast<Map>()) {
+          store[_histKey(r.cast<String, dynamic>())] = r.cast<String, dynamic>();
+        }
+      }
+      for (final r in fresh) {
+        store[_histKey(r)] = r;
+      }
+      all[address] = store.values.toList()
+        ..sort((a, b) => (b['daa'] as int).compareTo(a['daa'] as int));
       final tmp = File('${f.path}.tmp');
       await tmp.writeAsString(jsonEncode(all));
       await tmp.rename(f.path);
