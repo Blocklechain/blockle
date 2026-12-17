@@ -51,7 +51,7 @@ export function loadConfig(over: Partial<EscrowConfig> = {}): EscrowConfig {
     nonceTtlSec: 300,
     sessionTtlSec: 86400,
     svcSecret: env.ESCROW_SVC_SECRET || "",
-    treasury: parseJson(env.ESCROW_TREASURY) ?? {},
+    treasury: parseJson<Record<string, string>>(env.ESCROW_TREASURY) ?? _loadTreasuryFile(),
     chains: parseJson(env.ESCROW_CHAINS) ?? _defaultChains(),
     mainnetEnabled: env.ESCROW_MAINNET_ENABLED === "true",
     legalReview: { completed: env.ESCROW_LEGAL_REVIEW === "completed", ref: env.ESCROW_LEGAL_REVIEW_REF },
@@ -96,6 +96,23 @@ function _defaultChains(): Record<string, ChainPolicy> {
     block: mk(10, "100000000000", "100000"),
     kaspa: mk(20, "100000000000000", "2000"),
   };
+}
+
+/** Load the committed treasury.json (fee-sweep destinations), dropping the
+ *  `_comment` key. ESCROW_TREASURY_FILE overrides the path; env JSON overrides
+ *  this entirely. Returns {} (→ fail-closed per chain) if unreadable. */
+function _loadTreasuryFile(): Record<string, string> {
+  const fs = require("fs") as typeof import("fs");
+  const path = require("path") as typeof import("path");
+  const file = process.env.ESCROW_TREASURY_FILE || path.resolve(__dirname, "..", "..", "treasury.json");
+  try {
+    const j = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, string>;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(j)) if (!k.startsWith("_") && typeof v === "string") out[k] = v;
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function num(v: string | undefined, d: number): number {
