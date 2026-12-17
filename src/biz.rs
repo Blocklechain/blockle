@@ -251,9 +251,75 @@ fn slugify(name: &str) -> String {
 
 fn clean(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control() && *c != '<' && *c != '>')
+        .filter(|c| !c.is_control() && *c != '<' && *c != '>' && *c != '"' && *c != '\'')
         .take(MAX_FIELD)
         .collect()
+}
+
+/// HTML-escape an operator-supplied string before interpolating it into markup
+/// (text OR attribute context). Registry fields (name/chain/algorithm/stratum/…)
+/// are attacker-controlled through the open `/api/register`, so every place one
+/// is rendered MUST pass through this. `clean()` strips `<>"'` at ingest, but a
+/// stray `"` otherwise breaks out of an attribute such as `href="/chain/{chain}"`,
+/// so escaping at render is the authoritative defence; this closes that even if a
+/// future field skips `clean()` (e.g. a reflected URL path segment).
+fn esc_html(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// A registration stratum must be a connectable PUBLIC endpoint, not an SSRF
+/// probe. Accept `stratum+tcp://host:port` (prefix optional) where the port is
+/// numeric and the host is not empty, not a bare loopback/link-local/metadata
+/// literal, and not obviously non-routable. This is a shape+safety gate, not a
+/// DNS resolve — the monitor's probe is the live check.
+fn valid_registration_stratum(s: &str) -> bool {
+    let body = s.strip_prefix("stratum+tcp://").unwrap_or(s);
+    let Some((host, port)) = body.rsplit_once(':') else { return false };
+    if port.is_empty() || port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+        return false;
+    }
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 100 {
+        return false;
+    }
+    // Reject obvious non-routable / metadata / loopback literals and anything
+    // that is not plausible hostname/IP material.
+    const BLOCKED: &[&str] = &[
+        "localhost", "0.0.0.0", "::", "::1", "[::1]",
+        "127.0.0.1", "127.1", "127.0.0.1.", "2130706433", "0177.0.0.1",
+        "169.254.169.254", "metadata", "metadata.google.internal",
+    ];
+    if BLOCKED.contains(&host.as_str())
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || host.starts_with("0.")
+    {
+        return false;
+    }
+    // 172.16.0.0/12 private range.
+    if let Some(rest) = host.strip_prefix("172.") {
+        if let Some((oct, _)) = rest.split_once('.') {
+            if let Ok(n) = oct.parse::<u8>() {
+                if (16..=31).contains(&n) {
+                    return false;
+                }
+            }
+        }
+    }
+    host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
 }
 
 // ================================================================================================
@@ -1208,6 +1274,9 @@ fn api_register(registry: &Arc<Mutex<Registry>>, body: &Value) -> (&'static str,
     let Some(stratum) = get("stratum").filter(|s| !s.is_empty()) else {
         return jerr("stratum is required");
     };
+    if !valid_registration_stratum(&stratum) {
+        return jerr("stratum must be a public stratum+tcp://host:port endpoint (no loopback, private, or link-local hosts)");
+    }
     let algorithm = get("algorithm").unwrap_or_else(|| "unknown".into());
     let fee = body.get("pool_fee").and_then(|v| v.as_f64()).unwrap_or(0.0);
     if !(0.0..=100.0).contains(&fee) {
@@ -3301,15 +3370,15 @@ fn page_pools(reg: &Registry, query: &str) -> String {
             format!(
                 r#"<tr><td><a href="/pool/{id}">{name}</a></td><td><a href="/chain/{chain}">{chain}</a></td><td>{algo}</td><td class="mono">{hr}</td><td class="mono">{miners}</td><td class="mono">{fee}%</td><td class="mono">{blocks}</td><td>{status}</td><td class="mono">{stratum}</td></tr>"#,
                 id = p.id,
-                name = p.name,
-                chain = p.chain,
-                algo = p.algorithm,
+                name = esc_html(&p.name),
+                chain = esc_html(&p.chain),
+                algo = esc_html(&p.algorithm),
                 hr = fmt_hashrate(p.stats.pool_hashrate),
                 miners = p.stats.miners,
                 fee = p.fee_percent,
                 blocks = p.blocks.len(),
                 status = status_dot(p),
-                stratum = public_stratum(&p.stratum),
+                stratum = esc_html(&public_stratum(&p.stratum)),
             )
         })
         .collect();
@@ -3423,13 +3492,13 @@ fn page_pool(reg: &Registry, p: &PoolRecord) -> String {
 <table><tr><th>Chain</th><th>Height</th><th>Hash</th><th>When</th></tr>{blocks}</table>
 <h2>Proof of Blocks</h2>
 <p><a href="/api/pools/{id}">JSON for this pool →</a></p>"#,
-        name = p.name,
+        name = esc_html(&p.name),
         status = status_dot(p),
-        chain = p.chain,
-        algo = p.algorithm,
+        chain = esc_html(&p.chain),
+        algo = esc_html(&p.algorithm),
         fee = p.fee_percent,
-        version = if p.version.is_empty() { "?" } else { &p.version },
-        stratum = public_stratum(&p.stratum),
+        version = if p.version.is_empty() { "?".to_string() } else { esc_html(&p.version) },
+        stratum = esc_html(&public_stratum(&p.stratum)),
         hb = ago(p.last_heartbeat),
         probe = if p.stratum_reachable { format!("reachable {}", icon("check")) } else { "unreachable".to_string() },
         probe_ago = ago(p.last_probe),
@@ -3446,7 +3515,7 @@ fn page_pool(reg: &Registry, p: &PoolRecord) -> String {
         spark_miners = sparkline_titled(history, |s| s.miners as f64, "Miners", |v| format!("{v:.0}")),
         id = p.id,
     );
-    page_shell(&p.name, body)
+    page_shell(&esc_html(&p.name), body)
 }
 
 fn page_chain(reg: &Registry, name: &str) -> String {
@@ -3455,7 +3524,8 @@ fn page_chain(reg: &Registry, name: &str) -> String {
         .as_array()
         .and_then(|a| a.iter().find(|c| c["chain"] == *name).cloned());
     let Some(info) = info else {
-        return page_shell(name, format!("<h1>{name}</h1><p class='sub'>No Blockle pools mine this chain yet.</p>"));
+        let ename = esc_html(name);
+        return page_shell(&ename, format!("<h1>{ename}</h1><p class='sub'>No Blockle pools mine this chain yet.</p>"));
     };
     let card = |k: &str, v: String| format!(r#"<div class="card"><div class="v">{v}</div><div class="k">{k}</div></div>"#);
     let rows: String = reg
@@ -3466,7 +3536,7 @@ fn page_chain(reg: &Registry, name: &str) -> String {
             format!(
                 r#"<tr><td><a href="/pool/{id}">{pname}</a></td><td class="mono">{hr}</td><td class="mono">{miners}</td><td class="mono">{fee}%</td><td>{status}</td></tr>"#,
                 id = p.id,
-                pname = p.name,
+                pname = esc_html(&p.name),
                 hr = fmt_hashrate(p.stats.pool_hashrate),
                 miners = p.stats.miners,
                 fee = p.fee_percent,
@@ -3481,14 +3551,15 @@ fn page_chain(reg: &Registry, name: &str) -> String {
 <h2>Blockle Pools Mining This Chain</h2>
 <table><tr><th>Pool</th><th>Hashrate*</th><th>Miners*</th><th>Fee</th><th>Status</th></tr>{rows}</table>
 <p class="note">* operator-reported.</p>"#,
-        algo = info["algorithm"].as_str().unwrap_or("?"),
+        name = esc_html(name),
+        algo = esc_html(info["algorithm"].as_str().unwrap_or("?")),
         c1 = card("Blockle pools", info["pools"].to_string()),
         c2 = card("Block height", info["block_height"].to_string()),
         c3 = card("Network hashrate", fmt_hashrate(info["network_hashrate"].as_f64().unwrap_or(0.0))),
         c4 = card("Blockle hashrate", fmt_hashrate(info["total_blockle_hashrate"].as_f64().unwrap_or(0.0))),
         c5 = card("Blockle miners", info["total_blockle_miners"].to_string()),
     );
-    page_shell(name, body)
+    page_shell(&esc_html(name), body)
 }
 
 fn page_algorithms(reg: &Registry) -> String {
@@ -3498,7 +3569,7 @@ fn page_algorithms(reg: &Registry) -> String {
     }
     let rows: String = algos
         .iter()
-        .map(|(a, n)| format!(r#"<tr><td>{a}</td><td class="mono">{n}</td></tr>"#))
+        .map(|(a, n)| format!(r#"<tr><td>{a}</td><td class="mono">{n}</td></tr>"#, a = esc_html(a), n = n))
         .collect();
     let body = format!(
         r#"<h1>Algorithms</h1>
@@ -5066,6 +5137,7 @@ fn page_tokens() -> String {
 (function(){
   function short(h){return h.length>18?h.slice(0,10)+'…'+h.slice(-6):h;}
   function fmt(n,d){n=Number(n);if(!isFinite(n))return '—';return n.toLocaleString(undefined,{maximumFractionDigits:d||0});}
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
   var CUR={'2beadf6b409427aacca1030778671ead6b9cdc5e817f1b6743c6d931c0c7ae7a':{symbol:'USDB',name:'Blockle USD',logo:'/usdb-token.svg'},
            '32a97972001bd895203c4bb5ac4645af02d81263438968ea32e35140f130d00f':{symbol:'WORLD',name:'World',logo:'/world-token.svg'}};
   Promise.all([
@@ -5085,10 +5157,11 @@ fn page_tokens() -> String {
       var sym=cur.symbol||p.symbol||'TOKEN';
       if((p.createdHeight||0)>newest.h){newest={h:p.createdHeight||0,sym:sym};}
       var logo=cur.logo||(m&&m.logo)||'';
-      var img=logo?('<img src="'+logo+'" width="22" height="22" style="border-radius:6px;vertical-align:middle" onerror="this.style.display=&#39;none&#39;">'):'';
-      return '<tr><td>'+img+'</td><td><a href="/token/'+cid+'"><b>'+sym+'</b></a><div class="sub" style="font-size:.8em">'+(cur.name||p.name||'')+'</div></td>'+
+      var safeLogo=/^https?:\/\//i.test(logo)?logo:'';
+      var img=safeLogo?('<img src="'+esc(safeLogo)+'" width="22" height="22" style="border-radius:6px;vertical-align:middle" onerror="this.style.display=&#39;none&#39;">'):'';
+      return '<tr><td>'+img+'</td><td><a href="/token/'+encodeURIComponent(cid)+'"><b>'+esc(sym)+'</b></a><div class="sub" style="font-size:.8em">'+esc(cur.name||p.name||'')+'</div></td>'+
         '<td class="mono">'+(price?price.toPrecision(4):'—')+'</td><td class="mono">'+fmt(liq,2)+'</td>'+
-        '<td class="mono">#'+(p.createdHeight||'—')+'</td><td class="mono"><a href="/token/'+cid+'">'+short(cid)+'</a></td></tr>';
+        '<td class="mono">#'+(p.createdHeight||'—')+'</td><td class="mono"><a href="/token/'+encodeURIComponent(cid)+'">'+esc(short(cid))+'</a></td></tr>';
     });
     document.getElementById('tk-count').textContent=pools.length;
     document.getElementById('tk-liq').textContent=fmt(totalLiq,0)+' BLOCK';
@@ -5186,10 +5259,11 @@ fn page_token(id: &str, info: &Value) -> String {
     let supply_raw = info.get("totalSupply").and_then(|v| v.as_u64()).unwrap_or(0);
     let supply_whole = supply_raw / 10u64.pow(decimals.min(18) as u32);
     let img = match token_logo(id) {
-        Some(u) => format!(
-            r#"<img src="{u}" width="54" height="54" style="border-radius:14px;vertical-align:middle;margin-right:16px" onerror="this.style.display='none'">"#
+        Some(u) if u.starts_with("https://") || u.starts_with("http://") => format!(
+            r#"<img src="{}" width="54" height="54" style="border-radius:14px;vertical-align:middle;margin-right:16px" onerror="this.style.display='none'">"#,
+            esc_html(&u)
         ),
-        None => String::new(),
+        _ => String::new(),
     };
     let card = |k: &str, v: String| {
         format!(r#"<div class="card"><div class="v">{v}</div><div class="k">{k}</div></div>"#)
