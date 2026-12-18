@@ -42,6 +42,24 @@ a "disabled" response as expected, not an error to route around. **Never** build
 a path that bypasses the listing fee, the mandatory BLOCK pair, or a KYC/geo
 hook.
 
+## Private (shielded) BLOCK sends
+
+BLOCK has a native, post-quantum STARK shielded pool in consensus. The SDK can
+*request* a private send: `agent.send(to, amount, fee, { privacy: "shielded" })`
+or `agent.shieldedSend(to, amount, fee)`. `to` must be a shielded address
+(`zblockpk…`, from the recipient's wallet / `blockle zaddress`); validate one
+with `isShieldedAddress` / `parseShieldedAddress`.
+
+Building a *submittable* shielded tx needs the winterfell STARK prover plus the
+spender's note store — that prover is not yet compiled to wasm (Phase-1-remaining
+per `docs/shielded-block.md`). So a shielded send runs through a pluggable
+`ShieldedProver` you install with `agent.setShieldedProver(...)` (it holds the
+note secrets, in **your** process — never a shared service). With no prover,
+`shieldedSend` throws `ShieldedProverUnavailableError` and is **never** silently
+downgraded to a public send (that would leak the amount/recipient). Check
+`agent.canSendShielded()` first. A plain `shield`/`unshield` reveals the value;
+only this hidden-amount path hides it.
+
 ## x402
 
 `agent.x402.resources()` lists the payable resource URLs (`/x402/buy`,

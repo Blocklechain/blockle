@@ -1943,36 +1943,13 @@ use blockle_core::{ShieldedBundle, ShieldedOutput, ShieldedSpend};
 use blockle_zk::{self as zk, BaseElement};
 use storage::NoteRecord;
 
-fn blinding_to_hex(b: BaseElement) -> String {
-    use blockle_zk::StarkField;
-    hex::encode(b.as_int().to_le_bytes())
-}
-
-fn hex_to_blinding(s: &str) -> Result<BaseElement> {
-    let bytes: [u8; 16] = hex::decode(s)?
-        .try_into()
-        .map_err(|_| anyhow!("blinding must be 16 bytes"))?;
-    Ok(BaseElement::new(u128::from_le_bytes(bytes)))
-}
-
-fn hex_to_hash32(s: &str) -> Result<[u8; 32]> {
-    hex::decode(s)?
-        .try_into()
-        .map_err(|_| anyhow!("expected 32 bytes of hex"))
-}
-
-/// Generate fresh note secrets for `value` and return the stored record.
-fn new_note(value: u64) -> NoteRecord {
-    let nullifier = [zk::random_felt(), zk::random_felt()];
-    let blinding = zk::random_felt();
-    let commitment = zk::commitment(nullifier, value, blinding);
-    NoteRecord {
-        commitment: hex::encode(commitment),
-        nullifier: hex::encode(zk::felts_to_bytes(&nullifier)),
-        blinding: blinding_to_hex(blinding),
-        value,
-    }
-}
+// The canonical note machinery now lives in `blockle_node::shielded` so the
+// chain adapter, the SDK (via a prover backend), and the wallets can all reach
+// one source of truth (Phase 1 of docs/shielded-block.md). The CLI just uses it.
+use blockle_node::shielded::{
+    decode_zaddr, encrypt_note_to, hex_to_blinding, hex_to_hash32, new_note, note_opening,
+    try_decrypt_memo,
+};
 
 fn shield(datadir: &Path, params: ChainParams, amount: &str, fee: &str, node: Option<String>) -> Result<()> {
     let kp = load_wallet(datadir)?;
@@ -2110,10 +2087,7 @@ fn unshield(
 // ---------- ML-KEM encrypted delivery ----------
 
 use fips203::ml_kem_768;
-use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
-
-const ZADDR_PREFIX: &str = "zblockpk";
-const MEMO_LEN: usize = ml_kem_768::CT_LEN + 8 + 32; // kem ct || enc(value) || tag
+use fips203::traits::{KeyGen, SerDes};
 
 /// Load (or lazily create and persist) this wallet's ML-KEM keypair.
 fn load_or_create_kem(datadir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -2131,92 +2105,9 @@ fn load_or_create_kem(datadir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((hex::decode(&wf.kem_public_hex)?, kem_secret))
 }
 
-/// Derive deterministic note secrets from a KEM shared secret — both sender
-/// and recipient compute the same (nullifier, blinding).
-fn derive_note_secrets(ss: &[u8; 32]) -> ([BaseElement; 2], BaseElement) {
-    let kdf = |tag: &[u8]| -> BaseElement {
-        let h = blockle_core::hash::blake2b_256_personal(tag, ss);
-        BaseElement::new(u128::from_le_bytes(h[..16].try_into().unwrap()))
-    };
-    ([kdf(b"BlklNtN0"), kdf(b"BlklNtN1")], kdf(b"BlklNtRr"))
-}
-
-fn memo_tag(ss: &[u8; 32], enc_v: &[u8; 8], commitment: &[u8; 32]) -> [u8; 32] {
-    let mut data = Vec::with_capacity(72);
-    data.extend_from_slice(ss);
-    data.extend_from_slice(enc_v);
-    data.extend_from_slice(commitment);
-    blockle_core::hash::blake2b_256_personal(b"BlklNtTG", &data)
-}
-
-/// Encrypt a note to a recipient's KEM key. Returns (memo, note record the
-/// RECIPIENT will derive — the sender keeps no copy).
-fn encrypt_note_to(zaddr_ek: &[u8], value: u64) -> Result<(Vec<u8>, NoteRecord)> {
-    let ek_bytes: [u8; ml_kem_768::EK_LEN] = zaddr_ek
-        .try_into()
-        .map_err(|_| anyhow!("bad shielded address length"))?;
-    let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_bytes)
-        .map_err(|e| anyhow!("bad shielded address: {e}"))?;
-    let (ssk, ct) = ek.try_encaps().map_err(|e| anyhow!("encapsulation failed: {e}"))?;
-    let ss: [u8; 32] = ssk.into_bytes();
-    let (nullifier, blinding) = derive_note_secrets(&ss);
-    let commitment = zk::commitment(nullifier, value, blinding);
-    let pad = blockle_core::hash::blake2b_256_personal(b"BlklNtEV", &ss);
-    let mut enc_v = [0u8; 8];
-    for (i, b) in value.to_le_bytes().iter().enumerate() {
-        enc_v[i] = b ^ pad[i];
-    }
-    let tag = memo_tag(&ss, &enc_v, &commitment);
-    let mut memo = Vec::with_capacity(MEMO_LEN);
-    memo.extend_from_slice(&ct.into_bytes());
-    memo.extend_from_slice(&enc_v);
-    memo.extend_from_slice(&tag);
-    let record = NoteRecord {
-        commitment: hex::encode(commitment),
-        nullifier: hex::encode(zk::felts_to_bytes(&nullifier)),
-        blinding: blinding_to_hex(blinding),
-        value,
-    };
-    Ok((memo, record))
-}
-
-/// Try to decrypt a transfer memo with a KEM secret key; checks the MAC and
-/// that the derived commitment matches the on-chain one.
-fn try_decrypt_memo(dk_bytes: &[u8], memo: &[u8], commitment1: &[u8; 32]) -> Option<NoteRecord> {
-    if memo.len() != MEMO_LEN {
-        return None;
-    }
-    let dk_arr: [u8; ml_kem_768::DK_LEN] = dk_bytes.try_into().ok()?;
-    let dk = ml_kem_768::DecapsKey::try_from_bytes(dk_arr).ok()?;
-    let ct_arr: [u8; ml_kem_768::CT_LEN] = memo[..ml_kem_768::CT_LEN].try_into().ok()?;
-    let ct = ml_kem_768::CipherText::try_from_bytes(ct_arr).ok()?;
-    let ss: [u8; 32] = dk.try_decaps(&ct).ok()?.into_bytes();
-    let enc_v: [u8; 8] = memo[ml_kem_768::CT_LEN..ml_kem_768::CT_LEN + 8].try_into().ok()?;
-    let tag: [u8; 32] = memo[ml_kem_768::CT_LEN + 8..].try_into().ok()?;
-    if memo_tag(&ss, &enc_v, commitment1) != tag {
-        return None;
-    }
-    let pad = blockle_core::hash::blake2b_256_personal(b"BlklNtEV", &ss);
-    let mut v_bytes = [0u8; 8];
-    for i in 0..8 {
-        v_bytes[i] = enc_v[i] ^ pad[i];
-    }
-    let value = u64::from_le_bytes(v_bytes);
-    let (nullifier, blinding) = derive_note_secrets(&ss);
-    if zk::commitment(nullifier, value, blinding) != *commitment1 {
-        return None;
-    }
-    Some(NoteRecord {
-        commitment: hex::encode(commitment1),
-        nullifier: hex::encode(zk::felts_to_bytes(&nullifier)),
-        blinding: blinding_to_hex(blinding),
-        value,
-    })
-}
-
 fn zaddress(datadir: &Path) -> Result<()> {
     let (ek, _) = load_or_create_kem(datadir)?;
-    println!("{ZADDR_PREFIX}{}", hex::encode(ek));
+    println!("{}", blockle_node::shielded::encode_zaddr(&ek));
     Ok(())
 }
 
@@ -2225,15 +2116,6 @@ fn viewkey(datadir: &Path) -> Result<()> {
     println!("incoming viewing key (can detect + decrypt your incoming notes):");
     println!("{}", hex::encode(dk));
     Ok(())
-}
-
-fn note_opening(record: &NoteRecord) -> Result<zk::NoteOpening> {
-    Ok(zk::NoteOpening {
-        nullifier: zk::bytes_to_felts(&hex_to_hash32(&record.nullifier)?)
-            .map_err(|e| anyhow!("{e}"))?,
-        value: record.value,
-        blinding: hex_to_blinding(&record.blinding)?,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2263,10 +2145,8 @@ fn zsend(
     // Payment note: KEM-encrypted to the recipient, or voucher-based.
     let (memo, pay_record, voucher) = match &to {
         Some(zaddr) => {
-            let ek_hex = zaddr
-                .strip_prefix(ZADDR_PREFIX)
-                .ok_or_else(|| anyhow!("shielded address must start with {ZADDR_PREFIX}"))?;
-            let (memo, rec) = encrypt_note_to(&hex::decode(ek_hex)?, pay_value)?;
+            let ek = decode_zaddr(zaddr)?;
+            let (memo, rec) = encrypt_note_to(&ek, pay_value)?;
             (memo, rec, None)
         }
         None => {
@@ -2973,7 +2853,7 @@ fn ui_snapshot(datadir: &Path, params: ChainParams) -> Result<()> {
             "zaddress": if ek.is_empty() {
                 String::new()
             } else {
-                format!("{ZADDR_PREFIX}{}", hex::encode(&ek))
+                blockle_node::shielded::encode_zaddr(&ek)
             },
             "encrypted": wf.encrypted,
             "balance": balance,

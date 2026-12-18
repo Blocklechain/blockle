@@ -56,7 +56,29 @@ class _SendScreenState extends State<SendScreen> {
   bool _cancelled = false;
   bool _feeOpen = false;
 
+  // Privacy filter (native BLOCK only). Transparent is the ordinary public
+  // send; Private routes through BLOCK's native post-quantum shielded pool so
+  // the amount is hidden on-chain. The shielded pool, its STARK circuits and
+  // in-consensus verification already exist; the on-device prover
+  // (blockle-shielded-ffi) that this build needs to BROADCAST a shielded send
+  // is still being wired (docs/shielded-block.md Phase 1), so Private is a real,
+  // selectable option that explains + validates a shielded address but gates
+  // the send honestly rather than faking it.
+  bool _shielded = false;
+
   static const _coin = 100000000;
+
+  /// A shielded address — an ML-KEM-768 encapsulation key (see `blockle
+  /// zaddress`). Used only to validate the recipient field in Private mode.
+  static const _zaddrPrefix = 'zblockpk';
+
+  bool get _isShieldedAddr {
+    final to = _to.text.trim();
+    // 1184-byte ML-KEM-768 key = 2368 hex chars after the prefix.
+    return to.startsWith(_zaddrPrefix) &&
+        to.length == _zaddrPrefix.length + 1184 * 2 &&
+        RegExp(r'^[0-9a-fA-F]+$').hasMatch(to.substring(_zaddrPrefix.length));
+  }
 
   bool get _isToken => widget.token != null;
   int get _decimals => _isToken ? (widget.token!['decimals'] as int? ?? 0) : 8;
@@ -230,12 +252,15 @@ class _SendScreenState extends State<SendScreen> {
           : 'Your transfer is on its way.',
       footer: sent == null
           ? BkButton.primary(
-              label: 'Review send',
-              icon: Icons.north_east_rounded,
+              label: _shielded ? 'Review private send' : 'Review send',
+              icon: _shielded ? Icons.lock_rounded : Icons.north_east_rounded,
               loading: _busy,
-              onPressed: _ready ? _send : null,
-              disabledReason:
-                  'Enter a recipient address and an amount of $_symbol first.',
+              onPressed: (_ready && !_shielded) ? _send : null,
+              disabledReason: _shielded
+                  ? 'Private sends reach the shielded pool from the SDK and the '
+                      'chain, but this build cannot yet build the proof on-device '
+                      '— so nothing is broadcast. Switch to Transparent to send now.'
+                  : 'Enter a recipient address and an amount of $_symbol first.',
             )
           : BkButton.primary(
               label: 'Done',
@@ -284,23 +309,65 @@ class _SendScreenState extends State<SendScreen> {
           ),
           BkSpace.gapLg,
         ],
+        // Privacy filter — native BLOCK only (the shielded pool is BLOCK-native).
+        if (!_isToken) ...[
+          BkSegmented<bool>(
+            label: 'Privacy',
+            value: _shielded,
+            onChanged: (v) => setState(() {
+              _shielded = v;
+              _toError = null;
+            }),
+            segments: const [
+              BkSegment(value: false, label: 'Transparent', icon: Icons.visibility_outlined),
+              BkSegment(value: true, label: 'Private', icon: Icons.lock_outline_rounded),
+            ],
+          ),
+          BkSpace.gapMd,
+          BkNotice(
+            tone: _shielded ? BkTone.warn : BkTone.info,
+            icon: _shielded ? Icons.lock_rounded : Icons.visibility_outlined,
+            message: _shielded
+                ? 'Private send routes through BLOCK’s native post-quantum '
+                    'shielded pool, so the amount is hidden on-chain. It needs a '
+                    'shielded address ("zblockpk…", from the recipient’s '
+                    'wallet). On-device proving is still being wired in this build, '
+                    'so a private send cannot be broadcast yet.'
+                : 'A transparent send is public: the amount and both addresses are '
+                    'visible on-chain. Switch to Private to use the shielded pool.',
+          ),
+          BkSpace.gapLg,
+        ],
         BkField(
-          label: 'Recipient address',
+          label: _shielded ? 'Recipient shielded address' : 'Recipient address',
           controller: _to,
           mono: true,
           showPaste: true,
-          hintText: 'block1…',
+          hintText: _shielded ? 'zblockpk…' : 'block1…',
           autofocus: true,
           textInputAction: TextInputAction.next,
           errorText: _toError,
           helper: _toError == null
-              ? 'Paste the address you were given. Blockle addresses start with "block1".'
+              ? (_shielded
+                  ? 'Paste the recipient’s shielded address. These start with '
+                      '"zblockpk" and are longer than a normal address.'
+                  : 'Paste the address you were given. Blockle addresses start with "block1".')
               : null,
           onChanged: (_) {
             if (_toError != null) setState(() => _toError = null);
           },
         ),
-        if (_to.text.trim().length > 20) ...[
+        if (_shielded && _to.text.trim().isNotEmpty && !_isShieldedAddr) ...[
+          BkSpace.gapSm,
+          const BkNotice(
+            tone: BkTone.warn,
+            icon: Icons.error_outline_rounded,
+            message:
+                'That is not a valid shielded address. A shielded address starts '
+                'with "zblockpk" and carries a 1184-byte ML-KEM-768 key.',
+          ),
+        ],
+        if (!_shielded && _to.text.trim().length > 20) ...[
           BkSpace.gapMd,
           _AddressCheck(address: _to.text.trim()),
         ],
