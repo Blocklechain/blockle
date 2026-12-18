@@ -187,6 +187,13 @@ class WalletStore {
           String message, String publicKeyHex, String signatureHex) =>
       _engine.verify(publicKeyHex, message, signatureHex);
 
+  /// The BLOCK address a public key derives to. Pure (no secret touched) — used
+  /// by the signature verifier to BIND a public key to the address it claims,
+  /// so a valid signature over a different key cannot be passed off as proof of
+  /// ownership of someone else's address.
+  Future<String> addressFromPubkey(String publicKeyHex) =>
+      _engine.addressFromPubkey(publicKeyHex);
+
   Future<Map<String, dynamic>> buildTransfer(
       String utxosJson, String toAddress, String amountBase, String feeBase) {
     if (!isUnlocked) throw Exception('locked');

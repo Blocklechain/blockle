@@ -15,6 +15,11 @@ dependencies:
   provider: ^6.1.2
   http: ^1.2.2
   qr_flutter: ^4.1.0
+  # Live QR scanning for Blockle Pay (camera). The payer points the camera at a
+  # merchant's Blockle Pay QR; the scanner decodes it to a PayRequest and routes
+  # into the pre-filled Send review. Needs the iOS NSCameraUsageDescription and
+  # the Android CAMERA permission (declared in the native manifests).
+  mobile_scanner: ^5.2.3
   file_picker: ^8.1.2
   share_plus: ^10.1.2
   # In-app purchases: Apple StoreKit + Google Play Billing for the Copilot subscription.
