@@ -1043,7 +1043,11 @@ String humanToBase(String human, int decimals) {
 /// Per-chain Send flow: buildSend -> review (fee + txid) -> confirm -> broadcast.
 class MultiSendScreen extends StatefulWidget {
   const MultiSendScreen(
-      {super.key, required this.chain, this.prefillTo, this.initialAsset});
+      {super.key,
+      required this.chain,
+      this.prefillTo,
+      this.initialAsset,
+      this.prefillAmount});
   final String chain;
 
   /// Optional recipient pre-fill (e.g. opened from the address book / a holding).
@@ -1053,6 +1057,12 @@ class MultiSendScreen extends StatefulWidget {
   /// send screen starts on that token, not the chain's native coin). Merged into
   /// the asset picker if it isn't already a registry token (e.g. a discovered one).
   final AssetRef? initialAsset;
+
+  /// Optional amount to PRE-FILL (human decimal string), e.g. opened from a
+  /// scanned Blockle Pay request that carried a requested amount. The payer still
+  /// reviews, can edit, and must sign — nothing is auto-sent. Null leaves the
+  /// amount blank (an "open" request the payer types in).
+  final String? prefillAmount;
   @override
   State<MultiSendScreen> createState() => _MultiSendScreenState();
 }
@@ -1081,6 +1091,11 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
   void initState() {
     super.initState();
     if (widget.prefillTo != null) _to.text = widget.prefillTo!;
+    // Pre-fill a requested amount (e.g. from a scanned Blockle Pay request). The
+    // payer still edits/reviews/signs — this only saves them retyping it.
+    if (widget.prefillAmount != null && widget.prefillAmount!.trim().isNotEmpty) {
+      _amt.text = widget.prefillAmount!.trim();
+    }
     // Pre-select a specific holding when opened from its row (native stays null).
     final ia = widget.initialAsset;
     if (ia != null && ia.kind != 'native') _asset = ia;

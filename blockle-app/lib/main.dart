@@ -20,6 +20,8 @@ import 'multichain/chains/chain_adapter.dart' show AssetRef;
 import 'screens/asset_detail_screen.dart';
 import 'screens/onboarding.dart';
 import 'screens/home.dart';
+import 'screens/pay/pay_inbox.dart';
+import 'multichain/pay_uri.dart';
 import 'screens/wallet/wallet_widgets.dart' show WalletAssetDetail;
 import 'widgets/blockle_3d_logo.dart';
 
@@ -127,7 +129,20 @@ void main() {
 void _initDappDeepLinks(AppState app) {
   final link = DappLink(app, appNavigatorKey);
   final appLinks = AppLinks();
-  void route(Uri uri) => link.handleUri(uri);
+  void route(Uri uri) {
+    // `blockle:pay?…` / `blockle://pay?…` — a Blockle Pay payment request. Drop
+    // the raw string in the Pay inbox and jump to the Pay tab (index 10), which
+    // decodes it, shows the amount + live fiat, and routes into the pre-filled
+    // Send review the payer signs. Anything else falls through to the dApp
+    // handshake, which ignores non-dapp links.
+    final s = uri.toString();
+    if (PayUri.looksLike(s)) {
+      PayInbox.instance.deliver(s);
+      app.setTab(10);
+      return;
+    }
+    link.handleUri(uri);
+  }
 
   // Links received while the app is already running.
   appLinks.uriLinkStream.listen(route, onError: (_) {});

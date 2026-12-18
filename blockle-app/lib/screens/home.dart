@@ -15,6 +15,7 @@ import 'settings.dart';
 import 'wallet/wallet_screen.dart';
 import 'blockshot_screen.dart';
 import 'alien_chat_screen.dart';
+import 'pay/pay_screen.dart';
 
 /// A single navigation destination, the one source of truth for both the
 /// collapsible side menu and the bottom bar.
@@ -55,6 +56,7 @@ class HomeScreen extends StatelessWidget {
     AlienChatScreen(), // 7  (Blockle Alien chat — on-device/hosted AI)
     LiquidityScreen(), // 8  (Blockle Liquidity — swap BLOCK vs the treasury pools)
     SwapCrossChainScreen(), // 9  (Cross-chain swap — relayer, any coin across chains)
+    PayScreen(), // 10 (Blockle Pay — request a payment QR, pay one, prove ownership)
   ];
 
   static const _dests = <_Dest>[
@@ -78,6 +80,8 @@ class HomeScreen extends StatelessWidget {
         'Swap BLOCK against the treasury pools'),
     _Dest(Icons.swap_horiz_outlined, Icons.swap_horiz, 'Swap',
         'Trade any coin across chains'),
+    _Dest(Icons.qr_code_2_outlined, Icons.qr_code_2, 'Pay',
+        'Request a payment, pay a code, prove ownership'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
@@ -90,7 +94,7 @@ class HomeScreen extends StatelessWidget {
   /// was 7 or 8 had to move with them; getting that wrong is how a menu entry
   /// silently opens the wrong page, or an out-of-range index crashes the app.
   static const _groups = <_Group>[
-    _Group('Your money', [0, 5, 8, 9]),
+    _Group('Your money', [0, 5, 10, 8, 9]),
     _Group('Trade & build', [2, 6, 7]),
     _Group('Explore', [3, 1]),
     _Group('This app', [4]),
