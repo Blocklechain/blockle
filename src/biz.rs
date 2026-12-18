@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http;
+use crate::marketplace;
 use crate::rpc::{RpcClient, RpcOutcome};
 
 const HEARTBEAT_MIN_SECS: u64 = 10;
@@ -794,6 +795,69 @@ fn route(
                 let _ = fs::write(path, map.to_string());
                 ("200 OK", "application/json", json!({"ok": true}).to_string().into_bytes())
             }
+            // ---- Cannabis marketplace (lawful MN adult-use; see marketplace.rs) ----
+            // Issue a server-signed 21+ age challenge for an address. The wallet
+            // signs `challenge`; the MAC proves it was issued here, fresh, and
+            // bound to the address. Fail-closed: no secret ⇒ unavailable.
+            "/api/market/challenge" => {
+                let addr = marketplace::esc_html(
+                    body.get("address").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                );
+                if addr.is_empty() || addr.len() > 128 {
+                    return jerr("400 Bad Request", "address required");
+                }
+                match marketplace::agegate_secret() {
+                    None => jerr("503 Service Unavailable", "age verification unavailable"),
+                    Some(secret) => {
+                        // Server-side nonce — never taken from the client.
+                        let nonce = random_token();
+                        let ch = marketplace::issue_challenge(&secret, &addr, &nonce, now_unix());
+                        let out = json!({
+                            "address": ch.address, "nonce": ch.nonce, "issued": ch.issued,
+                            "expires": ch.expires, "mac": ch.mac, "challenge": ch.challenge,
+                        });
+                        ("200 OK", "application/json", out.to_string().into_bytes())
+                    }
+                }
+            }
+            // Verify a signed age attestation. Fail-closed on every path.
+            "/api/market/verify" => {
+                let att: marketplace::AgeAttestation = match serde_json::from_value(body.clone()) {
+                    Ok(a) => a,
+                    Err(_) => return jerr("400 Bad Request", "malformed attestation"),
+                };
+                let secret = marketplace::agegate_secret();
+                let verdict =
+                    marketplace::verify_attestation(secret.as_deref(), &att, now_unix());
+                let out = json!({
+                    "verified": verdict.is_verified(),
+                    "code": verdict.code(),
+                    "message": verdict.message(),
+                });
+                ("200 OK", "application/json", out.to_string().into_bytes())
+            }
+            // Server-priced order quote with the 10% platform fee. The buyer's
+            // age attestation is re-verified here (the client cannot assert
+            // "verified"); prices come only from the server catalog.
+            "/api/market/quote" => {
+                let secret = marketplace::agegate_secret();
+                let age_ok = body
+                    .get("attestation")
+                    .and_then(|a| serde_json::from_value::<marketplace::AgeAttestation>(a.clone()).ok())
+                    .map(|att| {
+                        marketplace::verify_attestation(secret.as_deref(), &att, now_unix())
+                            .is_verified()
+                    })
+                    .unwrap_or(false);
+                let (code, v) = marketplace::quote_response(&body, age_ok);
+                let status: &'static str = match code {
+                    200 => "200 OK",
+                    403 => "403 Forbidden",
+                    404 => "404 Not Found",
+                    _ => "400 Bad Request",
+                };
+                (status, "application/json", v.to_string().into_bytes())
+            }
             _ => jerr("404 Not Found", "unknown endpoint"),
         };
     }
@@ -943,6 +1007,49 @@ fn route(
             "The Blockle token launchpad has been shut down and is no longer available. Tokens can no longer be launched or listed through Blockle.",
         ).into_bytes()),
         "/market" => serve_web_file("market.html", "text/html; charset=utf-8"),
+        // Cannabis marketplace (lawful MN adult-use, 21+). Server-rendered via
+        // marketplace.rs; all dynamic content fetched from /api/market/* and
+        // escaped client-side.
+        "/cannabis" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            page_shell_seo(
+                marketplace::PAGE_TITLE,
+                marketplace::PAGE_DESC,
+                "/cannabis",
+                "",
+                marketplace::page_body(),
+            )
+            .into_bytes(),
+        ),
+        "/cannabis/compliance" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            page_shell_seo(
+                "Cannabis Marketplace Compliance",
+                "Minnesota OCM licensing, 21+ verification, THC/product limits, delivery rules, and the AML note for the Blockle cannabis marketplace.",
+                "/cannabis/compliance",
+                "",
+                page_cannabis_compliance(),
+            )
+            .into_bytes(),
+        ),
+        // Verified-licensed dispensary directory. Optional ?lat=&lng=&radius=
+        // for local discovery. Only sellable (verified-licensed) retailers.
+        "/api/market/directory" => {
+            let getf = |k: &str| -> Option<f64> {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                    .and_then(|v| v.parse::<f64>().ok())
+            };
+            let near = match (getf("lat"), getf("lng")) {
+                (Some(lat), Some(lng)) => Some((lat, lng, getf("radius").unwrap_or(0.0))),
+                _ => None,
+            };
+            let v = marketplace::directory_json(near);
+            ("200 OK", "application/json", v.to_string().into_bytes())
+        }
         // Contact/support form (posts to the accounts service → alex@blockle.org)
         // + the iOS App Store marketing page. Static pages in /opt/blockle/web.
         "/contact" => serve_web_file("contact.html", "text/html; charset=utf-8"),
@@ -1912,6 +2019,65 @@ fn page_shell_seo(title: &str, desc: &str, canonical_path: &str, head_extra: &st
 /// Emits the generic brand description and NO page-specific canonical.
 fn page_shell(title: &str, body: String) -> String {
     page_shell_seo(title, DEFAULT_DESC, "", "", body)
+}
+
+/// Human-readable compliance summary for the cannabis marketplace. The full,
+/// authoritative text lives in COMPLIANCE.md; this page mirrors its headline
+/// points for visitors. Static, trusted markup only.
+fn page_cannabis_compliance() -> String {
+    r##"<div class="hero" style="padding:2rem 0 1rem">
+<span class="badge">Minnesota · Adult-use · 21+</span>
+<h1 style="margin-top:.6rem">Marketplace compliance</h1>
+<p class="lede">Blockle Market is lawful adult-use cannabis commerce software for Minnesota,
+built with the guardrails the law requires. It is not designed to evade any law.</p>
+</div>
+
+<h2>Who may buy</h2>
+<p class="sub">Adult-use cannabis is legal in Minnesota for adults <b>21 and older</b>. Browsing and
+ordering are blocked behind a wallet-signed, server-issued 21+ age/identity challenge. An
+unverified session cannot obtain an order quote. Government ID may be required at the
+delivery or pickup handoff.</p>
+
+<h2>Licensed dispensaries only</h2>
+<p class="sub">Every listing carries a Minnesota Office of Cannabis Management (OCM) license
+number and a verification status. Only retailers whose license is <b>verified</b> are shown or
+allowed to sell. Pending or rejected licenses never appear.</p>
+
+<h2>Product &amp; transaction limits</h2>
+<p class="sub">Products must have a certificate of analysis (lab test) on file. Minnesota
+single-transaction limits are enforced <b>server-side</b> at quote time:</p>
+<div class="cards">
+  <div class="card"><div class="v">2 oz</div><div class="k">Flower / unit weight</div></div>
+  <div class="card"><div class="v">8 g</div><div class="k">Concentrate</div></div>
+  <div class="card"><div class="v">800 mg</div><div class="k">Edible THC</div></div>
+</div>
+<p class="sub">These caps are configuration an operator must keep current with Minn. Stat.
+ch. 342 and OCM rules.</p>
+
+<h2>Delivery &amp; pickup</h2>
+<p class="sub">Dispensaries may offer hand-delivery (to a 21+ recipient, ID checked at handoff)
+within a stated radius, and/or in-store pickup. Delivery is restricted per Minnesota delivery
+rules and the retailer's license endorsements.</p>
+
+<h2>Payment, custody &amp; AML</h2>
+<p class="sub">Payment is in BLOCK or ZKAS with a 10% platform fee, computed server-side in
+base units and settled through the wallet Send flow / Blockle Pay request layer. The platform
+is <b>non-custodial</b> &mdash; it builds an unsigned payment intent and never holds funds. The
+ZKAS/private-BLOCK option is consumer financial privacy for a lawful purchase, not a concealment
+tool. Cannabis remains federally illegal in the United States; banking, money-services, and AML
+obligations apply, and every fiat/money path is disabled by default behind a
+<code>mainnet_enabled</code> flag that requires a recorded legal/compliance sign-off before it
+can be turned on.</p>
+
+<h2>Not yet implemented</h2>
+<p class="sub">Live OCM registry checks, cryptographic ML-DSA signature verification at the
+age-gate boundary (currently delegated to the wallet signer), per-municipality delivery-rule
+enforcement, tax collection, driver background/permit verification, and on-chain settlement are
+scaffolded or documented but not production-complete. See COMPLIANCE.md in the repository for the
+full list.</p>
+
+<p class="sub" style="margin-top:1.4rem"><a href="/cannabis">&larr; back to the marketplace</a></p>"##
+        .to_string()
 }
 
 /// Standardized SI-scaled rate formatter used for ALL hashrate displays on the
