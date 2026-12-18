@@ -21,6 +21,9 @@ const COINGECKO_IDS = {
   // mobile wallet and the blockle.org merchant portal resolve a server-side
   // USD spot price through this same proxy.
   ZKAS: 'zkas',
+  // Zcash — a shielded coin the merchant portal lets cannabis (and any) stores
+  // accept. CoinGecko id `zcash`.
+  ZEC: 'zcash',
 };
 const COINGECKO_PLATFORMS = {
   ethereum: 'ethereum', base: 'base', arbitrum: 'arbitrum-one',
