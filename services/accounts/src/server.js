@@ -2,6 +2,7 @@
 // tier, support tickets, and a role-gated admin surface. Non-custodial: the server never holds
 // a key/seed/plaintext wallet — /backup stores opaque client-encrypted ciphertext only.
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +38,11 @@ import { newBot, botView, step as botStep, BOT_TYPES } from './bots.js';
 import { CURATED_DAPPS, CURATED_DAPP_IDS } from './dapps.js';
 import { makeGameMarket } from './gamemarket.js';
 import { trafficReport } from './traffic.js';
+import {
+  ORG_ROLES, INVITABLE_ROLES, ROLE_CAPS, roleHasCap, validateKybInput, slugify,
+  makeKybTriage, defaultOllamaLlm, decideKybStatus, canPublish, publishEligibility,
+  CANNABIS_TERMS_VERSION,
+} from './orgs.js';
 
 const SESSION_COOKIE = 'blk_sess';
 const APP_JS = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../public/app.js'), 'utf8');
@@ -61,9 +67,41 @@ export function createApp(overrides = {}) {
   const liqRpcFor = (chainId) => chainId === 'solana'
     ? solRpcSender(process.env.SOLANA_RPC || 'https://solana-rpc.publicnode.com')
     : rpcSenderFor(chainId);
-  const liquidity = overrides.liquidity || makeLiquidity({ store, env: process.env, now, chainBase: cfg.chainApiBase, rpcFor: liqRpcFor });
-  const drip = overrides.drip || makeDrip({ store, env: process.env, now, chainBase: cfg.chainApiBase });
   const prices = overrides.prices || makePrices({});
+  // KYB AI-assisted triage. The triage runs on the SELF-HOSTED, on-infra LLM (blockle-agent
+  // via Ollama, loopback) so merchant data never leaves the box. It is ADVISORY ONLY — the gate
+  // decision is made by decideKybStatus() in code, never by the model. Fully injectable for
+  // tests (overrides.kybTriage) and offline (overrides.kybLlm). Fails closed when unavailable.
+  const kybModel = process.env.ACCOUNTS_KYB_MODEL || 'blockle-agent';
+  const kybTriage = overrides.kybTriage || makeKybTriage({
+    llm: overrides.kybLlm || defaultOllamaLlm({
+      url: process.env.ACCOUNTS_KYB_LLM_URL || 'http://127.0.0.1:11434',
+      model: kybModel,
+      timeoutMs: +(process.env.ACCOUNTS_KYB_TIMEOUT_MS || 20000),
+    }),
+    model: kybModel,
+    now,
+  });
+  const inviteTtlMs = +(process.env.ACCOUNTS_INVITE_TTL_MS || 7 * 24 * 60 * 60 * 1000);
+  // SERVER-SIDE PRICE SOURCE for the liquidity curve.
+  //
+  // quote() used to take the coin's USD price from the REQUEST. On the buy path
+  // the dollars in are `amountIn * coinUsd`, so a dust input with an asserted
+  // astronomical price minted any figure the caller wanted: 1e-19 SOL bought
+  // 49,918.44927956 BLOCK in block 86,030. The price is now ours, resolved
+  // here and cached inside the module.
+  //
+  // Declared ABOVE `liquidity` on purpose -- it used to come two lines after,
+  // and passing a closure over a not-yet-initialised const would be a
+  // temporal-dead-zone error waiting for the first cache refresh.
+  const liquidity = overrides.liquidity || makeLiquidity({
+    store, env: process.env, now, chainBase: cfg.chainApiBase, rpcFor: liqRpcFor,
+    priceFor: async (sym) => {
+      const m = await prices.resolve([{ chain: '', kind: 'native', symbol: sym }]);
+      return m[':native:' + String(sym).toUpperCase()] ?? Object.values(m)[0] ?? null;
+    },
+  });
+  const drip = overrides.drip || makeDrip({ store, env: process.env, now, chainBase: cfg.chainApiBase });
   // Ephemeral server-side bot-delegation registry (Stage 1: lifecycle only, no
   // key material). In-memory → a restart fail-closes every delegation.
   const botDelegations = overrides.botDelegations || makeBotDelegations({});
@@ -312,6 +350,40 @@ export function createApp(overrides = {}) {
     await store.update('users', u.id, (x) => { if (x) x.gameCharacter = character; return x; });
     return json(res, 200, { ok: true });
   }));
+
+  // ---- Mining Simulator saves -------------------------------------------------------------
+  // Blockle Accounts is the save system for the Mining Simulator: one save per account in the
+  // `simSaves` collection. Unlike gameCharacter (an opaque CLIENT blob) a simulator save carries
+  // paid entitlements and a real BLOCK balance, so the browser may only READ it. Writes come from
+  // the simulator SERVER alone: loopback socket, not relayed through nginx, shared bearer secret.
+  const simService = (req) => {
+    const want = 'Bearer ' + cfg.simServiceToken, got = String(req.headers.authorization || '');
+    const ra = req.socket.remoteAddress || '';
+    return !!cfg.simServiceToken && (ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1')
+      && !req.headers['x-forwarded-for'] && !req.headers['x-real-ip']
+      && got.length === want.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
+  };
+  on('GET', /^\/account\/api\/internal\/sim\/saves$/, (req, res) => {
+    if (!simService(req)) return json(res, 404, { error: 'not found' });
+    return json(res, 200, { saves: Object.fromEntries(store.entries('simSaves')) });
+  });
+  on('PUT', /^\/account\/api\/internal\/sim\/saves\/([A-Za-z0-9_-]{1,80})$/, async (req, res, url, m) => {
+    if (!simService(req)) return json(res, 404, { error: 'not found' });
+    const b = await readJson(req, 512 * 1024);
+    const save = b.save;
+    if (!save || typeof save !== 'object' || Array.isArray(save) || save.uid !== m[1] || !Number.isInteger(save.rev))
+      return json(res, 400, { error: 'bad save' });
+    if (!store.get('users', m[1])) return json(res, 404, { error: 'no such account' });
+    let stale = false;
+    await store.update('simSaves', m[1], (cur) => {
+      if (cur && cur.rev > save.rev) { stale = true; return undefined; } // never roll a save back
+      return save;
+    });
+    return stale ? json(res, 409, { error: 'stale', rev: store.get('simSaves', m[1]).rev }) : json(res, 200, { ok: true, rev: save.rev });
+  });
+  // The signed-in player's own save, read-only (account dashboard / other Blockle apps).
+  on('GET', /^\/account\/api\/game\/simulator$/, authed((req, res, { u }) =>
+    json(res, 200, { save: store.get('simSaves', u.id) })));
 
   // SOFT delete — flags the Blockling hidden but PRESERVES the account +
   // gameCharacter so it can be restored from the account dashboard. Never
@@ -576,6 +648,21 @@ export function createApp(overrides = {}) {
     if (!sess) return json(res, 401, { error: 'auth' });
     const u = store.get('users', sess.uid);
     return json(res, 200, { user: publicUser(u), csrf: sess.csrf });
+  });
+
+  // --- Bots Pro (and other first-party apps) SSO bounce (ADDITIVE; see services/bots-pro) --
+  // A first-party subdomain (e.g. the.blockle.org) sends users through the standard login with
+  // ?next=/account/sso/continue?to=<first-party url>. Once the shared blk_sess (.blockle.org)
+  // session is live, 302 to `to`; else bounce to login preserving `to`. `to` MUST be
+  // first-party, so this is not an open redirect.
+  on('GET', /^\/account\/sso\/continue$/, async (req, res, url) => {
+    const to = url.searchParams.get('to') || '';
+    let ok = false;
+    try { const u = new URL(to); ok = (u.protocol === 'https:' || u.protocol === 'http:') && firstPartyOrigin(u.origin, cfg); } catch { ok = false; }
+    if (!ok) return redirect(res, cfg.publicOrigin + '/account');
+    const sess = await currentSession(req);
+    if (!sess) return redirect(res, '/account/login?next=' + encodeURIComponent('/account/sso/continue?to=' + encodeURIComponent(to)));
+    return redirect(res, to);
   });
 
   // Dashboard overview — non-secret account facts. Reveals backup COUNT/time (never ciphertext),
@@ -1244,18 +1331,6 @@ export function createApp(overrides = {}) {
       .map(({ dapp, opens }) => ({
         id: dapp.id, name: dapp.name, url: dapp.url, chains: dapp.chains, icon: dapp.icon,
         popularity: dapp.popularity + opens,
-        // CUSTODY MODEL TRAVELS WITH THE TILE.
-        //
-        // This projection used to drop it, which made the `custodial` flag in
-        // dapps.js inert: the one entry on this list that holds customer
-        // balances looked identical over the wire to ten that cannot. The
-        // directory's safety argument is that everything on it is
-        // non-custodial, so the exception has to be visible to the client or
-        // the exception is just an undocumented downgrade of the whole list.
-        //
-        // Emitted only when true, so the ten honest entries stay byte-identical
-        // to what shipped clients already parse.
-        ...(dapp.custodial === true ? { custodial: true } : {}),
       }));
     return json(res, 200, ranked);
   });
@@ -1741,6 +1816,280 @@ export function createApp(overrides = {}) {
     return json(res, 200, { ok: true });
   });
 
+  // --- business organizations, member/driver invites, RBAC, fail-closed KYB ----------------
+  // An ORG is a business. Its creator is the `owner`; other emails are invited with a role
+  // (admin / fulfillment staff / delivery driver). Membership is org-scoped and capability-gated
+  // (see orgs.js ROLE_CAPS) so a driver only ever reaches delivery actions. KYB is FAIL-CLOSED:
+  // AI triage is advisory only, the gate decision is made in code, and a cannabis business can
+  // never be auto-approved or go live (no authoritative license-registry check is wired).
+  const ORG_INVITE_ROLES = new Set(INVITABLE_ROLES);
+  const memberOf = (orgId, uid) => store.get('orgmembers', `${orgId}:${uid}`);
+
+  const orgSummary = (org, role) => ({
+    id: org.id, name: org.name, slug: org.slug, createdAt: org.createdAt,
+    myRole: role || null,
+    kyb: org.kyb && org.kyb.submittedAt
+      ? { status: org.kyb.status, cannabis: !!org.kyb.cannabis, submittedAt: org.kyb.submittedAt }
+      : { status: org.kyb ? org.kyb.status : 'pending', cannabis: false, submittedAt: null },
+    publish: publishEligibility(org),
+  });
+  const memberView = (mrec, user) => ({ uid: mrec.uid, role: mrec.role, email: user?.email || null, username: user?.username || null, addedAt: mrec.addedAt });
+  const inviteView = (inv) => ({ id: inv.id, email: inv.email, role: inv.role, status: inv.status, createdAt: inv.createdAt, expiresAt: inv.expiresAt, acceptedAt: inv.acceptedAt || null });
+  const kybView = (kyb) => ({
+    status: kyb.status,
+    cannabis: !!kyb.cannabis,
+    submittedAt: kyb.submittedAt || null,
+    legalName: kyb.legalName || null,
+    registrationId: kyb.registrationId || null,
+    address: kyb.address || null,
+    contactName: kyb.contactName || null,
+    contactEmail: kyb.contactEmail || null,
+    ownerAttested: !!kyb.ownerAttested,
+    // 21+ is an ATTESTATION only — identity/liveness is NOT verified. `verified` is always false.
+    ageVerification: kyb.ageVerification || { method: 'self_attestation', attested21: false, verified: false },
+    license: kyb.cannabis
+      ? { number: kyb.licenseNumber || null, state: kyb.licenseState || null, termsVersion: kyb.cannabisTermsVersion || null, registryVerified: false }
+      : null,
+    autoApproved: !!kyb.autoApproved,
+    reasons: kyb.reasons || [],
+    triage: kyb.triage || null,
+    decision: kyb.decision || null,
+  });
+
+  // "<inviteId>.<token>" — the token is the bearer capability for an invite.
+  const parseInviteToken = (raw) => {
+    const s = String(raw || '');
+    const dot = s.indexOf('.');
+    if (dot < 1) return null;
+    return { id: s.slice(0, dot), token: s.slice(dot + 1) };
+  };
+  // Resolve + authorize an invite token with a constant-time hash compare (and a dummy compare
+  // when the invite is absent, so existence isn't revealed by timing).
+  const resolveInvite = (parsed) => {
+    if (!parsed || !parsed.id || !parsed.token) return { ok: false, code: 400, error: 'bad invite' };
+    const inv = store.get('orginvites', parsed.id);
+    const expected = inv ? inv.tokenHash : sha256('absent-invite-placeholder');
+    const match = timingSafeEqualStr(expected, sha256(parsed.token));
+    if (!inv || !match) return { ok: false, code: 404, error: 'invalid or expired invite' };
+    if (inv.status !== 'pending') return { ok: false, code: 409, error: 'invite already ' + inv.status };
+    if (now() > inv.expiresAt) return { ok: false, code: 410, error: 'invite expired' };
+    return { ok: true, inv };
+  };
+
+  // authed + org membership + capability. Non-members get an indistinguishable 404 (can't probe).
+  const orgCap = (cap, fn) => authed(async (req, res, ctx) => {
+    const orgId = ctx.m[1];
+    const org = store.get('orgs', orgId);
+    if (!org) return json(res, 404, { error: 'not found' });
+    const mrec = memberOf(orgId, ctx.u.id);
+    if (!mrec) return json(res, 404, { error: 'not found' });
+    if (cap && !roleHasCap(mrec.role, cap)) return json(res, 403, { error: 'forbidden' });
+    return fn(req, res, { ...ctx, org, role: mrec.role });
+  });
+
+  // Create a business org (caller becomes owner).
+  on('POST', /^\/account\/api\/orgs$/, authed(async (req, res, { u }) => {
+    if (!loginIpRl.allow('org:' + u.id)) return json(res, 429, { error: 'rate' });
+    const b = await readJson(req, 16 * 1024);
+    const name = String(b.name || '').trim().slice(0, 80);
+    if (name.length < 2) return json(res, 400, { error: 'Enter a business name (2–80 chars).' });
+    const id = randomToken(9);
+    const org = { id, name, slug: slugify(name), ownerUid: u.id, createdAt: now(), kyb: { status: 'pending', submittedAt: null }, live: false };
+    await store.put('orgs', id, org);
+    await store.put('orgmembers', `${id}:${u.id}`, { orgId: id, uid: u.id, role: 'owner', addedAt: now(), invitedBy: null });
+    return json(res, 200, { ok: true, org: orgSummary(org, 'owner') });
+  }));
+
+  // List the orgs the caller belongs to (with their role in each).
+  on('GET', /^\/account\/api\/orgs$/, authed(async (req, res, { u }) => {
+    const mine = [];
+    for (const [, mrec] of store.entries('orgmembers')) {
+      if (mrec.uid !== u.id) continue;
+      const org = store.get('orgs', mrec.orgId);
+      if (org) mine.push(orgSummary(org, mrec.role));
+    }
+    mine.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return json(res, 200, { orgs: mine });
+  }));
+
+  // Org detail. Any member sees the summary; members/KYB only if their role grants the cap.
+  on('GET', /^\/account\/api\/orgs\/([A-Za-z0-9_-]{4,40})$/, orgCap(null, async (req, res, { org, role, u }) => {
+    const out = { org: orgSummary(org, role), caps: ROLE_CAPS[role] || [] };
+    if (roleHasCap(role, 'org:members:view')) {
+      const members = [];
+      for (const [, mrec] of store.entries('orgmembers')) {
+        if (mrec.orgId !== org.id) continue;
+        members.push(memberView(mrec, store.get('users', mrec.uid)));
+      }
+      members.sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
+      out.members = members;
+    }
+    if (roleHasCap(role, 'kyb:view') && org.kyb && org.kyb.submittedAt) out.kyb = kybView(org.kyb);
+    return json(res, 200, out);
+  }));
+
+  // Create an invite to the org. Owner/admin only (org:invite). Only the owner can invite admins.
+  on('POST', /^\/account\/api\/orgs\/([A-Za-z0-9_-]{4,40})\/invites$/, orgCap('org:invite', async (req, res, { org, role, u }) => {
+    if (!loginIpRl.allow('orginv:' + u.id)) return json(res, 429, { error: 'rate' });
+    const b = await readJson(req, 16 * 1024);
+    const email = String(b.email || '').toLowerCase().trim();
+    const inviteRole = String(b.role || '').trim();
+    if (!EMAIL_RE.test(email)) return json(res, 400, { error: 'Enter a valid email to invite.' });
+    if (!ORG_INVITE_ROLES.has(inviteRole)) return json(res, 400, { error: 'Role must be one of: ' + INVITABLE_ROLES.join(', ') });
+    if (inviteRole === 'admin' && role !== 'owner') return json(res, 403, { error: 'Only the owner can invite admins.' });
+    const id = randomToken(8);
+    const token = randomToken(24);
+    const rec = {
+      id, orgId: org.id, email, role: inviteRole, tokenHash: sha256(token),
+      status: 'pending', createdAt: now(), expiresAt: now() + inviteTtlMs,
+      createdBy: u.id, acceptedUid: null, acceptedAt: null,
+    };
+    await store.put('orginvites', id, rec);
+    const acceptUrl = `${cfg.publicOrigin}/account/business?invite=${id}.${token}`;
+    // Reuse the existing mailer (no new SMTP secret). Always return the link so the flow works
+    // even if delivery fails; report the send outcome as an openItem.
+    let emailed = false;
+    try {
+      await mailer.send({
+        to: email,
+        subject: `You're invited to ${org.name} on Blockle`,
+        text: `You've been invited to join ${org.name} as ${inviteRole}.\n\nAccept your invite:\n${acceptUrl}\n\nThis link expires in 7 days. If you didn't expect this, you can ignore this email.`,
+      });
+      emailed = true;
+    } catch { emailed = false; }
+    const openItems = emailed ? [] : ['Invite email was not delivered — share the accept link with the invitee directly.'];
+    return json(res, 200, { ok: true, invite: inviteView(rec), acceptUrl, emailed, openItems });
+  }));
+
+  // List invites for an org (owner/admin).
+  on('GET', /^\/account\/api\/orgs\/([A-Za-z0-9_-]{4,40})\/invites$/, orgCap('org:invite', async (req, res, { org }) => {
+    const list = [];
+    for (const [, inv] of store.entries('orginvites')) if (inv.orgId === org.id) list.push(inviteView(inv));
+    list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return json(res, 200, { invites: list });
+  }));
+
+  // Revoke a pending invite (owner/admin).
+  on('POST', /^\/account\/api\/orgs\/([A-Za-z0-9_-]{4,40})\/invites\/([A-Za-z0-9_-]{4,40})\/revoke$/, orgCap('org:invite', async (req, res, { org, m }) => {
+    const inviteId = m[2];
+    const inv = store.get('orginvites', inviteId);
+    if (!inv || inv.orgId !== org.id) return json(res, 404, { error: 'not found' });
+    if (inv.status === 'pending') { inv.status = 'revoked'; await store.put('orginvites', inviteId, inv); }
+    return json(res, 200, { ok: true, invite: inviteView(inv) });
+  }));
+
+  // Look up an invite by its token (to render the accept screen). The token is the capability;
+  // no session required (the invitee may be about to sign up). Rate-limited per IP.
+  on('GET', /^\/account\/api\/orgs\/invites\/lookup$/, async (req, res, url) => {
+    if (!loginIpRl.allow('invlook:' + clientIp(req))) return json(res, 429, { error: 'rate' });
+    const r = resolveInvite(parseInviteToken(url.searchParams.get('token')));
+    if (!r.ok) return json(res, r.code, { error: r.error });
+    const org = store.get('orgs', r.inv.orgId);
+    return json(res, 200, { invite: { email: r.inv.email, role: r.inv.role, orgName: org ? org.name : null, expiresAt: r.inv.expiresAt } });
+  });
+
+  // Accept an invite. The caller must be signed in AS the invited email, then is bound to the
+  // org with the invited role. Single-use (the invite flips to accepted).
+  on('POST', /^\/account\/api\/orgs\/invites\/accept$/, authed(async (req, res, { u }) => {
+    if (!loginIpRl.allow('invacc:' + u.id)) return json(res, 429, { error: 'rate' });
+    const b = await readJson(req, 16 * 1024);
+    const r = resolveInvite(parseInviteToken(b.token));
+    if (!r.ok) return json(res, r.code, { error: r.error });
+    const inv = r.inv;
+    if (String(u.email || '').toLowerCase() !== inv.email) {
+      return json(res, 403, { error: `This invite was sent to ${inv.email}. Sign in with that email to accept.` });
+    }
+    const existing = memberOf(inv.orgId, u.id);
+    if (!existing) {
+      await store.put('orgmembers', `${inv.orgId}:${u.id}`, { orgId: inv.orgId, uid: u.id, role: inv.role, addedAt: now(), invitedBy: inv.createdBy });
+    }
+    inv.status = 'accepted'; inv.acceptedUid = u.id; inv.acceptedAt = now();
+    await store.put('orginvites', inv.id, inv);
+    const org = store.get('orgs', inv.orgId);
+    return json(res, 200, { ok: true, org: orgSummary(org, (existing && existing.role) || inv.role) });
+  }));
+
+  // Submit KYB for an org (owner/admin). Runs advisory AI triage, then the code gate decides.
+  on('POST', /^\/account\/api\/orgs\/([A-Za-z0-9_-]{4,40})\/kyb$/, orgCap('kyb:submit', async (req, res, { org, u }) => {
+    if (!loginIpRl.allow('kyb:' + u.id)) return json(res, 429, { error: 'rate' });
+    const b = await readJson(req, 64 * 1024);
+    const v = validateKybInput(b);
+    if (!v.ok) return json(res, 400, { error: v.error });
+    const clean = v.clean;
+    // AI-assisted triage on the self-hosted LLM — ADVISORY ONLY, fails closed to needs_review.
+    const verdict = await kybTriage(clean);
+    // THE GATE: plain code decides, never the model. Cannabis can never be auto-approved here.
+    const decision = decideKybStatus({ input: clean, verdict });
+    const kyb = {
+      status: decision.status,
+      cannabis: clean.cannabis,
+      submittedAt: now(),
+      legalName: clean.legalName,
+      registrationId: clean.registrationId,
+      address: clean.address,
+      contactName: clean.contactName,
+      contactEmail: clean.contactEmail,
+      ownerAttested: clean.ownerAttested,
+      ageVerification: { method: 'self_attestation', attested21: !!clean.ageAttested21, verified: false, attestedAt: now() },
+      autoApproved: decision.autoApproved,
+      reasons: decision.reasons,
+      triage: { verdict: verdict.verdict, riskFlags: verdict.riskFlags || [], reasons: verdict.reasons || [], ok: verdict.ok !== false, model: verdict.model || kybModel, at: verdict.at || now() },
+      submittedBy: u.id,
+    };
+    if (clean.cannabis) {
+      kyb.licenseNumber = clean.licenseNumber;
+      kyb.licenseState = clean.licenseState;
+      kyb.cannabisTermsVersion = clean.cannabisTermsVersion;
+      kyb.licenseRegistryVerified = false; // NEVER true in this scaffold — no registry is wired.
+    }
+    org.kyb = kyb;
+    org.live = false; // publishing/go-live is a separate gate (canPublish / biz.rs embed-verify).
+    await store.put('orgs', org.id, org);
+    return json(res, 200, { ok: true, kyb: kybView(kyb), publish: publishEligibility(org) });
+  }));
+
+  // View an org's KYB status (member with kyb:view).
+  on('GET', /^\/account\/api\/orgs\/([A-Za-z0-9_-]{4,40})\/kyb$/, orgCap('kyb:view', async (req, res, { org }) => {
+    if (!org.kyb || !org.kyb.submittedAt) return json(res, 200, { kyb: { status: 'pending' }, publish: publishEligibility(org) });
+    return json(res, 200, { kyb: kybView(org.kyb), publish: publishEligibility(org) });
+  }));
+
+  // Driver/fulfillment-scoped read — demonstrates RBAC: a driver reaches this but NOT members,
+  // invites, or KYB. (Scaffold: deliveries are not populated by a fulfillment pipeline yet.)
+  on('GET', /^\/account\/api\/orgs\/([A-Za-z0-9_-]{4,40})\/deliveries$/, orgCap('delivery:view', async (req, res, { org, role }) => {
+    return json(res, 200, { role, deliveries: Array.isArray(org.deliveries) ? org.deliveries : [] });
+  }));
+
+  // Operator (platform admin) KYB review. Fail-closed: cannabis can never be approved here.
+  on('GET', /^\/account\/api\/admin\/kyb$/, adminOnly((req, res) => {
+    const out = [];
+    for (const [, org] of store.entries('orgs')) {
+      if (org.kyb && org.kyb.submittedAt) out.push({ orgId: org.id, name: org.name, kyb: kybView(org.kyb) });
+    }
+    out.sort((a, b) => (b.kyb.submittedAt || 0) - (a.kyb.submittedAt || 0));
+    return json(res, 200, { submissions: out });
+  }));
+
+  on('POST', /^\/account\/api\/admin\/kyb\/decide$/, adminOnly(async (req, res, { u }) => {
+    const b = await readJson(req, 16 * 1024);
+    const org = store.get('orgs', String(b.orgId || ''));
+    if (!org || !org.kyb || !org.kyb.submittedAt) return json(res, 404, { error: 'no submission' });
+    const action = String(b.decision || '').toLowerCase();
+    const note = String(b.note || '').slice(0, 1000);
+    if (!['approve', 'reject', 'needs_review'].includes(action)) return json(res, 400, { error: 'decision must be approve|reject|needs_review' });
+    // FAIL-CLOSED: a cannabis business can NEVER be approved to go live here — authoritative
+    // state license-registry verification is not wired, so there is no basis to approve.
+    if (org.kyb.cannabis && action === 'approve') {
+      return json(res, 400, { error: 'Cannabis go-live is blocked: authoritative state license-registry verification is not wired. Approval cannot be completed in-product.' });
+    }
+    const statusMap = { approve: 'approved', reject: 'rejected', needs_review: 'needs_review' };
+    org.kyb.status = statusMap[action];
+    org.kyb.decision = { by: u.id, action, note, at: now() };
+    org.kyb.reasons = [...(org.kyb.reasons || []), `operator_${action}${note ? ': ' + note : ''}`].slice(-20);
+    await store.put('orgs', org.id, org);
+    return json(res, 200, { ok: true, kyb: kybView(org.kyb), publish: publishEligibility(org) });
+  }));
+
   // --- support tickets ----------------------------------------------------------------------
   on('POST', /^\/account\/api\/tickets$/, async (req, res) => {
     if (!sameOrigin(req, cfg)) return json(res, 403, { error: 'origin' });
@@ -1784,6 +2133,44 @@ export function createApp(overrides = {}) {
         to: 'alex@blockle.org',
         subject: `[blockle.org contact] ${topic} — ${name || email}`,
         text: `From: ${name ? name + ' <' + email + '>' : email}\nTopic: ${topic}\nTicket: ${id}\n\n${message}\n\n— sent via blockle.org/contact (reply directly to ${email})`,
+      });
+    } catch {}
+    return json(res, 200, { ok: true, id });
+  });
+
+  // --- "list my coin" form (free wallet listing request -> alex@blockle.org) ------------------
+  // Anyone can request their coin be added to the Blockle wallet - for FREE. The
+  // request is stored as a ticket (admin-visible) AND emailed to alex@blockle.org.
+  // No account needed; rate-limited per IP.
+  on('POST', /^\/account\/api\/list-coin$/, async (req, res) => {
+    res.setHeader('access-control-allow-origin', '*');
+    if (!loginIpRl.allow('listcoin:' + clientIp(req))) return json(res, 429, { error: 'rate' });
+    const b = await readJson(req, 32 * 1024).catch(() => ({}));
+    const coin = String(b.coin || '').slice(0, 120).trim();
+    const ticker = String(b.ticker || '').slice(0, 24).trim();
+    const network = String(b.network || '').slice(0, 80).trim();
+    const website = String(b.website || '').slice(0, 300).trim();
+    const email = String(b.email || '').toLowerCase().trim();
+    const notes = String(b.notes || '').slice(0, 4000).trim();
+    if (!EMAIL_RE.test(email)) return json(res, 400, { error: 'Enter a valid email so we can reply.' });
+    if (coin.length < 2 || ticker.length < 1) return json(res, 400, { error: 'Enter the coin name and ticker.' });
+    const id = randomToken(8);
+    await store.put('tickets', id, {
+      id, email, subject: `[listing] ${ticker || coin}`, status: 'open', createdAt: now(),
+      messages: [{
+        from: 'user',
+        body: `Coin: ${coin} (${ticker})\nNetwork: ${network}\nWebsite: ${website}\n\n${notes}`,
+        at: now(),
+      }],
+    });
+    try {
+      await mailer.send({
+        to: 'alex@blockle.org',
+        subject: `[blockle wallet listing] ${ticker || coin}`,
+        text: `A FREE wallet-listing request from blockle.org/wallet:\n\n`
+          + `Coin:    ${coin}\nTicker:  ${ticker}\nNetwork: ${network || '(not given)'}\n`
+          + `Website: ${website || '(not given)'}\nContact: ${email}\nTicket:  ${id}\n\n`
+          + `Notes:\n${notes || '(none)'}\n\n-- reply directly to ${email}`,
       });
     } catch {}
     return json(res, 200, { ok: true, id });
@@ -1854,7 +2241,7 @@ export function createApp(overrides = {}) {
     '/account/login': 'login', '/account/register': 'register', '/account': 'account',
     '/account/verify': 'verify', '/account/reset': 'reset', '/account/forgot': 'forgot',
     '/account/support': 'support', '/account/admin': 'admin', '/account/welcome': 'welcome',
-    '/account/verify-email': 'verifyEmail',
+    '/account/verify-email': 'verifyEmail', '/account/business': 'business',
   };
 
   const server = http.createServer(async (req, res) => {

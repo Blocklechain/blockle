@@ -121,11 +121,24 @@
       $('#stats').innerHTML =
         stat(social ? social.blockUnits : '—', 'BLOCK') +
         stat(social ? fmtk(social.karma) : '—', 'Karma') +
-        // NO PLAN TIER HERE. Blockle Alien and Alien Pro are free, so naming
-        // them as a "plan" told people they were on something they could lose
-        // — or sold them something they already have.
+        stat(u.sub && u.sub.active ? 'Pro' : 'Free', 'Plan') +
         stat(u.totpEnabled ? 'On' : 'Off', '2FA') +
         (u.createdAt ? stat(new Date(u.createdAt).toLocaleDateString(undefined, { year: 'numeric', month: 'short' }), 'Member since') : '');
+
+      // Blockling "Restore my Blockling" banner — shown when soft-deleted in-game.
+      try {
+        const ch = await api('GET', '/account/api/game/character');
+        if (ch.status === 200 && ch.data && ch.data.deleted) {
+          $('#blkRestore').innerHTML = `<div class="statusline" style="background:rgba(201,146,58,.12);border:1px solid rgba(201,146,58,.5);padding:12px;border-radius:10px;margin:10px 0 2px;gap:10px">
+            <span>Your Blockling is tucked away — you deleted it in-game. Your character and progress are safe.</span>
+            <button class="sm" id="blk-restore-go" style="max-width:200px">Restore my Blockling</button></div>`;
+          $('#blk-restore-go').addEventListener('click', async () => {
+            const r = await api('POST', '/account/api/game/blocklings/restore', {});
+            if (r.status === 200) { show('Your Blockling is back! Jump into the game.', 'ok'); setTimeout(() => location.reload(), 900); }
+            else show(r.data.error || 'Could not restore right now — try again.');
+          });
+        }
+      } catch (e) { /* non-fatal */ }
 
       // security: 2FA
       $('#twofaBox').innerHTML = u.totpEnabled
@@ -166,33 +179,14 @@
         await api('POST', '/account/api/logout-all', {}); location.href = '/account/login';
       });
 
-      /*
-       * BLOCKLE ALIEN AND ALIEN PRO ARE FREE.
-       *
-       * This box used to sell them: a tier list, prices, a checkout, and a
-       * deep link that auto-started a PayPal flow from /copilot. All of that
-       * is gone — there is nothing to buy, so offering to sell it is just a
-       * lie with a button on it.
-       *
-       * THE ONE THING STILL WORTH SAYING is addressed to anyone who signed up
-       * while it WAS paid: their PayPal subscription is still live and still
-       * charging them for something now included. Hiding the box would hide
-       * that, so an active subscription is shown with how to stop paying.
-       */
-      const subBox = $('#subBox');
-      if (u.sub && u.sub.active) {
-        subBox.innerHTML =
-          `<div class="statusline"><span class="on">${ic('check')} Blockle Alien is included free</span></div>`
-          + `<p class="note">You still have an active paid subscription`
-          + (u.sub.plan ? ` (${esc(u.sub.plan)})` : '')
-          + ` from when this was a paid plan. You do not need it any more — `
-          + `cancel it in PayPal, or <a href="/account/support">ask us</a> and `
-          + `we will cancel it for you. Nothing you use today depends on it.</p>`;
-      } else {
-        subBox.innerHTML =
-          `<div class="statusline"><span class="on">${ic('check')} Blockle Alien and Alien Pro are included free</span></div>`
-          + `<p class="note">Every feature, every strategy, every chain. There is no paid tier.</p>`;
-      }
+      // plan
+      $('#subBox').innerHTML = u.sub && u.sub.active
+        ? `<div class="statusline"><span class="on">${ic('check')} ${esc(plan)} active</span></div>`
+        : `<div class="statusline"><span class="off">Free plan</span><button class="sm" id="sub" style="max-width:220px">Upgrade to ${esc(plan)} — ${esc(price)} ${esc(ccy)}/mo</button></div>`;
+      const subBtn = $('#sub'); if (subBtn) subBtn.addEventListener('click', async () => {
+        const r = await api('POST', '/account/api/subscribe', {});
+        if (r.data.approveUrl) location.href = r.data.approveUrl; else show(r.data.error || 'Billing is not configured yet.');
+      });
 
       // quick links
       const links = [
@@ -272,57 +266,23 @@
         if (mkLoaded) return; mkLoaded = true;
         const r = await api('GET', '/account/api/markets');
         const list = (r.data && r.data.markets) || [];
-        const rows = list.map((m) => {
-          const up = (m.change || 0) >= 0;
-          const price = m.price != null ? esc(String(m.price)) + (m.native ? '' : ' BLK') : (m.native ? 'on-chain' : '—');
-          const chg = m.change != null ? `<span class="chg ${up ? 'up' : 'down'}">${up ? '+' : ''}${esc(String(m.change))}%</span>` : '<span class="muted">—</span>';
-          return `<div class="mkrow"><span class="sym">${esc(m.symbol || '')}${m.native ? ' <span class="pill">native</span>' : ''}</span><span class="px">${price}</span>${chg}</div>`;
-        }).join('');
-        const hint = list.length <= 1
-          ? '<p class="muted" style="margin-top:12px">No BLOCK-20 tokens listed yet — <a href="/launch">launch one on the launchpad</a> and it shows up here with a live AMM price.</p>'
-          : '';
-        $('#mk-list').innerHTML = rows + hint;
+        $('#mk-list').innerHTML = list.map((m) => { const up = (m.change || 0) >= 0; return `<div class="mkrow"><span class="sym">${esc(m.symbol || '')}</span><span class="px">${m.price != null ? esc(String(m.price)) : '—'}</span>${m.change != null ? `<span class="chg ${up ? 'up' : 'down'}">${up ? '+' : ''}${esc(String(m.change))}%</span>` : '<span class="muted">—</span>'}</div>`; }).join('') || '<p class="muted">Markets unavailable right now.</p>';
       }
       async function renderBots() {
         botsLoaded = true;
         const r = await api('GET', '/account/api/bots');
         const bots = (r.data && r.data.bots) || [];
-        const TN = { dca: 'DCA', grid: 'Grid', smarttrade: 'Smart Trade', signal: 'Signal' };
-        $('#bots-list').innerHTML = bots.map((b) => { const up = (b.pnl || 0) >= 0; return `<div class="botrow"><div><b>${esc(TN[b.type] || b.type)}</b> <span class="meta">${esc(b.pair)} · ${esc(b.status)} · ${b.trades} trades</span></div><div style="display:flex;gap:10px;align-items:center"><span class="pnl ${up ? 'up' : 'down'}">${up ? '+' : ''}${esc(String(b.pnl))} (${up ? '+' : ''}${esc(String(b.pnlPct))}%)</span><button class="ghost sm bot-del" data-id="${esc(b.id)}" style="max-width:70px">Delete</button></div></div>`; }).join('') || '<p class="muted">No bots yet. Create a paper bot to test a strategy risk-free.</p>';
+        $('#bots-list').innerHTML = bots.map((b) => { const up = (b.pnl || 0) >= 0; return `<div class="botrow"><div><b>${esc(b.type.toUpperCase())}</b> ${esc(b.pair)} <span class="meta">· ${esc(b.status)} · ${b.trades} trades</span></div><div style="display:flex;gap:10px;align-items:center"><span class="pnl ${up ? 'up' : 'down'}">${up ? '+' : ''}${esc(String(b.pnl))} (${up ? '+' : ''}${esc(String(b.pnlPct))}%)</span><button class="ghost sm bot-del" data-id="${esc(b.id)}" style="max-width:70px">Delete</button></div></div>`; }).join('') || '<p class="muted">No bots yet. Create a paper bot to test a strategy risk-free.</p>';
         $('#bots-list').querySelectorAll('.bot-del').forEach((btn) => btn.addEventListener('click', async () => { await api('POST', '/account/api/bots/' + btn.dataset.id + '/delete', {}); renderBots(); }));
       }
-      const BOT_FIELDS = {
-        dca: [['buyAmount', 'Buy amount each time', 50], ['everyTicks', 'Buy every N ticks', 3]],
-        grid: [['lower', 'Lower price', 0], ['upper', 'Upper price', 0], ['grids', 'Grid levels', 6]],
-        smarttrade: [['takeProfitPct', 'Take-profit %', 10], ['stopLossPct', 'Stop-loss %', 5]],
-        signal: [['thresholdPct', 'Signal threshold %', 1]],
-      };
-      const BOT_DESC = {
-        dca: 'Buys a fixed amount on a schedule — smooths your entry.',
-        grid: 'Buys low and sells high across a price band.',
-        smarttrade: 'Enters once, then exits at your take-profit or stop-loss.',
-        signal: 'Buys on upward momentum, sells on downward — follows the trend.',
-      };
-      function botFields(type) {
-        return BOT_FIELDS[type].map(([k, label, def]) =>
-          `<label>${label}</label><input id="nb-${k}" type="number" value="${def}">`).join('');
-      }
       $('#bot-new').addEventListener('click', () => {
-        const types = [['dca', 'DCA'], ['grid', 'Grid'], ['smarttrade', 'Smart Trade'], ['signal', 'Signal']];
-        $('#bot-create').innerHTML = `<div class="sec" style="margin-top:10px">
-          <label>Strategy</label>
-          <select id="nb-type">${types.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>
-          <p class="note" id="nb-desc">${BOT_DESC.dca}</p>
-          <label>Pair</label><input id="nb-pair" value="BLOCK/USD">
-          <label>Budget (paper)</label><input id="nb-budget" type="number" value="1000">
-          <div id="nb-fields">${botFields('dca')}</div>
-          <button class="sm" id="nb-go" style="margin-top:12px;max-width:140px">Create bot</button></div>`;
-        const syncType = () => { const t = $('#nb-type').value; $('#nb-desc').textContent = BOT_DESC[t]; $('#nb-fields').innerHTML = botFields(t); };
-        $('#nb-type').addEventListener('change', syncType);
+        $('#bot-create').innerHTML = `<div class="sec" style="margin-top:10px"><label>Strategy</label>
+          <select id="nb-type"><option value="dca">DCA — buy on a schedule</option><option value="grid">Grid — buy low / sell high</option></select>
+          <label>Pair</label><input id="nb-pair" value="BLOCK/USD"><label>Budget (paper)</label><input id="nb-budget" type="number" value="1000">
+          <button class="sm" id="nb-go" style="margin-top:10px;max-width:140px">Create</button></div>`;
         $('#nb-go').addEventListener('click', async () => {
           const type = $('#nb-type').value; const budget = Number($('#nb-budget').value) || 1000;
-          const params = { budget };
-          for (const [k] of BOT_FIELDS[type]) params[k] = Number(($('#nb-' + k) || {}).value);
+          const params = type === 'dca' ? { budget, buyAmount: Math.max(1, Math.round(budget / 10)), everyTicks: 3 } : { budget, lower: 0, upper: 0, grids: 6 };
           const r = await api('POST', '/account/api/bots', { type, pair: $('#nb-pair').value, params });
           if (r.status === 200) { $('#bot-create').innerHTML = ''; renderBots(); } else show(r.data.error || 'Could not create bot.');
         });
@@ -399,20 +359,6 @@
       $('#stats').innerHTML = [['Users', s.users], ['Verified', s.verified], ['Subscribers', s.subscribers],
         ['2FA on', s.with2fa], ['Backups', s.backups], ['Open tickets', s.tickets.open]]
         .map(([k, n]) => `<div class="stat"><div class="n">${n}</div><div class="k">${k}</div></div>`).join('');
-      // --- traffic report + hourly time chart ---
-      try {
-        const tr = (await api('GET', '/account/api/admin/traffic')).data;
-        if (tr && tr.totals) {
-          const T = tr.totals;
-          $('#traffic-stats').innerHTML = [['Requests (24h)', T.requests24h.toLocaleString()],
-            ['Unique IPs (24h)', T.unique24h.toLocaleString()], ['Bot traffic', T.botPct + '%'],
-            ['Errors (24h)', T.errors24h.toLocaleString()]]
-            .map(([k, n]) => `<div class="stat"><div class="n">${n}</div><div class="k">${k}</div></div>`).join('');
-          drawTrafficChart(tr.hourly || []);
-          $('#traffic-top').innerHTML = 'Top paths (24h, humans): ' + (tr.topPaths || []).slice(0, 6)
-            .map((p) => `<code>${esc(p.path)}</code> ${p.n}`).join(' · ');
-        }
-      } catch (e) { /* traffic is best-effort */ }
       const t = await api('GET', '/account/api/admin/tickets');
       $('#tickets').innerHTML = (t.data.tickets || []).map((x) => `<div class="ticket">
         <b>${esc(x.subject)}</b> <span class="note">· ${esc(x.email)} · ${x.status}</span>
@@ -425,35 +371,154 @@
       }));
       $('#logout').addEventListener('click', async () => { await api('POST', '/account/api/logout', {}); location.href = '/account/login'; });
     },
+
+    // Business: organizations, team/driver invites, and the fail-closed KYB surface. All server
+    // content is escaped on render (esc). The cannabis path is shown honestly as operator-only.
+    async business() {
+      const me = await api('GET', '/account/api/me');
+      if (me.status !== 200) { location.href = '/account/login?next=' + encodeURIComponent(location.pathname + location.search); return; }
+      CSRF = me.data.csrf;
+      const inviteParam = qs('invite');
+
+      const esc2 = esc; // local alias (esc is defined just below this object; both are in scope)
+
+      async function renderInviteAccept() {
+        const el = $('#invite-accept'); if (!el) return;
+        if (!inviteParam) { el.classList.add('hidden'); return; }
+        el.classList.remove('hidden');
+        const look = await api('GET', '/account/api/orgs/invites/lookup?token=' + encodeURIComponent(inviteParam));
+        if (look.status !== 200) { el.innerHTML = '<h2>Invitation</h2><p class="note">' + esc2(look.data.error || 'This invite is invalid or expired.') + '</p>'; return; }
+        const inv = look.data.invite;
+        el.innerHTML = '<h2>Invitation</h2><p>You have been invited to <b>' + esc2(inv.orgName || 'a business') + '</b> as <b>' + esc2(inv.role) + '</b> (sent to ' + esc2(inv.email) + ').</p><button id="accept-invite" style="max-width:220px">Accept invitation</button>';
+        $('#accept-invite').addEventListener('click', async () => {
+          const r = await api('POST', '/account/api/orgs/invites/accept', { token: inviteParam });
+          if (r.status === 200) { show('Invitation accepted.', 'ok'); el.classList.add('hidden'); loadOrgs(); }
+          else show(r.data.error || 'Could not accept invite.', 'err');
+        });
+      }
+
+      async function loadOrgs() {
+        const r = await api('GET', '/account/api/orgs');
+        const box = $('#orgs'); if (!box) return;
+        const orgs = (r.data && r.data.orgs) || [];
+        box.innerHTML = orgs.length ? orgs.map((o) => '<div class="mkrow"><div><span class="sym">' + esc2(o.name) + '</span> <span class="note">· ' + esc2(o.myRole) + ' · KYB ' + esc2(o.kyb.status) + (o.kyb.cannabis ? ' · cannabis' : '') + '</span></div><button class="ghost sm" data-org="' + esc2(o.id) + '" style="max-width:90px">Open</button></div>').join('') : '<p class="note">No organizations yet. Create one below.</p>';
+        box.querySelectorAll('[data-org]').forEach((b) => b.addEventListener('click', () => openOrg(b.dataset.org)));
+      }
+
+      function kybForm() {
+        return '<form id="kyb-form">'
+          + '<label>Legal business name</label><input name="legalName" required>'
+          + '<label>Registration / EIN</label><input name="registrationId" required>'
+          + '<label>Business address</label><input name="address" required>'
+          + '<label>Contact name</label><input name="contactName" required>'
+          + '<label>Contact email</label><input name="contactEmail" type="email" required>'
+          + '<label class="row2" style="margin-top:8px"><input type="checkbox" name="ownerAttested" style="width:auto;margin-right:6px"> I attest this information is accurate (owner).</label>'
+          + '<label class="row2"><input type="checkbox" name="ageAttested21" style="width:auto;margin-right:6px"> I attest I am 21 or older. <span class="note">(Attestation only — identity is not verified.)</span></label>'
+          + '<label class="row2"><input type="checkbox" name="cannabis" id="kyb-cannabis" style="width:auto;margin-right:6px"> This is a cannabis / dispensary business.</label>'
+          + '<div id="kyb-cannabis-fields" class="hidden">'
+          +   '<div class="note" style="border:1px solid var(--loss);border-radius:9px;padding:10px;margin:8px 0;color:var(--loss)"><b>Cannabis businesses cannot be auto-approved or go live.</b> Approval requires a recorded license and explicit operator review. Blockle does not verify your license against any state registry, so go-live is blocked in-product.</div>'
+          +   '<label>State license number</label><input name="licenseNumber">'
+          +   '<label>License state (2-letter)</label><input name="licenseState" maxlength="2" placeholder="CA">'
+          +   '<label class="row2"><input type="checkbox" name="cannabisTermsAccepted" style="width:auto;margin-right:6px"> I accept the cannabis terms.</label>'
+          + '</div>'
+          + '<button type="submit" style="margin-top:10px">Submit KYB</button></form>';
+      }
+      function wireKyb(id) {
+        const c = $('#kyb-cannabis'); const cf = $('#kyb-cannabis-fields');
+        if (c && cf) c.addEventListener('change', () => cf.classList.toggle('hidden', !c.checked));
+        const f = $('#kyb-form');
+        if (f) f.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const E = f.elements;
+          const body = {
+            legalName: E.legalName.value, registrationId: E.registrationId.value, address: E.address.value,
+            contactName: E.contactName.value, contactEmail: E.contactEmail.value,
+            ownerAttested: E.ownerAttested.checked, ageAttested21: E.ageAttested21.checked,
+            cannabis: E.cannabis.checked,
+          };
+          if (E.cannabis.checked) { body.licenseNumber = E.licenseNumber.value; body.licenseState = E.licenseState.value; body.cannabisTermsAccepted = E.cannabisTermsAccepted.checked; }
+          const r = await api('POST', '/account/api/orgs/' + encodeURIComponent(id) + '/kyb', body);
+          if (r.status === 200) { show('KYB submitted — status: ' + r.data.kyb.status + '.', 'ok'); loadKyb(id, true); }
+          else show(r.data.error || 'KYB submission failed.', 'err');
+        });
+      }
+      async function loadKyb(id, canSubmit) {
+        const r = await api('GET', '/account/api/orgs/' + encodeURIComponent(id) + '/kyb');
+        const box = $('#kyb-box'); if (!box) return;
+        const k = r.data.kyb || { status: 'pending' };
+        const pub = r.data.publish || {};
+        if (k.submittedAt) {
+          let h = '<p>Status: <b>' + esc2(k.status) + '</b>' + (k.cannabis ? ' · <b style="color:var(--loss)">cannabis — operator-only, cannot go live</b>' : '') + '</p>';
+          if (k.license) h += '<p class="note">License ' + esc2(k.license.number || '(none)') + ' (' + esc2(k.license.state || '') + ') — registry verified: <b style="color:var(--loss)">no</b></p>';
+          h += '<p class="note">21+: ' + (k.ageVerification && k.ageVerification.attested21 ? 'attested' : 'not attested') + ' (identity verified: no)</p>';
+          if (k.reasons && k.reasons.length) h += '<p class="note">' + k.reasons.map(esc2).join('<br>') + '</p>';
+          if (!pub.canPublish && pub.reason) h += '<p class="note" style="color:var(--loss)">' + esc2(pub.reason) + '</p>';
+          if (canSubmit) h += '<button id="kyb-resubmit" class="ghost sm" style="margin-top:8px">Resubmit</button>';
+          box.innerHTML = h;
+          const rb = $('#kyb-resubmit');
+          if (rb) rb.addEventListener('click', () => { box.innerHTML = kybForm(); wireKyb(id); });
+        } else if (canSubmit) { box.innerHTML = kybForm(); wireKyb(id); }
+        else { box.innerHTML = '<p class="note">KYB not submitted yet.</p>'; }
+      }
+
+      function wireInvite(id, o) {
+        const f = $('#inv-form'); if (!f) return;
+        f.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const r = await api('POST', '/account/api/orgs/' + encodeURIComponent(id) + '/invites', { email: f.elements.email.value, role: f.elements.role.value });
+          if (r.status === 200) { show('Invite created.' + (r.data.emailed ? ' Email sent.' : ' Share the accept link.'), 'ok'); f.elements.email.value = ''; loadInvites(id); }
+          else show(r.data.error || 'Invite failed.', 'err');
+        });
+      }
+      async function loadInvites(id) {
+        const r = await api('GET', '/account/api/orgs/' + encodeURIComponent(id) + '/invites');
+        const box = $('#inv-list'); if (!box) return;
+        const invs = (r.data.invites) || [];
+        box.innerHTML = invs.length ? invs.map((iv) => '<div class="device"><div class="d"><span class="ua">' + esc2(iv.email) + '</span><div class="meta">' + esc2(iv.role) + ' · ' + esc2(iv.status) + '</div></div>' + (iv.status === 'pending' ? '<button class="ghost sm" data-rev="' + esc2(iv.id) + '" style="max-width:90px">Revoke</button>' : '') + '</div>').join('') : '<p class="note">No invites yet.</p>';
+        box.querySelectorAll('[data-rev]').forEach((b) => b.addEventListener('click', async () => {
+          const rr = await api('POST', '/account/api/orgs/' + encodeURIComponent(id) + '/invites/' + encodeURIComponent(b.dataset.rev) + '/revoke', {});
+          if (rr.status === 200) loadInvites(id); else show(rr.data.error || 'Revoke failed.', 'err');
+        }));
+      }
+
+      async function openOrg(id) {
+        const r = await api('GET', '/account/api/orgs/' + encodeURIComponent(id));
+        const el = $('#org-detail'); if (!el) return;
+        if (r.status !== 200) { el.classList.add('hidden'); show(r.data.error || 'Could not open org.', 'err'); return; }
+        el.classList.remove('hidden');
+        const o = r.data.org; const caps = r.data.caps || [];
+        const has = (c) => caps.indexOf(c) >= 0;
+        const pub = o.publish || {};
+        let h = '<h2>' + esc2(o.name) + ' <span class="note">· you are ' + esc2(o.myRole) + '</span></h2>';
+        h += '<p class="note" style="color:' + (pub.canPublish ? 'var(--gain)' : 'var(--loss)') + '">' + (pub.canPublish ? 'Eligible to publish a store.' : 'Not eligible to publish: ' + esc2(pub.reason || '')) + '</p>';
+        if (has('org:members:view') && r.data.members) {
+          h += '<h2 style="margin-top:14px">Members</h2>' + r.data.members.map((mm) => '<div class="device"><div class="d"><span class="ua">' + esc2(mm.email || mm.uid) + '</span><div class="meta">' + esc2(mm.role) + '</div></div></div>').join('');
+        }
+        if (has('org:invite')) {
+          h += '<h2 style="margin-top:14px">Invite a teammate</h2><form id="inv-form" class="row2"><input name="email" type="email" placeholder="email" required style="flex:1"><select name="role"><option value="fulfillment">Fulfillment staff</option><option value="driver">Delivery driver</option>' + (o.myRole === 'owner' ? '<option value="admin">Admin</option>' : '') + '</select><button type="submit" style="max-width:110px">Invite</button></form><div id="inv-list"></div>';
+        }
+        if (has('kyb:view')) h += '<h2 style="margin-top:14px">Compliance (KYB)</h2><div id="kyb-box"></div>';
+        if (!has('kyb:view') && !has('org:invite')) {
+          h += '<h2 style="margin-top:14px">Your role</h2><p class="note">You have the <b>' + esc2(o.myRole) + '</b> role — you see delivery actions only, not team management or compliance.</p>';
+        }
+        el.innerHTML = h;
+        if (has('org:invite')) { wireInvite(id, o); loadInvites(id); }
+        if (has('kyb:view')) loadKyb(id, has('kyb:submit'));
+      }
+
+      const nf = $('#org-new');
+      if (nf) nf.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = nf.elements.name.value;
+        const r = await api('POST', '/account/api/orgs', { name });
+        if (r.status === 200) { show('Business created.', 'ok'); nf.reset(); loadOrgs(); openOrg(r.data.org.id); }
+        else show(r.data.error || 'Could not create business.', 'err');
+      });
+      renderInviteAccept();
+      loadOrgs();
+    },
   };
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-
-  function drawTrafficChart(hourly) {
-    const c = $('#traffic-chart'); if (!c || !hourly.length) return;
-    const tip = $('#traffic-tip');
-    const cs = getComputedStyle(document.body);
-    const accent = (cs.getPropertyValue('--accent') || '#4d8bff').trim();
-    const grid = (cs.getPropertyValue('--line') || '#2a2e38').trim();
-    const mut = (cs.getPropertyValue('--mut') || cs.getPropertyValue('--muted') || '#8b93a6').trim();
-    const W = c.clientWidth || 680, H = 200, dpr = window.devicePixelRatio || 1;
-    c.width = W * dpr; c.height = H * dpr; const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const padL = 40, padR = 8, padT = 10, padB = 22, pw = W - padL - padR, ph = H - padT - padB;
-    const vals = hourly.map((h) => h.requests), max = Math.max(1, ...vals);
-    const mag = Math.pow(10, Math.floor(Math.log10(max))); const top = Math.ceil(max / mag) * mag || 5;
-    const X = (i) => padL + (hourly.length <= 1 ? pw / 2 : (i / (hourly.length - 1)) * pw);
-    const Y = (v) => padT + ph - (v / top) * ph;
-    g.clearRect(0, 0, W, H); g.font = '10px ui-sans-serif,system-ui'; g.textBaseline = 'middle';
-    [0, 0.5, 1].forEach((f) => { const gy = padT + ph - f * ph; g.strokeStyle = grid; g.globalAlpha = 0.55; g.beginPath(); g.moveTo(padL, gy); g.lineTo(W - padR, gy); g.stroke(); g.globalAlpha = 1; g.fillStyle = mut; g.textAlign = 'right'; g.fillText(Math.round(top * f).toLocaleString(), padL - 6, gy); });
-    g.beginPath(); g.moveTo(X(0), Y(vals[0])); for (let i = 1; i < vals.length; i++) g.lineTo(X(i), Y(vals[i]));
-    g.lineTo(X(vals.length - 1), padT + ph); g.lineTo(X(0), padT + ph); g.closePath();
-    const grad = g.createLinearGradient(0, padT, 0, padT + ph); grad.addColorStop(0, accent + '55'); grad.addColorStop(1, accent + '0a'); g.fillStyle = grad; g.fill();
-    g.beginPath(); g.moveTo(X(0), Y(vals[0])); for (let i = 1; i < vals.length; i++) g.lineTo(X(i), Y(vals[i])); g.strokeStyle = accent; g.lineWidth = 2; g.stroke();
-    g.fillStyle = accent; g.beginPath(); g.arc(X(vals.length - 1), Y(vals[vals.length - 1]), 3, 0, 7); g.fill();
-    g.fillStyle = mut; g.textAlign = 'center'; g.textBaseline = 'top';
-    for (let i = 0; i < hourly.length; i += 12) { const d = new Date(hourly[i].t); g.fillText((d.getUTCMonth() + 1) + '/' + d.getUTCDate() + ' ' + String(d.getUTCHours()).padStart(2, '0') + 'h', X(i), padT + ph + 5); }
-    c.onmousemove = (ev) => { const r = c.getBoundingClientRect(); let i = Math.round(((ev.clientX - r.left) - padL) / pw * (hourly.length - 1)); i = Math.max(0, Math.min(hourly.length - 1, i)); const h = hourly[i], d = new Date(h.t); tip.style.display = 'block'; tip.style.left = X(i) + 'px'; tip.style.top = Y(h.requests) + 'px'; tip.innerHTML = (d.getUTCMonth() + 1) + '/' + d.getUTCDate() + ' ' + String(d.getUTCHours()).padStart(2, '0') + ':00 UTC<br><b>' + h.requests.toLocaleString() + '</b> req · ' + h.unique + ' IPs'; };
-    c.onmouseleave = () => { tip.style.display = 'none'; };
-  }
   wireTheme();
   (pages[page] || (() => {}))();
 })();

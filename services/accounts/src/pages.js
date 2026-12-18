@@ -227,10 +227,20 @@ ${msg}</div>`,
     <button id="next" style="max-width:160px">Next</button>
   </div>
 </div>${msg}</div>`,
+
+  business: () => `<div class="card dash" style="max-width:720px">${brand}
+<div class="dhead"><h1 style="margin:0">Business</h1><a class="btn-sm-link" href="/account">Account</a></div>
+<p class="sub" style="padding:0 0 4px">Run a business on Blockle: organizations, team invites (admins, fulfillment staff, delivery drivers), and compliance onboarding (KYB).</p>
+<div id="invite-accept" class="sec hidden"></div>
+<div class="sec"><h2>Your organizations</h2><div id="orgs"></div>
+  <form id="org-new" class="row2" style="margin-top:10px"><input name="name" placeholder="New business name" required style="flex:1"><button type="submit" style="max-width:150px">Create</button></form>
+</div>
+<div id="org-detail" class="sec hidden"></div>
+${msg}</div>`,
 };
 
 const TITLES = { login: 'Sign in', register: 'Create account', forgot: 'Reset', reset: 'Reset',
-  verify: 'Verify', verifyEmail: 'Confirm email', support: 'Support', account: 'Account', admin: 'Admin', welcome: 'Welcome' };
+  verify: 'Verify', verifyEmail: 'Confirm email', support: 'Support', account: 'Account', admin: 'Admin', welcome: 'Welcome', business: 'Business' };
 
 export function renderPage(name, cfg) {
   const body = (BODIES[name] || BODIES.login)();
