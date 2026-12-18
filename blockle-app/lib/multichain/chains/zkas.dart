@@ -1703,11 +1703,20 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
             final tip = await _expectOp(next, 'op_tip');
             final tipDaa = tip[2] as int;
             if (tipDaa <= 0) return;
-            // stillInMempool is empty: reclaim is fund-safe regardless (a late-
-            // mining spend is re-removed on the next scan), so we don't need a
-            // per-tx node mempool probe — the generous max-age already clears
-            // anything still live. See _reclaimMaxAgeDaa.
-            toWorker.send(['reclaim_pass', tipDaa, _reclaimMaxAgeDaa, const <String>[]]);
+            // Ask the engine which parked spends are old enough to reclaim, then ask
+            // the NODE (via the relay) whether each is still in a mempool. One that
+            // is isn't lost — it is renewed, not reclaimed. (Reclaim is fund-safe
+            // even without this: a late-mining spend is re-removed on the next scan
+            // and the node rejects any re-use meanwhile — this just avoids briefly
+            // un-parking a live tx.)
+            toWorker.send(['expiring', tipDaa, _reclaimMaxAgeDaa]);
+            final exp = await _expectOp(next, 'op_json');
+            final expiring = (jsonDecode(exp[1] as String) as List).cast<String>();
+            final stillInMempool = <String>[];
+            for (final txid in expiring) {
+              if (await _relayMempoolHas(txid)) stillInMempool.add(txid);
+            }
+            toWorker.send(['reclaim_pass', tipDaa, _reclaimMaxAgeDaa, stillInMempool]);
             final r = await _expectOp(next, 'op_json');
             final list = (jsonDecode(r[1] as String) as List).cast<Map>();
             reclaimedTxids = [for (final e in list) e['txid'] as String];
@@ -1770,6 +1779,22 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     final list = await _loadPendingSends();
     list.removeWhere((e) => txids.contains(e['txid']));
     await _savePendingSends(list);
+  }
+
+  /// Ask the relay whether [txidHex] is still in the node's mempool. Best-effort:
+  /// any failure returns false (reclaim is fund-safe when it treats a tx as not-in-
+  /// mempool — see runReclaimPass). Never throws into the reclaim pass.
+  Future<bool> _relayMempoolHas(String txidHex) async {
+    try {
+      final resp = await _http
+          .get(Uri.parse('$submitRelayBase/api/shielded/mempool-has?txid=$txidHex'))
+          .timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) return false;
+      final j = jsonDecode(resp.body);
+      return j is Map && j['present'] == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Await the next worker message and assert its tag, surfacing worker errors.
