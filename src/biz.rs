@@ -7090,71 +7090,126 @@ fn ssrf_resolve(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
     Ok(addrs[0])
 }
 
-/// Fetch a merchant site for embed verification. http(s)-only, SSRF-guarded,
-/// size-capped and time-bounded, no redirect following. Returns the raw
-/// response text (headers + body, lossy UTF-8), truncated to `max` bytes.
-///
-/// NOTE: the site server's minimal HTTP client has no TLS, so https:// cannot
-/// be fetched here yet — an https URL returns a clear error and verification is
-/// deferred for https-only sites (see the deploy report's honest gaps).
-fn embed_fetch(url: &str, max: usize, timeout: Duration) -> Result<String, String> {
-    use std::io::{Read, Write};
+/// Validated fetch target, resolved and SSRF-checked BEFORE any network I/O.
+/// Separated out so the scheme / credential / host / resolved-IP gate is unit
+/// testable without a live fetch.
+#[derive(Debug)]
+struct FetchTarget {
+    scheme: &'static str, // "http" or "https"
+    host: String,         // hostname (used for SNI / Host + the --resolve key)
+    port: u16,
+    ip: String,           // the single validated PUBLIC ip we will pin curl to
+}
+
+/// Parse + SSRF-validate a verification URL. http(s) only; rejects embedded
+/// credentials; resolves the host and requires EVERY resolved address to be
+/// public (loopback / private / link-local / CGNAT / metadata / v4-mapped all
+/// refused, fail-closed). Returns the exact IP to pin the fetch to — so the
+/// fetcher connects to what we validated and cannot be DNS-rebound. Does NOT
+/// touch the network beyond DNS resolution.
+fn embed_fetch_target(url: &str) -> Result<FetchTarget, String> {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Err(
-            "the verification scanner cannot fetch https:// yet (the site server has no TLS client) — \
-             this is a known limitation; https embed verification is deferred"
-                .into(),
-        );
-    }
-    if !lower.starts_with("http://") {
+    let (scheme, default_port): (&'static str, u16) = if lower.starts_with("https://") {
+        ("https", 443)
+    } else if lower.starts_with("http://") {
+        ("http", 80)
+    } else {
         return Err("website must be an http(s) URL".into());
-    }
-    let rest = &u["http://".len()..];
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    };
+    let rest = &u[scheme.len() + 3..]; // strip "://"
+    let hostport = match rest.find('/') {
+        Some(i) => &rest[..i],
+        None => rest,
     };
     if hostport.contains('@') {
         return Err("credentials in the URL are not allowed".into());
     }
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "invalid port".to_string())?),
-        None => (hostport.to_string(), 80u16),
+        None => (hostport.to_string(), default_port),
     };
     if host.is_empty() {
         return Err("empty host".into());
     }
+    // SSRF gate (resolves + validates every address; returns a validated addr).
     let addr = ssrf_resolve(&host, port)?;
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("connect failed: {e}"))?;
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(timeout)).ok();
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: BlockleEmbedVerify/1.0\r\n\
-         Accept: text/html\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() >= max {
-                    buf.truncate(max);
-                    break;
-                }
-            }
-            // A read timeout after we already have data is fine (Connection:close
-            // servers sometimes idle); with nothing read it is a hard failure.
-            Err(_) if !buf.is_empty() => break,
-            Err(e) => return Err(format!("read failed: {e}")),
+    Ok(FetchTarget { scheme, host, port, ip: addr.ip().to_string() })
+}
+
+/// Absolute curl path when present (robust against a restricted service PATH),
+/// else bare "curl" from PATH.
+fn curl_bin() -> &'static str {
+    const CANDIDATES: &[&str] = &["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"];
+    for c in CANDIDATES {
+        if std::path::Path::new(c).exists() {
+            return c;
         }
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    "curl"
+}
+
+/// Fetch a merchant site for embed verification. http(s), SSRF-guarded (parse +
+/// resolve + public-IP check happen BEFORE any fetch), size-capped and
+/// time-bounded, NO redirect following. Returns the response body (lossy UTF-8)
+/// truncated to `max` bytes.
+///
+/// HTTPS works without adding a TLS dependency to this binary: we shell out to
+/// the system `curl` via an ARGV array (never a shell string), pinned with
+/// `--resolve host:port:<validated-ip>` so curl connects to exactly the IP we
+/// validated and cannot re-resolve (defeats DNS rebinding). `--proto` restricts
+/// the protocol, there is no `-L` (a redirect could leave the validated IP),
+/// and `--max-filesize` / `--max-time` keep the 512 KiB / 8 s caps. Any non-zero
+/// curl exit / timeout / size-exceed is a hard failure (fail-closed), never a
+/// silent pass. If curl is somehow absent the fetch fails gracefully.
+fn embed_fetch(url: &str, max: usize, timeout: Duration) -> Result<String, String> {
+    let t = embed_fetch_target(url)?;
+    let timeout_secs = timeout.as_secs().max(1);
+    let proto = if t.scheme == "https" { "=https" } else { "=http" };
+    // curl --resolve needs IPv6 literals wrapped in square brackets.
+    let ip_for_resolve = if t.ip.contains(':') { format!("[{}]", t.ip) } else { t.ip.clone() };
+    let resolve = format!("{}:{}:{}", t.host, t.port, ip_for_resolve);
+    let out = std::process::Command::new(curl_bin())
+        .arg("-sS")
+        .arg("--no-buffer")
+        .arg("-A")
+        .arg("BlockleEmbedVerify/1.0")
+        .arg("--proto")
+        .arg(proto)           // restrict to the exact scheme (no gopher/file/etc.)
+        .arg("--resolve")
+        .arg(&resolve)        // pin to the validated public IP; curl will not re-resolve
+        .arg("--max-filesize")
+        .arg(max.to_string()) // 512 KiB cap (curl exits 63 if exceeded)
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        // NOTE: deliberately NO -L / --location — redirects are not followed.
+        .arg("--url")
+        .arg(url.trim())      // passed with --url so it can never be read as a flag
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return Err(format!("could not run the verification fetcher (curl): {e}")),
+    };
+    if !out.status.success() {
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signalled".into());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr.trim();
+        let hint = if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", stderr.chars().take(160).collect::<String>())
+        };
+        return Err(format!("could not fetch the site (curl exit {code}){hint}"));
+    }
+    let mut body = out.stdout;
+    if body.len() > max {
+        body.truncate(max);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// POST /api/business/admin/verify-embed — token-gated. Body:
@@ -8647,17 +8702,53 @@ mod business_tests {
     }
 
     #[test]
-    fn embed_fetch_rejects_bad_scheme_and_ssrf_host() {
-        // Non-http(s) schemes.
-        assert!(embed_fetch("ftp://example.com", 1024, Duration::from_millis(50)).is_err());
-        assert!(embed_fetch("javascript:alert(1)", 1024, Duration::from_millis(50)).is_err());
-        // https is a documented limitation (no TLS) -> error, not a silent pass.
-        assert!(embed_fetch("https://example.com", 1024, Duration::from_millis(50)).is_err());
-        // SSRF hosts are refused before any connect.
-        assert!(embed_fetch("http://127.0.0.1/", 1024, Duration::from_millis(50)).is_err());
-        assert!(embed_fetch("http://localhost:8900/admin", 1024, Duration::from_millis(50)).is_err());
-        assert!(embed_fetch("http://169.254.169.254/latest/meta-data/", 1024, Duration::from_millis(50)).is_err());
-        assert!(embed_fetch("http://user:pass@example.com/", 1024, Duration::from_millis(50)).is_err());
+    fn embed_fetch_target_rejects_bad_scheme_and_credentials() {
+        // Non-http(s) schemes are refused before any resolution.
+        assert!(embed_fetch_target("ftp://example.com").is_err());
+        assert!(embed_fetch_target("javascript:alert(1)").is_err());
+        assert!(embed_fetch_target("file:///etc/passwd").is_err());
+        // Embedded credentials are refused before any resolution (no DNS).
+        assert!(embed_fetch_target("http://user:pass@example.com/").is_err());
+        assert!(embed_fetch_target("https://user:pass@example.com/").is_err());
+    }
+
+    #[test]
+    fn embed_fetch_target_blocks_ssrf_before_any_fetch() {
+        // Literal internal hosts (no DNS needed) are refused at the target stage,
+        // i.e. BEFORE curl is ever invoked — for BOTH http and https.
+        for url in [
+            "http://127.0.0.1/",
+            "https://127.0.0.1/",
+            "http://10.0.0.1/admin",
+            "https://10.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/",
+            "http://[::1]/",
+            "http://localhost:8900/admin",
+        ] {
+            let e = embed_fetch_target(url).expect_err(url);
+            // The rejection is an SSRF/validation message, NOT a curl error
+            // (proves we never reach the fetch) and NOT the old "no TLS" message.
+            assert!(!e.contains("curl"), "{url} reached curl: {e}");
+            assert!(!e.to_lowercase().contains("tls"), "{url} gave a TLS message: {e}");
+        }
+    }
+
+    #[test]
+    fn embed_fetch_https_is_not_short_circuited() {
+        // The https path must get as far as the SSRF gate (and fail there for a
+        // private IP) rather than bailing out on an old "no TLS client" message.
+        // embed_fetch delegates to embed_fetch_target first, so a private-IP
+        // https URL fails closed with the SSRF message and never spawns curl.
+        let err = embed_fetch("https://10.0.0.1/", 1024, Duration::from_millis(50)).unwrap_err();
+        assert!(!err.to_lowercase().contains("no tls"), "still short-circuits: {err}");
+        assert!(!err.to_lowercase().contains("cannot fetch https"), "still short-circuits: {err}");
+        assert!(!err.contains("curl"), "should fail at SSRF gate, not at curl: {err}");
+        assert!(
+            err.contains("non-public") || err.to_lowercase().contains("loopback") || err.to_lowercase().contains("private"),
+            "expected an SSRF rejection, got: {err}"
+        );
     }
 
     #[test]
