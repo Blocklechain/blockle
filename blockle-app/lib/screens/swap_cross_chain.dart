@@ -13,13 +13,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
-import '../multichain/chains/chain_adapter.dart' show formatUnits;
+import '../multichain/chains/chain_adapter.dart' show AssetRef, formatUnits;
+import '../multichain/denomination.dart' show isBlockDenominated;
+import '../multichain/prices.dart' show PriceService, priceKey;
 import '../multichain/swap/escrow_client.dart' show OrderBookEntry, OrderDeposit, FillDeposit;
+import '../state/liquidity_controller.dart' show LiquidityService;
 import '../state/multichain_controller.dart';
 import '../state/swap_controller.dart';
 import '../theme.dart';
 import '../ui/components.dart';
 import '../ui/tokens.dart';
+import 'accounts_screen.dart' show MultiSendScreen;
+import 'swap_price_logic.dart';
 
 class SwapCrossChainScreen extends StatefulWidget {
   const SwapCrossChainScreen({super.key});
@@ -34,6 +39,20 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
   final _want = TextEditingController(); // maker: amount of `to` you want
   int _expiryHours = 24; // order timer, 1..168 (1h..7d)
   Timer? _ticker;
+
+  // ---- "Set market price" state --------------------------------------------
+  // Reuse the SAME price sources as the rest of the wallet: PriceService for
+  // oracle coins, the Liquidity bonding curve for BLOCK (there is no BLOCK/USD
+  // oracle — we never synthesize one).
+  final PriceService _prices = PriceService(serverBase: 'https://blockle.org');
+  bool _mpBusy = false; // computing the market want
+  String? _mpNote; // rate-used + freshness, or "no market price" explanation
+  // Synchronously-known USD prices for the current pair, filled by a background
+  // probe so the button's enabled/disabled state is honest before the tap.
+  double? _fromUsd;
+  double? _toUsd;
+  String _usdProbeKey = ''; // the pair the cached prices belong to
+  bool _usdProbing = false; // a probe is in flight
 
   @override
   void initState() {
@@ -74,9 +93,11 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     // Only offer chains the relayer can settle on (both legs need a live signer).
     // Until GET /chains has loaded, liveChains is empty → show all (don't block).
     final allChains = mc.ready ? mc.displayChains() : const <String>[];
-    final chains = swap.liveChains.isEmpty
-        ? allChains
-        : allChains.where((c) => swap.liveChains.contains(c)).toList();
+    // Offer the settleable chains PLUS the Blockle-family coins (BLOCK/ZKAS/
+    // KAS/ZEC) even when the relayer can't settle them yet — they stay
+    // selectable so the user sees the live rate and is pointed at Send, rather
+    // than being silently dropped. Other non-settleable chains stay filtered.
+    final chains = offeredChains(allChains, swap.liveChains, kAlwaysOfferChains);
     // Drop a previously-chosen chain that isn't fundable (e.g. default picked
     // before the live set loaded), so the dropdown value is always valid.
     if (_from != null && chains.isNotEmpty && !chains.contains(_from)) _from = null;
@@ -85,6 +106,12 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     _to ??= chains.length > 1 ? chains.firstWhere((c) => c != _from, orElse: () => chains.first) : null;
     final fromA = _from == null ? null : mc.registry.adapters[_from!]?.native;
     final toA = _to == null ? null : mc.registry.adapters[_to!]?.native;
+    // Learn this pair's USD prices in the background so the "Set market price"
+    // button can honestly enable/disable before it's tapped.
+    _maybeProbeUsd(fromA, toA);
+    // Can the relayer actually settle this pair right now? (Empty liveChains =
+    // not loaded yet → don't block.)
+    final settleable = pairSettleable(swap.liveChains, _from, _to);
 
     return BkScaffold(
       title: 'Cross-chain swap',
@@ -118,8 +145,10 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
                 if (swap.liveChains.isNotEmpty) ...[
                   BkSpace.gapSm,
                   Text(
-                    'Showing the ${swap.liveChains.length} chains the relayer can '
-                    'settle right now. More are being added.',
+                    'The relayer can settle ${swap.liveChains.length} chains right '
+                    'now. Blockle-family coins (BLOCK, ZKAS, KAS, ZEC) are listed '
+                    'too so you can see rates — move those with Send until their '
+                    'settlement goes live.',
                     style: BkType.caption,
                   ),
                 ],
@@ -189,6 +218,26 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   onChanged: (_) => setState(() {}),
                 ),
+                BkSpace.gapSm,
+                // Convenience: fill "You want" from the live market rate. It's a
+                // one-tap helper, NOT a lock — the field stays fully editable.
+                Row(
+                  children: [
+                    BkButton.ghost(
+                      label: 'Set market price',
+                      icon: Icons.auto_graph_rounded,
+                      loading: _mpBusy,
+                      onPressed: _marketPriceEnabled(fromA, toA)
+                          ? () => _setMarketPrice(fromA, toA)
+                          : null,
+                      disabledReason: _marketPriceDisabledReason(fromA, toA),
+                    ),
+                  ],
+                ),
+                if (_mpNote != null) ...[
+                  BkSpace.gapXs,
+                  Text(_mpNote!, style: BkType.caption),
+                ],
                 BkSpace.gapMd,
                 Text('Order expires in ${_expiryLabel(_expiryHours)}', style: BkType.labelSm),
                 Slider(
@@ -206,9 +255,17 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
                   label: swap.requesting ? 'Posting…' : 'Post order',
                   expand: true,
                   loading: swap.requesting,
-                  onPressed: (swap.requesting || !_canPost(fromA, toA)) ? null : () => _postOrder(context, mc),
+                  onPressed: (swap.requesting || !_canPost(fromA, toA) || !settleable)
+                      ? null
+                      : () => _postOrder(context, mc),
                 ),
-                if (!swap.requesting && !_canPost(fromA, toA)) ...[
+                // Gated pair: the relayer can't settle one of these legs yet.
+                // Don't fake it — explain and point the user at Send (and, for
+                // BLOCK, the in-wallet AMM).
+                if (!settleable && fromA != null && toA != null && _from != _to) ...[
+                  BkSpace.gapSm,
+                  _gateNotice(context, swap, fromA, toA),
+                ] else if (!swap.requesting && !_canPost(fromA, toA)) ...[
                   BkSpace.gapSm,
                   Text(_postBlockReason(), style: BkType.caption),
                 ],
@@ -480,6 +537,165 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
       onChanged: onChanged,
     );
   }
+
+  // ---- "Set market price" --------------------------------------------------
+
+  String _pairKey(dynamic fromA, dynamic toA) =>
+      '${_from ?? ''}:${fromA?.symbol ?? ''}>${_to ?? ''}:${toA?.symbol ?? ''}';
+
+  /// Resolve a USD price for one leg. BLOCK-denominated assets use the app's
+  /// bonding-curve price (there is NO BLOCK/USD oracle — reuse the one source
+  /// of truth); everything else goes through PriceService. Null = unpriceable.
+  Future<double?> _usdPriceFor(dynamic a) async {
+    if (a == null) return null;
+    final String sym = a.symbol as String;
+    final String chain = a.chain as String;
+    if (isBlockDenominated(symbol: sym, chain: chain)) {
+      final svc = LiquidityService.instance;
+      try {
+        await svc.init(); // idempotent; also pulls the server curve price
+      } catch (_) {/* local pool price still answers */}
+      return resolveUsd(isBlock: true, blockUsd: svc.blockPriceUsd, oracleUsd: null);
+    }
+    final ref = AssetRef(chain: chain, kind: 'native', symbol: sym, decimals: a.decimals as int);
+    Map<String, double> map;
+    try {
+      map = await _prices.fetchUsd([ref]);
+    } catch (_) {
+      map = const {};
+    }
+    return resolveUsd(isBlock: false, blockUsd: 0, oracleUsd: map[priceKey(ref)]);
+  }
+
+  /// Kick off a background USD probe for the current pair (once per pair), so
+  /// the button's enabled state and the "no market price" note are honest
+  /// before the user taps. Called from build — guarded so it runs once.
+  void _maybeProbeUsd(dynamic fromA, dynamic toA) {
+    if (fromA == null || toA == null || _from == _to) return;
+    final key = _pairKey(fromA, toA);
+    if (key == _usdProbeKey || _usdProbing) return;
+    _usdProbing = true;
+    () async {
+      double? f, t;
+      try {
+        f = await _usdPriceFor(fromA);
+      } catch (_) {}
+      try {
+        t = await _usdPriceFor(toA);
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _usdProbing = false;
+        _usdProbeKey = key;
+        _fromUsd = f;
+        _toUsd = t;
+        if (f == null || f <= 0 || t == null || t <= 0) {
+          _mpNote =
+              'No market price available for ${fromA.symbol}/${toA.symbol} right now — enter the amount you want manually.';
+        } else {
+          _mpNote = null; // priceable; the rate note appears after a tap
+        }
+      });
+    }();
+  }
+
+  bool _marketPriceEnabled(dynamic fromA, dynamic toA) {
+    if (_mpBusy || fromA == null || toA == null || _from == _to) return false;
+    final give = double.tryParse(_give.text.trim());
+    if (give == null || give <= 0) return false;
+    if (_usdProbeKey != _pairKey(fromA, toA)) return false; // prices not in yet
+    return canSetMarketPrice(giveAmount: give, fromUsd: _fromUsd, toUsd: _toUsd);
+  }
+
+  String? _marketPriceDisabledReason(dynamic fromA, dynamic toA) {
+    if (fromA == null || toA == null || _from == _to) return 'Pick two different chains.';
+    final give = double.tryParse(_give.text.trim());
+    if (give == null || give <= 0) return 'Enter how much you give first.';
+    if (_usdProbeKey != _pairKey(fromA, toA)) return 'Checking the market price…';
+    if (!canSetMarketPrice(giveAmount: give, fromUsd: _fromUsd, toUsd: _toUsd)) {
+      return 'No market price available for this pair.';
+    }
+    return null;
+  }
+
+  Future<void> _setMarketPrice(dynamic fromA, dynamic toA) async {
+    final give = double.tryParse(_give.text.trim());
+    if (give == null || give <= 0) return;
+    setState(() => _mpBusy = true);
+    double? f, t;
+    try {
+      f = await _usdPriceFor(fromA);
+    } catch (_) {}
+    try {
+      t = await _usdPriceFor(toA);
+    } catch (_) {}
+    if (!mounted) return;
+    final want = marketWant(giveAmount: give, fromUsd: f, toUsd: t);
+    setState(() {
+      _mpBusy = false;
+      _fromUsd = f;
+      _toUsd = t;
+      _usdProbeKey = _pairKey(fromA, toA);
+      if (want == null) {
+        _mpNote =
+            'No market price available for ${fromA.symbol}/${toA.symbol} right now — enter the amount you want manually.';
+        return;
+      }
+      _want.text = _fmtAmount(want, toA.decimals as int);
+      final rate = f! / t!;
+      _mpNote = 'Market rate as of ${_nowClock()}: 1 ${fromA.symbol} ≈ '
+          '${_fmtRate(rate)} ${toA.symbol} (\$${_fmtUsd(f)} ÷ \$${_fmtUsd(t)}). '
+          'Convenience only — you can still edit the amount.';
+    });
+  }
+
+  /// Gated-pair guidance: the relayer can't settle one leg yet. Names the gated
+  /// asset(s) and links to Send (and the AMM for BLOCK). Never fakes a fill.
+  Widget _gateNotice(BuildContext context, SwapController swap, dynamic fromA, dynamic toA) {
+    final gated = <String>[];
+    if (!chainSettleable(swap.liveChains, _from)) gated.add(fromA.symbol as String);
+    if (!chainSettleable(swap.liveChains, _to)) gated.add(toA.symbol as String);
+    final names = gated.isEmpty ? 'this asset' : gated.join(' and ');
+    // Send the gated asset the user holds (the give leg if that's the gated
+    // one), else the receive leg.
+    final gatedChain = !chainSettleable(swap.liveChains, _from) ? _from! : _to!;
+    final involvesBlock = _from == 'block' || _to == 'block';
+    final msg = "Relayer settlement for $names isn't live yet — for now move it "
+        'with Send.${involvesBlock ? ' BLOCK can also be swapped in-wallet on the Liquidity screen.' : ''}';
+    return BkNotice(
+      tone: BkTone.warn,
+      icon: Icons.schedule_rounded,
+      message: msg,
+      actionLabel: 'Move with Send',
+      onAction: () => _openSend(context, gatedChain),
+    );
+  }
+
+  void _openSend(BuildContext context, String chain) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => MultiSendScreen(chain: chain)),
+    );
+  }
+
+  /// Human amount → trimmed string, clamped to [decimals] (max 8 shown).
+  String _fmtAmount(double v, int decimals) {
+    final dp = decimals < 8 ? decimals : 8;
+    var s = v.toStringAsFixed(dp);
+    if (s.contains('.')) {
+      s = s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+    }
+    return s.isEmpty ? '0' : s;
+  }
+
+  String _fmtRate(double r) => r >= 1 ? r.toStringAsFixed(4) : r.toStringAsFixed(8);
+
+  String _fmtUsd(double v) {
+    if (v >= 1) return v.toStringAsFixed(2);
+    if (v >= 0.01) return v.toStringAsFixed(4);
+    return v.toStringAsExponential(2);
+  }
+
+  String _nowClock() => _fmtClock(DateTime.now().millisecondsSinceEpoch ~/ 1000);
 
   bool _canPost(dynamic fromA, dynamic toA) {
     if (_from == null || _to == null || _from == _to || fromA == null || toA == null) return false;
