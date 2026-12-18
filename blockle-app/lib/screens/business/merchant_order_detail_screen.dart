@@ -81,9 +81,15 @@ class _Detail extends StatelessWidget {
                       Text(orderStatusLabel(order.status), style: BkType.title),
                       const SizedBox(height: BkSpace.xxs),
                       Text(
-                        order.fulfilment == Fulfilment.pickup
-                            ? 'Pickup'
-                            : 'Delivery',
+                        [
+                          order.fulfilment == Fulfilment.pickup
+                              ? 'Pickup'
+                              : 'Delivery',
+                          if (order.hasLocation)
+                            (order.locationLabel ?? '').isEmpty
+                                ? order.locationId!
+                                : order.locationLabel!,
+                        ].join(' · '),
                         style: BkType.bodySm,
                       ),
                     ],

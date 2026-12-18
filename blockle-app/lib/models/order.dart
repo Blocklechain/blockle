@@ -489,6 +489,12 @@ class MerchantOrder {
   final int? createdAt;
   final int? updatedAt;
 
+  /// Which published location this order is for. Both null on the old
+  /// single-location shape (an order from a server that does not yet scope by
+  /// location) — such an order simply shows no location chip.
+  final String? locationId;
+  final String? locationLabel;
+
   /// The per-order secret the merchant hands to their own driver to share
   /// location while out_for_delivery. Sensitive — never logged.
   final String? driverToken;
@@ -507,11 +513,19 @@ class MerchantOrder {
     this.subtotalUsd,
     this.createdAt,
     this.updatedAt,
+    this.locationId,
+    this.locationLabel,
     this.driverToken,
     this.dropoff,
     this.customerLabel,
     this.items = const [],
   });
+
+  bool get hasLocation => (locationId ?? '').isNotEmpty;
+
+  /// A stable key for this order's location: the [locationId] when present,
+  /// else '' (one implicit location on the old shape).
+  String get locationKey => locationId ?? '';
 
   /// The legal NEXT status(es) the merchant can move this order to, given its
   /// fulfilment. The server enforces this too (and may 409); this drives which
@@ -550,6 +564,17 @@ class MerchantOrder {
       custLabel = (cust['label'] ?? cust['name'])?.toString();
     }
     dropoff ??= GeoPoint.tryParse(v['dropoff']);
+    // Location may arrive flat (locationId/locationLabel) or nested under a
+    // `location` object. Tolerate both and a total absence.
+    var locId = _s(v['locationId'] ?? v['locId']).trim();
+    var locLabel = _s(v['locationLabel'] ?? v['locLabel']).trim();
+    final locObj = v['location'];
+    if (locObj is Map) {
+      if (locId.isEmpty) locId = _s(locObj['id'] ?? locObj['locationId']).trim();
+      if (locLabel.isEmpty) {
+        locLabel = _s(locObj['label'] ?? locObj['name']).trim();
+      }
+    }
     return MerchantOrder(
       orderId: id,
       status: orderStatusFrom(v['status']),
@@ -559,6 +584,8 @@ class MerchantOrder {
       subtotalUsd: _d(v['subtotalUsd']),
       createdAt: _i(v['createdAt']),
       updatedAt: _i(v['updatedAt']),
+      locationId: locId.isEmpty ? null : locId,
+      locationLabel: locLabel.isEmpty ? null : locLabel,
       driverToken: (v['driverToken'])?.toString(),
       dropoff: dropoff,
       customerLabel: custLabel,
@@ -576,6 +603,21 @@ class MerchantOrder {
     }
     return out;
   }
+}
+
+/// A merchant location the queue can be scoped by. Managed in the web
+/// /business admin — the app only READs/filters by it.
+class MerchantLocation {
+  final String id;
+  final String label;
+  const MerchantLocation({required this.id, required this.label});
+
+  @override
+  bool operator ==(Object other) =>
+      other is MerchantLocation && other.id == id && other.label == label;
+
+  @override
+  int get hashCode => Object.hash(id, label);
 }
 
 // ===========================================================================

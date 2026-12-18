@@ -77,6 +77,7 @@ class OrderService {
     required Fulfilment fulfilment,
     required List<OrderItem> items,
     OrderCustomer? customer,
+    String? locationId,
   }) async {
     if (slug.trim().isEmpty) {
       return const OrderResult.fail('Missing store.');
@@ -87,8 +88,12 @@ class OrderService {
     if (fulfilment == Fulfilment.delivery && customer == null) {
       return const OrderResult.fail('A delivery address is required.');
     }
+    final loc = locationId?.trim() ?? '';
     final body = <String, dynamic>{
       'slug': slug,
+      // Which published location this order is for (new multi-location API).
+      // Omitted on the old single-location shape so the server picks the one.
+      if (loc.isNotEmpty) 'locationId': loc,
       'asset': asset.toUpperCase(),
       'fulfilment': fulfilmentWire(fulfilment),
       'items': [for (final it in items) it.toWire()],
@@ -155,7 +160,13 @@ class OrderService {
   // MERCHANT (token-gated by the per-merchant admin token)
   // -------------------------------------------------------------------------
 
-  /// GET /api/business/orders?merchantId=&token= — the merchant's queue.
+  /// GET /api/business/orders?merchantId= — the merchant's queue.
+  ///
+  /// The admin token is now sent in an `Authorization: Bearer` header, NOT on
+  /// the query string, so the secret never lands in a URL, a server access log
+  /// or a proxy cache. (The server also accepts it in a POST body; the header
+  /// keeps this a cacheless GET read.) [merchantId] stays on the query — it is
+  /// not a secret.
   Future<OrderResult<List<MerchantOrder>>> merchantOrders({
     required String merchantId,
     required String token,
@@ -165,9 +176,11 @@ class OrderService {
     }
     try {
       final r = await _http.get(
-        _uri('/api/business/orders',
-            {'merchantId': merchantId, 'token': token}),
-        headers: const {'accept': 'application/json'},
+        _uri('/api/business/orders', {'merchantId': merchantId}),
+        headers: {
+          'accept': 'application/json',
+          'authorization': 'Bearer ${token.trim()}',
+        },
       ).timeout(timeout);
       final json = await _decode(r);
       if (r.statusCode == 401 || r.statusCode == 403) {

@@ -24,8 +24,22 @@ import 'order_checkout_screen.dart';
 import 'store_widgets.dart';
 
 class StoreDetailScreen extends StatefulWidget {
-  const StoreDetailScreen({super.key, required this.store});
+  const StoreDetailScreen({
+    super.key,
+    required this.store,
+    this.locations = const [],
+    this.origin,
+  });
+
+  /// The tapped location row.
   final MarketStore store;
+
+  /// Every COVERING location of the same business (same slug), nearest-first.
+  /// Empty / single on the old single-location shape — the picker is hidden.
+  final List<MarketStore> locations;
+
+  /// The point distances are measured from (delivery pin or device), if any.
+  final GeoPoint? origin;
 
   @override
   State<StoreDetailScreen> createState() => _StoreDetailScreenState();
@@ -35,7 +49,37 @@ class _StoreDetailScreenState extends State<StoreDetailScreen> {
   // productRef → quantity in the cart.
   final Map<String, int> _cart = {};
 
-  MarketStore get store => widget.store;
+  late List<MarketStore> _locations;
+  late MarketStore _selected;
+
+  @override
+  void initState() {
+    super.initState();
+    // Normalise (dedupe by location + nearest-first). Fall back to the tapped
+    // row when opened without siblings.
+    final rows = widget.locations.isEmpty ? [widget.store] : widget.locations;
+    _locations = businessLocations(rows, widget.store, from: widget.origin);
+    _selected = _locations.firstWhere(
+      (s) => s.locationKey == widget.store.locationKey,
+      orElse: () => _locations.isEmpty ? widget.store : _locations.first,
+    );
+  }
+
+  /// The currently chosen location — everything (catalog, fulfilment, accepted
+  /// assets, the order's locationId) flows from here.
+  MarketStore get store => _selected;
+
+  bool get _multiLocation => _locations.length > 1;
+
+  /// Switching location clears the cart: product refs are per-location and may
+  /// not exist at the other branch.
+  void _selectLocation(MarketStore s) {
+    if (s.locationKey == _selected.locationKey) return;
+    setState(() {
+      _selected = s;
+      _cart.clear();
+    });
+  }
 
   bool get _isCannabis {
     final t = '${store.category} ${store.name}'.toLowerCase();
@@ -127,6 +171,23 @@ class _StoreDetailScreenState extends State<StoreDetailScreen> {
           ),
           const SizedBox(height: BkSpace.lg),
 
+          // Location picker — only when the business has more than one covering
+          // branch. The chosen branch drives the catalog, fulfilment, accepted
+          // assets and the order's locationId.
+          if (_multiLocation) ...[
+            const BkSectionHeader(
+              title: 'Choose location',
+              subtitle: 'Nearest first — pickup and delivery depend on the branch',
+            ),
+            _LocationPicker(
+              locations: _locations,
+              selected: _selected,
+              origin: widget.origin,
+              onSelect: _selectLocation,
+            ),
+            const SizedBox(height: BkSpace.lg),
+          ],
+
           if (_isCannabis) ...[
             const BkNotice(
               tone: BkTone.warn,
@@ -188,6 +249,126 @@ class _StoreDetailScreenState extends State<StoreDetailScreen> {
               onPressed: () =>
                   context.read<AppState>().openBrowser(store.storeUrl!),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A display label for a location row: its [MarketStore.locationLabel], else a
+/// city/state, else a 1-based ordinal fallback.
+String _locationLabel(MarketStore s, int index) {
+  final l = (s.locationLabel ?? '').trim();
+  if (l.isNotEmpty) return l;
+  final where = [
+    if ((s.city ?? '').isNotEmpty) s.city!,
+    if ((s.state ?? '').isNotEmpty) s.state!,
+  ].join(', ');
+  if (where.isNotEmpty) return where;
+  return 'Location ${index + 1}';
+}
+
+class _LocationPicker extends StatelessWidget {
+  const _LocationPicker({
+    required this.locations,
+    required this.selected,
+    required this.origin,
+    required this.onSelect,
+  });
+  final List<MarketStore> locations;
+  final MarketStore selected;
+  final GeoPoint? origin;
+  final ValueChanged<MarketStore> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        for (var i = 0; i < locations.length; i++)
+          Padding(
+            padding: const EdgeInsets.only(bottom: BkSpace.sm),
+            child: _LocationTile(
+              store: locations[i],
+              index: i,
+              selected: locations[i].locationKey == selected.locationKey,
+              distanceMi:
+                  origin == null ? null : locations[i].distanceMiFrom(origin),
+              onTap: () => onSelect(locations[i]),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _LocationTile extends StatelessWidget {
+  const _LocationTile({
+    required this.store,
+    required this.index,
+    required this.selected,
+    required this.distanceMi,
+    required this.onTap,
+  });
+  final MarketStore store;
+  final int index;
+  final bool selected;
+  final double? distanceMi;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = _locationLabel(store, index);
+    final where = [
+      if ((store.city ?? '').isNotEmpty) store.city!,
+      if ((store.state ?? '').isNotEmpty) store.state!,
+    ].join(', ');
+    final fulfil = store.delivery && store.pickup
+        ? 'Delivery · Pickup'
+        : store.delivery
+            ? 'Delivery'
+            : store.pickup
+                ? 'Pickup'
+                : null;
+    final sub = [
+      // Avoid repeating the label when it is itself the city/state.
+      if (where.isNotEmpty && where != label) where,
+      if (distanceMi != null)
+        '${distanceMi!.toStringAsFixed(distanceMi! < 10 ? 1 : 0)} mi',
+      if (fulfil != null) fulfil,
+    ].join(' · ');
+
+    return BkCard(
+      tone: selected ? BkCardTone.brand : BkCardTone.nested,
+      onTap: onTap,
+      padding: const EdgeInsets.all(BkSpace.md),
+      child: Row(
+        children: [
+          Icon(
+            selected
+                ? Icons.radio_button_checked_rounded
+                : Icons.radio_button_off_rounded,
+            size: 20,
+            color: selected ? Bk.brand : Bk.textTertiary,
+          ),
+          BkSpace.hMd,
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label,
+                    style: BkType.titleSm,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis),
+                if (sub.isNotEmpty) ...[
+                  const SizedBox(height: BkSpace.xxs),
+                  Text(sub,
+                      style: BkType.bodySm,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis),
+                ],
+              ],
+            ),
+          ),
         ],
       ),
     );

@@ -197,7 +197,8 @@ class _QueueView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller;
-    final orders = c.orders;
+    final orders = c.filteredOrders;
+    final locations = c.knownLocations;
 
     return BkScaffold(
       title: 'Orders',
@@ -230,6 +231,11 @@ class _QueueView extends StatelessWidget {
               icon: Icons.sync_problem_rounded,
               message: c.actionError!,
             ),
+            const SizedBox(height: BkSpace.md),
+          ],
+          // Location filter — only when the queue spans more than one location.
+          if (locations.length > 1) ...[
+            _LocationFilterBar(controller: c, locations: locations),
             const SizedBox(height: BkSpace.md),
           ],
           if (c.loadingOrders && orders.isEmpty)
@@ -270,6 +276,41 @@ class _QueueView extends StatelessWidget {
   }
 }
 
+/// A horizontal chip row to scope the queue by location. "All" plus one chip
+/// per distinct location found in the queue.
+class _LocationFilterBar extends StatelessWidget {
+  const _LocationFilterBar({required this.controller, required this.locations});
+  final MerchantController controller;
+  final List<MerchantLocation> locations;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 42,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.zero,
+        children: [
+          BkChip(
+            label: 'All locations',
+            iconName: 'globe',
+            selected: controller.locationFilter == null,
+            onTap: () => controller.setLocationFilter(null),
+          ),
+          for (final loc in locations) ...[
+            const SizedBox(width: BkSpace.sm),
+            BkChip(
+              label: loc.label,
+              selected: controller.locationFilter == loc.id,
+              onTap: () => controller.setLocationFilter(loc.id),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _QueueRow extends StatelessWidget {
   const _QueueRow({required this.order, required this.onTap});
   final MerchantOrder order;
@@ -303,6 +344,14 @@ class _QueueRow extends StatelessWidget {
             spacing: BkSpace.sm,
             runSpacing: BkSpace.sm,
             children: [
+              if (order.hasLocation)
+                BkBadge(
+                  label: (order.locationLabel ?? '').isEmpty
+                      ? order.locationId!
+                      : order.locationLabel!,
+                  tone: BkTone.info,
+                  icon: Icons.place_outlined,
+                ),
               BkBadge(
                 label: order.fulfilment == Fulfilment.pickup
                     ? 'Pickup'

@@ -430,7 +430,7 @@ class _Body extends StatelessWidget {
           stores: stores,
           deliveryAddress: c.deliveryAddress,
           devicePoint: c.devicePoint,
-          onTapStore: (s) => _openStore(context, s),
+          onTapStore: (s) => _openStore(context, c, s),
         ),
       );
     }
@@ -447,7 +447,7 @@ class _Body extends StatelessWidget {
           child: _StoreCard(
             store: s,
             distanceMi: s.distanceMiFrom(c.deliveryAddress ?? c.devicePoint),
-            onTap: () => _openStore(ctx, s),
+            onTap: () => _openStore(ctx, c, s),
           ),
         );
       },
@@ -464,9 +464,21 @@ class _Loading extends StatelessWidget {
       );
 }
 
-void _openStore(BuildContext context, MarketStore s) {
+void _openStore(
+    BuildContext context, MarketplaceController c, MarketStore s) {
+  // Gather every COVERING location of the same business (same slug) so the
+  // detail screen can let the user pick which branch to order from, nearest
+  // first. On the old single-location shape this is just [s].
+  final origin = c.deliveryAddress ?? c.devicePoint;
+  final siblings = businessLocations(c.filteredStores, s, from: origin);
   Navigator.of(context).push(
-    MaterialPageRoute(builder: (_) => StoreDetailScreen(store: s)),
+    MaterialPageRoute(
+      builder: (_) => StoreDetailScreen(
+        store: s,
+        locations: siblings,
+        origin: origin,
+      ),
+    ),
   );
 }
 
@@ -490,6 +502,9 @@ class _StoreCard extends StatelessWidget {
       if ((store.city ?? '').isNotEmpty) store.city!,
       if ((store.state ?? '').isNotEmpty) store.state!,
     ].join(', ');
+    // Each directory row is one LOCATION; show its label so a multi-location
+    // business reads clearly as separate branches in the list.
+    final locLabel = (store.locationLabel ?? '').trim();
 
     return BkCard(
       onTap: onTap,
@@ -513,10 +528,11 @@ class _StoreCard extends StatelessWidget {
                         style: BkType.titleSm,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis),
-                    if (where.isNotEmpty || distanceMi != null) ...[
+                    if (locLabel.isNotEmpty || where.isNotEmpty || distanceMi != null) ...[
                       const SizedBox(height: BkSpace.xxs),
                       Text(
                         [
+                          if (locLabel.isNotEmpty) locLabel,
                           if (where.isNotEmpty) where,
                           if (distanceMi != null)
                             '${distanceMi!.toStringAsFixed(distanceMi! < 10 ? 1 : 0)} mi',

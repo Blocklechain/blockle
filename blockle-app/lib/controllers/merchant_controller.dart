@@ -50,6 +50,47 @@ class MerchantController extends ChangeNotifier {
   bool _loadedOnce = false;
   bool get loadedOnce => _loadedOnce;
 
+  // ---- location scoping (read-only; locations are managed in the web admin) ---
+  /// The active location filter (a [MerchantOrder.locationKey]); null = all.
+  String? locationFilter;
+
+  /// Distinct locations present in the current queue, in first-seen order.
+  /// Orders on the old single-location shape carry no location, so an all-old
+  /// queue yields an empty list and the filter UI stays hidden.
+  List<MerchantLocation> get knownLocations {
+    final seen = <String>{};
+    final out = <MerchantLocation>[];
+    for (final o in orders) {
+      if (!o.hasLocation) continue;
+      if (seen.add(o.locationKey)) {
+        out.add(MerchantLocation(
+          id: o.locationKey,
+          label: (o.locationLabel ?? '').isEmpty ? o.locationKey : o.locationLabel!,
+        ));
+      }
+    }
+    return out;
+  }
+
+  /// The queue after the active location filter. An unknown filter (e.g. a
+  /// location that left the queue) falls back to showing everything.
+  List<MerchantOrder> get filteredOrders {
+    final f = locationFilter;
+    if (f == null || f.isEmpty) return orders;
+    final narrowed = [for (final o in orders) if (o.locationKey == f) o];
+    return narrowed.isEmpty && !knownLocations.any((l) => l.id == f)
+        ? orders
+        : narrowed;
+  }
+
+  /// Set (or clear with null) the location filter.
+  void setLocationFilter(String? locationId) {
+    final v = (locationId == null || locationId.isEmpty) ? null : locationId;
+    if (locationFilter == v) return;
+    locationFilter = v;
+    _notify();
+  }
+
   // ---- per-order action state ----
   String? busyOrderId; // an order with a status change in flight
   String? actionError;
@@ -105,6 +146,7 @@ class MerchantController extends ChangeNotifier {
     await _authStore.clear();
     _auth = null;
     orders = const [];
+    locationFilter = null;
     _loadedOnce = false;
     authState = MerchantAuthState.signedOut;
     _notify();

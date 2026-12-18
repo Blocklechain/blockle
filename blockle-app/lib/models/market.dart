@@ -234,6 +234,21 @@ class MarketStore {
   final String slug;
   final String name;
   final String category;
+
+  /// The published LOCATION this row represents. The directory now returns ONE
+  /// row per location, so a business with several branches appears as several
+  /// [MarketStore] rows that share a [slug] but differ in [locationId].
+  ///
+  /// Both are null on the OLD single-location shape (a server that has not yet
+  /// shipped per-location rows): such a row is treated as one implicit location
+  /// keyed by its [slug]. Never crash on a missing field.
+  final String? locationId;
+
+  /// A human label for this location (e.g. "Downtown"). Null when the server
+  /// does not name the location. The [name] may already fold this in as
+  /// "<store> — <locationLabel>"; [locationLabel] is the bare label.
+  final String? locationLabel;
+
   final List<String> acceptedAssets;
   final List<String> shieldedAssets;
   final GeoPoint? location;
@@ -251,6 +266,8 @@ class MarketStore {
     required this.slug,
     required this.name,
     required this.category,
+    this.locationId,
+    this.locationLabel,
     this.acceptedAssets = const [],
     this.shieldedAssets = const [],
     this.location,
@@ -262,6 +279,14 @@ class MarketStore {
     this.state,
     this.products = const [],
   });
+
+  /// True when the server tagged this row with a concrete location id (the new
+  /// per-location shape). False for an old single-location row.
+  bool get hasLocation => (locationId ?? '').isNotEmpty;
+
+  /// A stable key for THIS location: the server's [locationId] when present,
+  /// else the [slug] (the old single-location row is its own only location).
+  String get locationKey => hasLocation ? locationId! : slug;
 
   /// True when [symbol] should carry the private/shielded badge for this store.
   bool isShielded(String symbol) {
@@ -303,9 +328,13 @@ class MarketStore {
         if (mp != null) products.add(mp);
       }
     }
+    final locId = _s(v['locationId'] ?? v['locId']).trim();
+    final locLabel = _s(v['locationLabel'] ?? v['locLabel']).trim();
     return MarketStore(
       slug: slug.isEmpty ? _slugify(name) : slug,
       name: name.isEmpty ? _titleize(slug) : name,
+      locationId: locId.isEmpty ? null : locId,
+      locationLabel: locLabel.isEmpty ? null : locLabel,
       category: _s(v['category'] ?? v['categorySlug']).trim(),
       acceptedAssets: _symList(v['acceptedAssets'] ?? v['assets'] ?? v['accepts']),
       shieldedAssets: _symList(v['shieldedAssets'] ?? v['privateAssets']),
@@ -330,6 +359,59 @@ class MarketStore {
     }
     return out;
   }
+}
+
+// ===========================================================================
+// Multi-location helpers (PURE) — one business can now publish several location
+// rows that share a [MarketStore.slug]. These let a browse list treat each
+// location as its own listing while the store detail groups siblings so the
+// user can pick which location to order from.
+// ===========================================================================
+
+/// All rows that belong to the SAME business as [store] — matched by [slug]
+/// (case-insensitive) — including [store] itself. Deduped by [locationKey] so a
+/// row that appears twice collapses to one. Sorted nearest-first from [from]
+/// when given (rows without a pin sink to the end); otherwise insertion order.
+///
+/// On the old single-location shape every slug is its own business, so this
+/// returns just [store] and the detail screen shows no location picker.
+List<MarketStore> businessLocations(
+  List<MarketStore> all,
+  MarketStore store, {
+  GeoPoint? from,
+}) {
+  final slug = store.slug.toLowerCase();
+  final seen = <String>{};
+  final rows = <MarketStore>[];
+  // Ensure the tapped row is represented even if it is not in [all].
+  for (final s in [store, ...all]) {
+    if (s.slug.toLowerCase() != slug) continue;
+    if (seen.add(s.locationKey)) rows.add(s);
+  }
+  return sortLocationsByDistance(rows, from);
+}
+
+/// Returns [rows] sorted nearest-first from [from]. Rows without a pin keep a
+/// stable position after the located ones. With [from] null, order is
+/// preserved (a stable copy). Never mutates the input.
+List<MarketStore> sortLocationsByDistance(
+    List<MarketStore> rows, GeoPoint? from) {
+  final copy = List<MarketStore>.of(rows);
+  if (from == null) return copy;
+  // Decorate-sort for stability: keep original index to break ties.
+  final indexed = [
+    for (var i = 0; i < copy.length; i++) (i, copy[i]),
+  ];
+  indexed.sort((a, b) {
+    final da = a.$2.distanceMiFrom(from);
+    final db = b.$2.distanceMiFrom(from);
+    if (da == null && db == null) return a.$1.compareTo(b.$1);
+    if (da == null) return 1;
+    if (db == null) return -1;
+    final c = da.compareTo(db);
+    return c != 0 ? c : a.$1.compareTo(b.$1);
+  });
+  return [for (final e in indexed) e.$2];
 }
 
 // ===========================================================================

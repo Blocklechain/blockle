@@ -97,6 +97,9 @@ class _OrderCheckoutScreenState extends State<OrderCheckoutScreen> {
     }
     final res = await _service.placeOrder(
       slug: widget.store.slug,
+      // The chosen location (store detail resolves which branch); omitted on
+      // the old single-location shape so the server picks the sole location.
+      locationId: widget.store.locationId,
       asset: _asset!,
       fulfilment: _fulfilment,
       items: widget.items,
