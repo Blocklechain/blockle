@@ -560,13 +560,12 @@ class CardanoAdapter implements ChainAdapter {
 
   @override
   Future<BroadcastResult> broadcast(BuiltTx tx) async {
+    // Submit MUST be application/cbor with the RAW signed-tx BYTES (not the hex
+    // string): Koios /submittx and Blockfrost /tx/submit both reject anything
+    // else. The injected `post` transport only speaks the content-type Cardano
+    // READS need (application/json) and carries a String body, so broadcast
+    // always goes through package:http here with the correct cbor + bytes.
     final rawBytes = c.hexToBytes(tx.raw);
-    if (_postOverride != null) {
-      // Tests inject an offline poster; hand it the hex payload.
-      final resp = await _postOverride(
-          _useBlockfrost ? '/tx/submit' : '/submittx', tx.raw);
-      return BroadcastResult(_parseSubmit(resp, tx.txid), true);
-    }
     final path = _useBlockfrost ? '/tx/submit' : '/submittx';
     final headers = <String, String>{'content-type': 'application/cbor'};
     if (_useBlockfrost) headers['project_id'] = blockfrostProjectId!;

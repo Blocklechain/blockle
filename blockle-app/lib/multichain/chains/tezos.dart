@@ -27,8 +27,9 @@ import 'tezos_forge.dart' as tz;
 export 'chain_adapter.dart' show formatUnits;
 
 const String tezosDefaultPath = "m/44'/1729'/0'/0'";
-// Primary public RPC. Fallback alt: https://rpc.tzkt.io/mainnet
-const String tezosDefaultRpc = 'https://mainnet.api.tez.ie';
+// Primary public RPC. rpc.tzkt.io is the reliable public node; the old
+// mainnet.api.tez.ie host is defunct (see registry.dart defaultEndpoints).
+const String tezosDefaultRpc = 'https://rpc.tzkt.io/mainnet';
 const int _hardened = 0x80000000;
 
 // Conservative default limits for a simple implicit->implicit transfer, used

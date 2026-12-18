@@ -443,6 +443,11 @@ class ChainRegistry {
     JsonRpcFn Function(String url)? alchemyBuilder,
     HttpGetFn Function(String base)? getBuilder,
     HttpPostFn Function(String base)? postBuilder,
+    // Per-chain POST builders, keyed by adapter id, that OVERRIDE the generic
+    // [postBuilder] for chains whose provider needs a specific content-type
+    // (the account-model chains: Cardano/Stellar/Tezos — see buildWiredRegistry).
+    // A chain absent here falls back to [postBuilder].
+    Map<String, HttpPostFn Function(String base)>? postBuilders,
   }) {
     final ep = {...defaultEndpoints, ...?endpoints};
     final tk = {...defaultTokens, ...?tokens};
@@ -483,6 +488,14 @@ class ChainRegistry {
         (getBuilder != null && base != null) ? getBuilder(base) : null;
     HttpPostFn? postFor(String? base) =>
         (postBuilder != null && base != null) ? postBuilder(base) : null;
+    // Prefer a chain-specific POST builder (content-type-correct) when one is
+    // registered; otherwise fall back to the generic [postBuilder].
+    HttpPostFn? postForChain(String chain, String? base) {
+      if (base == null) return null;
+      final b = postBuilders?[chain];
+      if (b != null) return b(base);
+      return postFor(base);
+    }
 
     final adapters = <String, ChainAdapter>{};
     // effective chainId -> adapter id, so user-added custom networks can be
@@ -642,7 +655,9 @@ class ChainRegistry {
     adapters['stellar'] = StellarAdapter(
       horizon: ep['stellar']?.horizon,
       get: getFor(ep['stellar']?.horizon),
-      post: postFor(ep['stellar']?.horizon),
+      // Horizon POST /transactions requires application/x-www-form-urlencoded —
+      // the generic text/plain poster is rejected, so use the chain-specific one.
+      post: postForChain('stellar', ep['stellar']?.horizon),
     );
     // Tezos (account-model ed25519): own adapter + RPC transport. Uses the
     // injectable HttpGetFn (branch/counter/balance reads) + HttpPostFn (POST
@@ -652,7 +667,9 @@ class ChainRegistry {
     adapters['tezos'] = TezosAdapter(
       rpc: ep['tezos']?.rpcUrl,
       get: getFor(ep['tezos']?.rpcUrl),
-      post: postFor(ep['tezos']?.rpcUrl),
+      // octez POST /injection/operation requires application/json — the generic
+      // text/plain poster is rejected, so use the chain-specific one.
+      post: postForChain('tezos', ep['tezos']?.rpcUrl),
     );
     // Cardano (BIP32-Ed25519 / Icarus): own adapter. Default KEYLESS Koios REST
     // (GET /tip, POST /address_utxos, POST /submittx); Blockfrost is an alt when
@@ -664,7 +681,11 @@ class ChainRegistry {
       blockfrostUrl: ep['cardano']?.blockfrostUrl,
       blockfrostProjectId: ep['cardano']?.blockfrostProjectId,
       get: getFor(ep['cardano']?.koios),
-      post: postFor(ep['cardano']?.koios),
+      // Koios POST reads (/address_utxos) require application/json — text/plain
+      // 404s, which broke getBalance AND buildSend. Use the chain-specific
+      // poster. (Broadcast /submittx needs application/cbor + raw bytes and goes
+      // through the adapter's own package:http path, see CardanoAdapter.broadcast.)
+      post: postForChain('cardano', ep['cardano']?.koios),
     );
     if (block != null) adapters['block'] = BlockAdapter(block);
 
