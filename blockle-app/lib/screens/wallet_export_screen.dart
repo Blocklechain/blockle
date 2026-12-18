@@ -272,6 +272,7 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
         'litecoin',
         'dogecoin',
         'bitcoincash',
+        'zcash',
         'evm',
         'solana',
         'tron',

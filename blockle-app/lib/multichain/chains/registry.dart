@@ -18,6 +18,7 @@ import 'kaspa.dart';
 import 'tron.dart';
 import 'utxo.dart';
 import 'xrp.dart';
+import 'zcash.dart';
 import 'zkas.dart';
 
 export 'custom_network.dart';
@@ -147,6 +148,10 @@ const Map<String, EndpointCfg> defaultEndpoints = {
   // Esplora/Fulcrum hosts are all dead/bot-walled; the UtxoAdapter's 'haskoin'
   // apiStyle (on the bitcoincash network) speaks this host's shape.
   'bitcoincash': EndpointCfg(esplora: 'https://api.haskoin.com/bch'),
+  // Zcash (transparent) — Blockbook (Trezor) REST base, operator-overridable.
+  // The ZcashAdapter speaks the Blockbook v2 shape (/api/v2/address,
+  // /api/v2/utxo, /api/v2/sendtx). Read-only + broadcast; no secret here.
+  'zcash': EndpointCfg(esplora: 'https://zec1.trezor.io'),
   /*
    * THE BLOCKLE-LISTED SMALL PoW COINS, served from our own nodes.
    *
@@ -450,6 +455,7 @@ class ChainRegistry {
             'litecoin',
             'dogecoin',
             'bitcoincash',
+            'zcash',
             'raptoreum',
             'pepecoin',
             'neoxa',
@@ -564,6 +570,12 @@ class ChainRegistry {
         esplora: ep['bitcoincash']?.esplora,
         httpGet: getFor(ep['bitcoincash']?.esplora),
         httpPost: postFor(ep['bitcoincash']?.esplora));
+    // Zcash (transparent t-addresses). NOT the UTXO adapter: its own v4/ZIP-243
+    // signing + 2-byte address prefix + Blockbook dialect live in zcash.dart.
+    adapters['zcash'] = ZcashAdapter(
+        esplora: ep['zcash']?.esplora,
+        httpGet: getFor(ep['zcash']?.esplora),
+        httpPost: postFor(ep['zcash']?.esplora));
     // ZKas — shielded (Orchard/Halo2), crypto runs on-device via the native
     // zkas-mobile-ffi lib. Receive is live; scan/send land in later phases.
     adapters['zkas'] = ZkasAdapter(explorerBase: ep['zkas']?.api ?? '');
