@@ -20,7 +20,8 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:provider/provider.dart';
 
 import '../multichain/chains/chain_adapter.dart';
-import '../multichain/chains/registry.dart' show CustomNetwork, slugifyNetworkName;
+import '../multichain/chains/registry.dart'
+    show CustomNetwork, slugifyNetworkName;
 import '../multichain/chains/zkas.dart' show ZkasAdapter, ZkasScanProgress;
 import '../multichain/prices.dart';
 import '../multichain/security.dart' as sec;
@@ -33,6 +34,7 @@ import '../ui/components.dart';
 import '../ui/motion.dart';
 import '../ui/tokens.dart';
 import '../widgets/chain_icon.dart';
+import 'asset_detail_screen.dart' show AssetDetailScreen;
 import 'wallet/security_sheet.dart';
 
 class AccountsScreen extends StatefulWidget {
@@ -49,7 +51,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
   // only — BLOCK/BLOCK-20 are never USD-priced. Resolves server-proxy first
   // (cached, rate-limit-safe), then falls back to CoinGecko → DeFiLlama →
   // Coinbase. Populated best-effort per chain.
-  final PriceService _priceSvc = PriceService(serverBase: 'https://blockle.org');
+  final PriceService _priceSvc =
+      PriceService(serverBase: 'https://blockle.org');
   final Map<String, double> _usd = {};
 
   // Quick asset search (matches chain name or ticker).
@@ -194,7 +197,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
         children: [
           Row(
             children: [
-              const BkIconBadge(iconName: 'lock', icon: Icons.lock_outline_rounded),
+              const BkIconBadge(
+                  iconName: 'lock', icon: Icons.lock_outline_rounded),
               BkSpace.hMd,
               Expanded(
                 child: Text(
@@ -221,7 +225,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
           BkButton.primary(
             label: exists ? 'Unlock' : 'Set up',
             icon: exists ? Icons.lock_open_rounded : Icons.add_rounded,
-            onPressed: () => exists ? _unlockVaultSheet(c) : _setupVaultSheet(c),
+            onPressed: () =>
+                exists ? _unlockVaultSheet(c) : _setupVaultSheet(c),
           ),
           if (!exists) ...[
             BkSpace.gapSm,
@@ -294,6 +299,44 @@ class _AccountsScreenState extends State<AccountsScreen> {
     }
   }
 
+  /// Open the full details page for a specific holding [b] on [chain] — its
+  /// address history, price-over-time graph (priced coins only) and links.
+  /// Hands over the spot price we already resolved so the page need not re-fetch.
+  void _openAssetDetail(String chain, Balance b) {
+    AssetDetailScreen.openBalance(
+      context,
+      b,
+      priceUsd: _usd[priceKey(b.asset)],
+    );
+  }
+
+  /// Open the details page for the chain's NATIVE coin (tapping the card's
+  /// identity header). Prefers the already-loaded native balance so the page
+  /// starts with real data; otherwise builds a native [AssetRef] so even a chain
+  /// whose balance has not loaded yet still opens — the detail page re-reads the
+  /// chain itself on open.
+  void _openNativeDetail(
+      MultichainController c, String chain, List<Balance> bals) {
+    for (final b in bals) {
+      if (b.asset.kind == 'native') {
+        _openAssetDetail(chain, b);
+        return;
+      }
+    }
+    AssetRef ref;
+    try {
+      ref = c.registry.get(chain).native;
+    } catch (_) {
+      ref = AssetRef(
+        chain: chain,
+        kind: 'native',
+        symbol: c.chainTicker(chain),
+        decimals: 8,
+      );
+    }
+    AssetDetailScreen.open(context, asset: ref);
+  }
+
   Widget _chainCard(MultichainController c, String chain) {
     final label = c.chainLabel(chain);
     final ticker = c.chainTicker(chain);
@@ -309,18 +352,33 @@ class _AccountsScreenState extends State<AccountsScreen> {
         children: [
           Row(
             children: [
-              ChainIcon(chain, symbol: ticker, radius: 16),
-              BkSpace.hMd,
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(label, style: BkType.titleSm),
-                    const SizedBox(height: BkSpace.xxs),
-                    Text(ticker, style: BkType.caption),
-                  ],
+                child: BkPressable(
+                  semanticLabel: 'Open $label details',
+                  onTap: () => _openNativeDetail(c, chain, bals),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: BkSpace.tap),
+                    child: Row(
+                      children: [
+                        ChainIcon(chain, symbol: ticker, radius: 16),
+                        BkSpace.hMd,
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(label, style: BkType.titleSm),
+                              const SizedBox(height: BkSpace.xxs),
+                              Text(ticker, style: BkType.caption),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
+              BkSpace.hXs,
               BkBadge(
                 label: isPq ? 'Post-quantum' : 'Classical',
                 tone: isPq ? BkTone.good : BkTone.neutral,
@@ -424,11 +482,11 @@ class _AccountsScreenState extends State<AccountsScreen> {
                   onPressed: addr.isEmpty
                       ? null
                       : () => Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                      builder: (_) =>
-                                          MultiSendScreen(chain: chain)))
-                              .then((_) => _loadChain(c, chain)),
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) =>
+                                      MultiSendScreen(chain: chain)))
+                          .then((_) => _loadChain(c, chain)),
                   disabledReason: 'Unlock this wallet to send $ticker.',
                 ),
               ),
@@ -497,7 +555,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
     // "Buy with card" is offered per asset that MoonPay supports — never for
     // BLOCK, and only when we have a receive address to deliver to.
     final moonpaySupported = !moonpayIsBlock(chain) &&
-        moonpayCurrencyCode(chain, kind: b.asset.kind, symbol: b.asset.symbol) !=
+        moonpayCurrencyCode(chain,
+                kind: b.asset.kind, symbol: b.asset.symbol) !=
             null;
     final canBuy = addr.isNotEmpty && moonpaySupported;
     // "Sell for cash" (off-ramp) is offered for the same supported asset set;
@@ -511,62 +570,68 @@ class _AccountsScreenState extends State<AccountsScreen> {
         children: [
           const BkDivider(),
           BkSpace.gapMd,
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (isToken) ...[
-                AssetIcon(
-                  chainId: chain,
-                  symbol: b.asset.symbol,
-                  isToken: true,
-                  logoUri: logo,
-                  address: b.asset.address,
-                  radius: 11,
+          BkPressable(
+            semanticLabel: 'Open ${b.asset.symbol} details',
+            onTap: () => _openAssetDetail(chain, b),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (isToken) ...[
+                  AssetIcon(
+                    chainId: chain,
+                    symbol: b.asset.symbol,
+                    isToken: true,
+                    logoUri: logo,
+                    address: b.asset.address,
+                    radius: 11,
+                  ),
+                  BkSpace.hSm,
+                ],
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(mainAxisSize: MainAxisSize.min, children: [
+                        Flexible(
+                          child: Text(b.asset.symbol,
+                              overflow: TextOverflow.ellipsis,
+                              style: BkType.titleSm),
+                        ),
+                        if (isToken) ...[
+                          BkSpace.hXs,
+                          const Text('token', style: BkType.caption),
+                        ],
+                      ]),
+                      if (unit != null) ...[
+                        const SizedBox(height: BkSpace.xxs),
+                        Text('$unit each', style: BkType.caption),
+                      ],
+                    ],
+                  ),
+                ),
+                BkSpace.hMd,
+                // The balance is never truncated: it sizes to its content, with a
+                // label so a token amount can't be mistaken for a fiat figure.
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 180),
+                  child: err
+                      ? Text('Unavailable',
+                          style: BkType.bodySm.copyWith(color: Bk.statusBad))
+                      : BkAmount(
+                          amount: b.display,
+                          symbol: b.asset.symbol,
+                          chain: b.asset.chain.isEmpty ? chain : b.asset.chain,
+                          usd: _fiatValue(b),
+                          label: 'Balance',
+                          alignEnd: true,
+                        ),
                 ),
                 BkSpace.hSm,
+                const Icon(Icons.chevron_right_rounded,
+                    size: 18, color: Bk.textTertiary),
               ],
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(mainAxisSize: MainAxisSize.min, children: [
-                      Flexible(
-                        child: Text(b.asset.symbol,
-                            overflow: TextOverflow.ellipsis,
-                            style: BkType.titleSm),
-                      ),
-                      if (isToken) ...[
-                        BkSpace.hXs,
-                        const Text('token', style: BkType.caption),
-                      ],
-                    ]),
-                    if (unit != null) ...[
-                      const SizedBox(height: BkSpace.xxs),
-                      Text('$unit each', style: BkType.caption),
-                    ],
-                  ],
-                ),
-              ),
-              BkSpace.hMd,
-              // The balance is never truncated: it sizes to its content, with a
-              // label so a token amount can't be mistaken for a fiat figure.
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 180),
-                child: err
-                    ? Text('Unavailable',
-                        style:
-                            BkType.bodySm.copyWith(color: Bk.statusBad))
-                    : BkAmount(
-                        amount: b.display,
-                        symbol: b.asset.symbol,
-                        chain: b.asset.chain.isEmpty ? chain : b.asset.chain,
-                        usd: _fiatValue(b),
-                        label: 'Balance',
-                        alignEnd: true,
-                      ),
-              ),
-            ],
+            ),
           ),
           // Per-asset actions on their OWN line (right-aligned Wrap) so the
           // chips never squeeze or overflow the balance — every asset, incl.
@@ -616,7 +681,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
   /// so there IS an in-app swap: convert BLOCK to/from the MoonPay coins on the
   /// Liquidity page. You can also mine it or receive it.
   Widget _blockBuyNote() => const BkNotice(
-        message: 'BLOCK can’t be bought with a card, but you can swap it in-app '
+        message:
+            'BLOCK can’t be bought with a card, but you can swap it in-app '
             '— convert BLOCK to or from other coins on the Liquidity page. You '
             'can also mine it or receive it from someone.',
         icon: Icons.info_outline_rounded,
@@ -651,8 +717,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
     await Navigator.push(
       context,
       MaterialPageRoute(
-          builder: (_) =>
-              MoonPayBuyScreen(url: url, assetLabel: asset.symbol)),
+          builder: (_) => MoonPayBuyScreen(url: url, assetLabel: asset.symbol)),
     );
   }
 
@@ -703,7 +768,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final res = await bkShowSheet<bool>(
       context,
       title: 'Add your other chains',
-      subtitle: 'One recovery phrase derives your ETH, Base, BTC, LTC, DOGE and '
+      subtitle:
+          'One recovery phrase derives your ETH, Base, BTC, LTC, DOGE and '
           'SOL accounts.',
       builder: (_) => StatefulBuilder(
         builder: (sheetCtx, setSheet) => Column(
@@ -792,7 +858,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final res = await bkShowSheet<String>(
       context,
       title: 'Speed up ZKas sync',
-      subtitle: 'ZKas is shielded, so the balance is scanned on-device. If you only '
+      subtitle:
+          'ZKas is shielded, so the balance is scanned on-device. If you only '
           'received ZKAS recently, scanning from that date is much faster. Only pick a '
           'date you are SURE is before your first ZKAS was received.',
       builder: (_) => ValueListenableBuilder<DateTime?>(
@@ -1093,7 +1160,8 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
     if (widget.prefillTo != null) _to.text = widget.prefillTo!;
     // Pre-fill a requested amount (e.g. from a scanned Blockle Pay request). The
     // payer still edits/reviews/signs — this only saves them retyping it.
-    if (widget.prefillAmount != null && widget.prefillAmount!.trim().isNotEmpty) {
+    if (widget.prefillAmount != null &&
+        widget.prefillAmount!.trim().isNotEmpty) {
       _amt.text = widget.prefillAmount!.trim();
     }
     // Pre-select a specific holding when opened from its row (native stays null).
@@ -1180,7 +1248,8 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
     }
     final asset = _asset ?? c.registry.get(widget.chain).native;
     final amount = humanToBase(_amt.text, asset.decimals);
-    if (BigInt.tryParse(amount) == null || BigInt.parse(amount) <= BigInt.zero) {
+    if (BigInt.tryParse(amount) == null ||
+        BigInt.parse(amount) <= BigInt.zero) {
       setState(() => _error = 'Enter a valid amount.');
       return;
     }
@@ -1203,7 +1272,8 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
       if (resolved == null) {
         setState(() {
           _busy = false;
-          _error = "Could not resolve '$typed' to a ${c.chainLabel(widget.chain)} address.";
+          _error =
+              "Could not resolve '$typed' to a ${c.chainLabel(widget.chain)} address.";
         });
         return;
       }
@@ -1342,7 +1412,8 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
     final addr = acct?.address ?? '';
     if (!mounted) return;
     if (addr.isEmpty) {
-      setState(() => _error = 'Unlock the wallet to receive the network coin first.');
+      setState(() =>
+          _error = 'Unlock the wallet to receive the network coin first.');
       return;
     }
     // A small, practical minimum for a handful of transactions.
@@ -1420,7 +1491,8 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
                 Expanded(
                   child: BkButton.secondary(
                     label: 'Back',
-                    onPressed: _busy ? null : () => setState(() => _built = null),
+                    onPressed:
+                        _busy ? null : () => setState(() => _built = null),
                   ),
                 ),
                 BkSpace.hMd,
@@ -1535,7 +1607,8 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
               const Spacer(),
               Flexible(
                 child: BkAmount(
-                  amount: formatUnits(_selectedBase(c).toString(), sel.decimals),
+                  amount:
+                      formatUnits(_selectedBase(c).toString(), sel.decimals),
                   symbol: sel.symbol,
                   chain: sel.chain.isEmpty ? widget.chain : sel.chain,
                   size: BkAmountSize.caption,
@@ -1583,8 +1656,7 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
             BkCard(
               child: Column(
                 children: [
-                  BkKeyValue(
-                      label: 'To', text: _built!.summary.to, mono: true),
+                  BkKeyValue(label: 'To', text: _built!.summary.to, mono: true),
                   const BkDivider(),
                   BkKeyValue(
                     label: 'Amount',
@@ -1604,9 +1676,7 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
                   ),
                   const BkDivider(),
                   BkKeyValue(
-                      label: 'Transaction id',
-                      text: _built!.txid,
-                      mono: true),
+                      label: 'Transaction id', text: _built!.txid, mono: true),
                 ],
               ),
             ),
@@ -1682,7 +1752,8 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
                 compact: true,
                 icon: Icons.lan_outlined,
                 headline: 'No custom networks',
-                body: 'Add one and it uses the same account and address as your '
+                body:
+                    'Add one and it uses the same account and address as your '
                     'other EVM chains.',
               ),
             )
@@ -1734,7 +1805,8 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
     final live = cfg.isLive;
     return BkTile(
       title: 'MoonPay key',
-      subtitle: '${c.hasMoonpayApiKeyOverride ? 'Custom' : 'Default'} · ${cfg.apiKey}',
+      subtitle:
+          '${c.hasMoonpayApiKeyOverride ? 'Custom' : 'Default'} · ${cfg.apiKey}',
       onTap: () => _editMoonpayKeySheet(c),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1762,9 +1834,8 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
     final signer = c.moonpayConfig.signerUrl ?? '';
     return BkTile(
       title: 'MoonPay URL signer',
-      subtitle: signer.isEmpty
-          ? 'Not set — unsigned sandbox links only'
-          : signer,
+      subtitle:
+          signer.isEmpty ? 'Not set — unsigned sandbox links only' : signer,
       onTap: () => _editMoonpaySignerSheet(c),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1865,7 +1936,8 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
               final ok = await bkConfirmDestructive(
                 context,
                 title: 'Remove ${n.name}?',
-                message: 'This removes the network from this wallet. Your funds '
+                message:
+                    'This removes the network from this wallet. Your funds '
                     'are not affected and you can add it again later.',
                 confirmLabel: 'Remove network',
               );
@@ -1882,7 +1954,8 @@ class _EndpointsScreenState extends State<EndpointsScreen> {
 
   Widget _endpointTile(MultichainController c, String chain) {
     final cfg = c.effectiveEndpoint(chain);
-    final isUtxo = chain == 'bitcoin' || chain == 'litecoin' || chain == 'dogecoin';
+    final isUtxo =
+        chain == 'bitcoin' || chain == 'litecoin' || chain == 'dogecoin';
     final value = isUtxo ? (cfg.esplora ?? '') : (cfg.rpcUrl ?? '');
     return BkTile(
       title: kChainLabels[chain] ?? chain,
@@ -2006,8 +2079,7 @@ class _CustomNetworkEditScreenState extends State<CustomNetworkEditScreen> {
       name: _name.text.trim(),
       chainId: int.tryParse(_chainId.text.trim()) ?? -1,
       rpcUrl: _rpc.text.trim(),
-      nativeSymbol:
-          _symbol.text.trim().isEmpty ? 'ETH' : _symbol.text.trim(),
+      nativeSymbol: _symbol.text.trim().isEmpty ? 'ETH' : _symbol.text.trim(),
       decimals: int.tryParse(_decimals.text.trim()) ?? 18,
       explorerUrl: _explorer.text.trim(),
       tokenIndexerUrl: indexer.isEmpty ? null : indexer,
@@ -2027,7 +2099,7 @@ class _CustomNetworkEditScreenState extends State<CustomNetworkEditScreen> {
     if (probed != null && probed != net.chainId) {
       setState(() => _warn =
           'The node reports chain ID $probed, but you entered ${net.chainId}. '
-          'It was saved anyway — double-check the chain ID.');
+              'It was saved anyway — double-check the chain ID.');
     }
     try {
       await c.addCustomNetwork(net,
@@ -2052,7 +2124,8 @@ class _CustomNetworkEditScreenState extends State<CustomNetworkEditScreen> {
   Widget build(BuildContext context) {
     return BkScaffold(
       title: _isEdit ? 'Edit network' : 'Add a network',
-      subtitle: 'Any EVM network. It reuses the account and address you already '
+      subtitle:
+          'Any EVM network. It reuses the account and address you already '
           'have for your other EVM chains.',
       scrollable: true,
       footer: _warn == null
@@ -2071,7 +2144,8 @@ class _CustomNetworkEditScreenState extends State<CustomNetworkEditScreen> {
           if (_error != null) ...[
             BkErrorBanner(
               message: _error!,
-              fix: 'Check the name, chain ID and node address, then save again.',
+              fix:
+                  'Check the name, chain ID and node address, then save again.',
               onDismiss: () => setState(() => _error = null),
             ),
             BkSpace.gapLg,
@@ -2239,7 +2313,9 @@ class _MoonPayRampScreenState extends State<_MoonPayRampScreen> {
           t.cancel();
         }
       }
-      if (tries >= 60) t.cancel(); // ~4 min cap; the webhook may still arrive later
+      if (tries >= 60) {
+        t.cancel(); // ~4 min cap; the webhook may still arrive later
+      }
     });
     setState(() {});
   }
