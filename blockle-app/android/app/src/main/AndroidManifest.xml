@@ -9,6 +9,10 @@
     <!-- Camera for MoonPay buy-with-card identity verification (in-webview KYC). -->
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
+    <!-- Coarse location for the Marketplace cannabis legality gate + nearby
+         stores. COARSE only (no FINE) — a US-state resolution is all we need,
+         and it is fail-closed: deny it and the cannabis category stays hidden. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <application
         android:label="Blockle"
         android:name="${applicationName}"

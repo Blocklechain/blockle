@@ -16,6 +16,7 @@ import 'wallet/wallet_screen.dart';
 import 'blockshot_screen.dart';
 import 'alien_chat_screen.dart';
 import 'pay/pay_screen.dart';
+import 'market/marketplace_screen.dart';
 
 /// A single navigation destination, the one source of truth for both the
 /// collapsible side menu and the bottom bar.
@@ -57,6 +58,7 @@ class HomeScreen extends StatelessWidget {
     LiquidityScreen(), // 8  (Blockle Liquidity — swap BLOCK vs the treasury pools)
     SwapCrossChainScreen(), // 9  (Cross-chain swap — relayer, any coin across chains)
     PayScreen(), // 10 (Blockle Pay — request a payment QR, pay one, prove ownership)
+    MarketplaceScreen(), // 11 (Marketplace — shop local businesses that take crypto)
   ];
 
   static const _dests = <_Dest>[
@@ -82,6 +84,8 @@ class HomeScreen extends StatelessWidget {
         'Trade any coin across chains'),
     _Dest(Icons.qr_code_2_outlined, Icons.qr_code_2, 'Pay',
         'Request a payment, pay a code, prove ownership'),
+    _Dest(Icons.storefront_outlined, Icons.storefront, 'Market',
+        'Shop local businesses that take crypto'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
@@ -95,7 +99,7 @@ class HomeScreen extends StatelessWidget {
   /// silently opens the wrong page, or an out-of-range index crashes the app.
   static const _groups = <_Group>[
     _Group('Your money', [0, 5, 10, 8, 9]),
-    _Group('Trade & build', [2, 6, 7]),
+    _Group('Shop & build', [11, 2, 6, 7]),
     _Group('Explore', [3, 1]),
     _Group('This app', [4]),
   ];
@@ -292,14 +296,16 @@ class _BottomBar extends StatelessWidget {
                     app.setTab(idx);
                   },
                 ),
-              // The custom, larger center action: cross-chain Swap (index 9).
-              _CenterSwapButton(
-                active: current == 9,
+              // The custom, larger center action: the Marketplace (index 11).
+              // Swap used to live here; it now lives in the side menu under
+              // "Your money" and the flagship center slot is the storefront.
+              _CenterMarketButton(
+                active: current == AppState.marketTabIndex,
                 onTap: () {
                   final app = context.read<AppState>();
-                  if (app.tabIndex == 9) return;
+                  if (app.tabIndex == AppState.marketTabIndex) return;
                   BkHaptics.select();
-                  app.setTab(9);
+                  app.setTab(AppState.marketTabIndex);
                 },
               ),
               // Right of it: Bots, then More.
@@ -321,8 +327,8 @@ class _BottomBar extends StatelessWidget {
                 icon: Icons.menu_rounded,
                 label: 'More',
                 // Light "More" up when the active page lives in the menu
-                // (Browser, Accounts, Settings, Liquidity, Blockshot, Alien…).
-                active: !onPrimary && current != 9,
+                // (Browser, Accounts, Settings, Liquidity, Blockshot, Swap…).
+                active: !onPrimary && current != AppState.marketTabIndex,
                 semantics: 'All destinations',
                 onTap: () {
                   BkHaptics.tap();
@@ -403,11 +409,11 @@ class _BarItem extends StatelessWidget {
   }
 }
 
-/// The raised, larger center action on the bottom bar — the flagship cross-chain
-/// Swap. Lifts above the bar (FAB-style) with a brand-filled circle so it reads
-/// as the primary thing to do, while the flat bar items stay quiet.
-class _CenterSwapButton extends StatelessWidget {
-  const _CenterSwapButton({required this.active, required this.onTap});
+/// The raised, larger center action on the bottom bar — the flagship
+/// Marketplace. Lifts above the bar (FAB-style) with a brand-filled circle so
+/// it reads as the primary thing to do, while the flat bar items stay quiet.
+class _CenterMarketButton extends StatelessWidget {
+  const _CenterMarketButton({required this.active, required this.onTap});
   final bool active;
   final VoidCallback onTap;
 
@@ -416,7 +422,7 @@ class _CenterSwapButton extends StatelessWidget {
     return Semantics(
       button: true,
       selected: active,
-      label: 'Swap. Trade any coin across chains',
+      label: 'Market. Shop local businesses that take crypto',
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
@@ -438,12 +444,12 @@ class _CenterSwapButton extends StatelessWidget {
                   boxShadow: BkElev.overlay,
                   border: Border.all(color: Bk.bgBase, width: 3),
                 ),
-                child: const Icon(Icons.swap_horiz_rounded, size: 28, color: Colors.white),
+                child: const Icon(Icons.storefront_rounded, size: 28, color: Colors.white),
               ),
               Transform.translate(
                 offset: const Offset(0, -6),
                 child: Text(
-                  'Swap',
+                  'Market',
                   style: BkType.labelSm.copyWith(
                     color: active ? Bk.brand : Bk.textSecondary,
                     fontWeight: active ? FontWeight.w700 : FontWeight.w600,

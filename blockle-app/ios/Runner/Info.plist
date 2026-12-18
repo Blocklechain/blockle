@@ -53,6 +53,8 @@
 	<string>Blockle needs access to your photos so you can import a QR code image, choose a profile picture, or add a logo when launching a token.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Blockle can save images such as your receive QR code to your photo library.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Blockle uses your approximate location to show the Marketplace stores near you and to unlock the cannabis category only in US states where adult-use is legal. You can deny this — the cannabis category will stay hidden.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<!-- Required before iOS will show the Face ID prompt at all; without it

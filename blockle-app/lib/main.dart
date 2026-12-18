@@ -11,6 +11,7 @@ import 'state/swap_controller.dart';
 import 'state/wallet_controller.dart';
 import 'state/liquidity_controller.dart';
 import 'state/dev_settings.dart';
+import 'controllers/marketplace_controller.dart';
 import 'services/local_notifications.dart';
 import 'services/background_sync.dart';
 import 'theme.dart';
@@ -118,6 +119,13 @@ void main() {
         ChangeNotifierProvider<LiquidityService>.value(value: LiquidityService.instance),
         // Developer mode gate (off by default) — Developer Tools + testnets.
         ChangeNotifierProvider<DevSettings>.value(value: DevSettings.instance),
+        // The in-app Marketplace: live business directory (categories + stores)
+        // from blockle.org/api/market/*. Created lazily and left unloaded until
+        // the user opens the Market tab, so it never touches device location at
+        // app launch (IndexedStack builds every tab up front).
+        ChangeNotifierProvider<MarketplaceController>(
+          create: (_) => MarketplaceController(),
+        ),
       ],
       child: const BlockleApp(),
     ),
