@@ -5,6 +5,7 @@
 
 import 'dart:convert';
 
+import 'package:blockle_app/multichain/chains/chain_adapter.dart';
 import 'package:blockle_app/multichain/chains/registry.dart';
 import 'package:blockle_app/services/transports.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -86,6 +87,91 @@ void main() {
       final fn = esploraGet('https://esplora/api',
           send: (req) async => const HttpReply(404, 'missing'));
       expect(() => fn('/address/x'), throwsStateError);
+    });
+  });
+
+  group('typedPost shaping', () {
+    test('POSTs with the explicit content-type and does NOT throw on 4xx', () async {
+      HttpReq? seen;
+      final fn = typedPost('https://provider', 'application/json', send: (req) async {
+        seen = req;
+        return const HttpReply(400, '{"error":"bad"}');
+      });
+      // A 4xx must NOT throw — the account-model adapters parse the provider's
+      // own error document themselves.
+      final out = await fn('/submit', '{"x":1}');
+      expect(out, '{"error":"bad"}');
+      expect(seen!.method, 'POST');
+      expect(seen!.url, 'https://provider/submit');
+      expect(seen!.headers['content-type'], 'application/json');
+      expect(seen!.body, '{"x":1}');
+    });
+  });
+
+  // Regression guard for the broadcast-transport content-type defect: the
+  // generic text/plain esploraPost was injected into the account-model chains,
+  // overriding each adapter's correct content-type. Koios 404s on text/plain
+  // (verified against the live host), breaking Cardano getBalance AND buildSend;
+  // Horizon and octez reject a mis-typed broadcast. buildWiredRegistry must wire
+  // each of these three with its own content-type.
+  group('buildWiredRegistry content-types (account-model chains)', () {
+    HttpReq firstPost(List<HttpReq> reqs) =>
+        reqs.firstWhere((r) => r.method == 'POST');
+
+    test('Cardano reads (POST /address_utxos) use application/json, not text/plain',
+        () async {
+      final reqs = <HttpReq>[];
+      final reg = buildWiredRegistry(send: (req) async {
+        reqs.add(req);
+        return const HttpReply(200, '[]'); // empty UTXO set -> zero balance
+      });
+      await reg.get('cardano').getBalance(
+          'addr1qxck2nvul0ptkc2dgw3y9mr8u5dknvzw6hr02lv5x3ndlt0trp6vcl9fydj5a5fy8e2m3hwq07h3n5vr0q4q0zqgqsq0kp0wh');
+      final post = firstPost(reqs);
+      expect(post.url, contains('/address_utxos'));
+      expect(post.headers['content-type'], 'application/json');
+    });
+
+    test('Stellar broadcast (POST /transactions) uses x-www-form-urlencoded',
+        () async {
+      final reqs = <HttpReq>[];
+      final reg = buildWiredRegistry(send: (req) async {
+        reqs.add(req);
+        return const HttpReply(200, '{"hash":"h","successful":true}');
+      });
+      final res = await reg.get('stellar').broadcast(const BuiltTx(
+            chain: 'stellar',
+            raw: 'AAAAAgAAAA==', // a base64 envelope (content is irrelevant here)
+            txid: 'tx',
+            fee: '100',
+            summary: SendRequest(to: 'G', amount: '1'),
+          ));
+      expect(res.accepted, isTrue);
+      final post = firstPost(reqs);
+      expect(post.url, contains('/transactions'));
+      expect(post.headers['content-type'], 'application/x-www-form-urlencoded');
+      expect(post.body, startsWith('tx=')); // form field
+    });
+
+    test('Tezos broadcast (POST /injection/operation) uses application/json',
+        () async {
+      final reqs = <HttpReq>[];
+      final reg = buildWiredRegistry(send: (req) async {
+        reqs.add(req);
+        return const HttpReply(200, '"opABC"');
+      });
+      final res = await reg.get('tezos').broadcast(const BuiltTx(
+            chain: 'tezos',
+            raw: 'deadbeef',
+            txid: 'edsig',
+            fee: '1420',
+            summary: SendRequest(to: 'tz1', amount: '1'),
+          ));
+      expect(res.txid, 'opABC');
+      final post = firstPost(reqs);
+      expect(post.url, contains('/injection/operation'));
+      expect(post.headers['content-type'], 'application/json');
+      expect(post.body, '"deadbeef"'); // JSON-encoded injection hex
     });
   });
 

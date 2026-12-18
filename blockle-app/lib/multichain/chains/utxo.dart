@@ -579,6 +579,50 @@ String txidOf(int version, List<SignedUtxoInput> signedInputs,
   return c.bytesToHex(c.hash256(nonWit).reversed.toList());
 }
 
+// ---- per-chain minimum-relay fee floor -------------------------------------
+//
+// The fee is otherwise `vbytes * feeRate` with a default feeRate of 10 base
+// units/vByte — fine for Bitcoin-class chains (min relay ~1 sat/vB) but FAR
+// below the min-relay / dust-relay policy of the Dogecoin family, whose nodes
+// reject such a transaction outright ("min relay fee not met") so the send
+// never propagates. This floor clamps the computed fee UP to a safe per-chain
+// minimum total fee (in the coin's base units) so a standard send is always
+// relayable. Values (conservative — clears min-relay for any standard-size tx,
+// i.e. up to ~10 kB — not tuned for mining priority):
+//
+//  • Dogecoin — Dogecoin Core (post-1.14.5): min relay 0.001 DOGE/kB,
+//    recommended 0.01 DOGE/kB. 0.01 DOGE (1,000,000 koinu) is the de-facto
+//    network minimum and clears min-relay for any standard tx.
+//  • Dingocoin / Pepecoin — Dogecoin forks that kept its fee schedule → same.
+//  • Raptoreum (Dash-derived) / Neoxa, Meowcoin (Ravencoin-derived) — min relay
+//    unverified but non-trivial; a conservative 0.001-coin floor stays safely
+//    above a Bitcoin-class min relay without overpaying.
+//  • Perbug / Bitcoin / Litecoin / BCH — Bitcoin-class (min relay ~1 sat/vB);
+//    the 10-unit/vByte default already clears it, so the small floor only guards
+//    a pathologically low feeRate override.
+const Map<String, int> minRelayFeeFloor = {
+  'dogecoin': 1000000, // 0.01 DOGE
+  'dingocoin': 1000000, // 0.01 DINGO (Dogecoin fork)
+  'pepecoin': 1000000, // 0.01 PEP (Dogecoin lineage)
+  'raptoreum': 100000, // 0.001 RTM
+  'neoxa': 100000, // 0.001 NEOX
+  'meowcoin': 100000, // 0.001 MEWC
+  'perbug': 1000, // Bitcoin-class
+  'bitcoin': 1000, // Bitcoin-class
+  'litecoin': 1000, // Litecoin (Bitcoin-class min relay)
+  'bitcoincash': 1000, // Bitcoin-class
+};
+
+/// The minimum total fee (base units) a relayable [net] tx must pay.
+BigInt feeFloorFor(UtxoNetwork net) =>
+    BigInt.from(minRelayFeeFloor[net.id] ?? 0);
+
+/// Clamp a feeRate-derived [fee] UP to [net]'s min-relay floor.
+BigInt clampFeeToFloor(BigInt fee, UtxoNetwork net) {
+  final floor = feeFloorFor(net);
+  return fee < floor ? floor : fee;
+}
+
 // ---- coin selection (accumulative) -----------------------------------------
 class CoinSelection {
   CoinSelection(this.chosen, this.fee, this.sum);
@@ -600,11 +644,14 @@ CoinSelection selectCoins(List<Map<String, dynamic>> utxos, BigInt target,
     chosen.add(u);
     sum += BigInt.parse(u['value'].toString());
     final vbytes = base + chosen.length * inVbytes + 34;
-    final fee = BigInt.from((vbytes * feeRate).ceil());
+    // Clamp UP to the chain's min-relay floor so selection covers the fee that
+    // will actually be paid (a Dogecoin-family tx at the default feeRate is
+    // otherwise below min relay and rejected).
+    final fee = clampFeeToFloor(BigInt.from((vbytes * feeRate).ceil()), net);
     if (sum >= target + fee) return CoinSelection(chosen, fee, sum);
   }
   final vbytes = base + chosen.length * inVbytes;
-  final fee = BigInt.from((vbytes * feeRate).ceil());
+  final fee = clampFeeToFloor(BigInt.from((vbytes * feeRate).ceil()), net);
   if (sum >= target + fee) return CoinSelection(chosen, fee, sum);
   throw StateError('insufficient funds');
 }
@@ -651,7 +698,9 @@ BuiltUtxoTx buildAndSign(UtxoNetwork net, hd.HdNode node, String fromAddress,
         BigInt.zero, (a, u) => a + BigInt.parse(u['value'].toString()));
     final inVbytes = net.segwit ? 68 : 148;
     final vbytes = 10 + 34 + chosen.length * inVbytes; // overhead + 1 output + inputs
-    feeAmt = BigInt.from((vbytes * feeRate).ceil());
+    // Same min-relay floor as a normal send — a Dogecoin-family drain at the
+    // default feeRate is otherwise below min relay and rejected.
+    feeAmt = clampFeeToFloor(BigInt.from((vbytes * feeRate).ceil()), net);
     amount = inSum - feeAmt;
     if (amount <= BigInt.zero) {
       throw StateError('Balance too low to cover the network fee.');
