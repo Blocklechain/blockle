@@ -23,6 +23,7 @@ import '../../ui/components.dart';
 import '../../ui/motion.dart';
 import '../../ui/tokens.dart';
 import 'market_map.dart';
+import 'my_orders_screen.dart';
 import 'store_detail_screen.dart';
 import 'store_widgets.dart';
 
@@ -84,6 +85,15 @@ class _MarketplaceScreenState extends State<MarketplaceScreen> {
       subtitle: 'Shop local businesses that take crypto',
       showBack: false,
       padded: false,
+      actions: [
+        BkIconButton(
+          icon: Icons.receipt_long_outlined,
+          tooltip: 'My orders',
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const MyOrdersScreen()),
+          ),
+        ),
+      ],
       child: Column(
         children: [
           _Filters(

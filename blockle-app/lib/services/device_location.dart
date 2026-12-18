@@ -44,3 +44,33 @@ Future<GeoPoint?> resolveDeviceLocation() async {
     return null;
   }
 }
+
+/// A PRECISE, fresh fix for live driver-location sharing. Unlike
+/// [resolveDeviceLocation] (coarse jurisdiction), this asks for high accuracy
+/// and a fresh position, because the customer's map needs the real pin. Still
+/// fail-closed: service off / permission denied / timeout / error → null, and
+/// the caller simply skips that update.
+Future<GeoPoint?> resolveDeviceLocationPrecise() async {
+  try {
+    if (!await Geolocator.isLocationServiceEnabled()) return null;
+
+    var perm = await Geolocator.checkPermission();
+    if (perm == LocationPermission.denied) {
+      perm = await Geolocator.requestPermission();
+    }
+    if (perm == LocationPermission.denied ||
+        perm == LocationPermission.deniedForever) {
+      return null;
+    }
+
+    final pos = await Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        timeLimit: Duration(seconds: 12),
+      ),
+    );
+    return GeoPoint(pos.latitude, pos.longitude);
+  } catch (_) {
+    return null;
+  }
+}

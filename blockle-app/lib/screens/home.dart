@@ -17,6 +17,7 @@ import 'blockshot_screen.dart';
 import 'alien_chat_screen.dart';
 import 'pay/pay_screen.dart';
 import 'market/marketplace_screen.dart';
+import 'business/business_screen.dart';
 
 /// A single navigation destination, the one source of truth for both the
 /// collapsible side menu and the bottom bar.
@@ -160,6 +161,28 @@ class _SideMenu extends StatelessWidget {
         ));
       }
     }
+
+    // "For Business" is a PUSHED section, not an IndexedStack tab: it owns its
+    // own merchant-session controller and lives above the tab shell, so it does
+    // not disturb the hardcoded tab indices (browserTabIndex, payTabIndex…).
+    rows.add(const Padding(
+      padding: EdgeInsets.fromLTRB(
+          BkSpace.lg, BkSpace.lg, BkSpace.lg, BkSpace.xs),
+      child: Text('FOR BUSINESS', style: BkType.labelSm),
+    ));
+    rows.add(_MenuRow(
+      dest: const _Dest(Icons.store_mall_directory_outlined,
+          Icons.store_mall_directory, 'For Business',
+          'Manage your store’s orders & deliveries'),
+      active: false,
+      onTap: () {
+        BkHaptics.select();
+        Navigator.of(context).pop(); // close the drawer first
+        Navigator.of(context).push(
+          MaterialPageRoute(builder: (_) => const BusinessScreen()),
+        );
+      },
+    ));
 
     return Drawer(
       backgroundColor: Bk.bgSunken,
