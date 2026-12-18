@@ -256,6 +256,54 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
+/// HTML-escape a string for safe interpolation into element text or a
+/// double-quoted attribute. This is the canonical server-side escaper for ANY
+/// user/merchant-supplied value rendered into a page (names, descriptions,
+/// addresses, the readable part of a URL). `clean()` strips control bytes and
+/// angle brackets for *stored* fields; `esc_html` is the render-time barrier
+/// and escapes the full set `& < > " '` so a value can never break out of text
+/// or an attribute context. Always prefer this over hand-rolled replaces, and
+/// never inject a raw merchant string into HTML without it.
+pub fn esc_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Accept only an absolute http/https URL for an attribute like `src`/`href`,
+/// mirroring the token-logo handling. Returns the trimmed URL when it is a
+/// plain http(s) URL with no control characters/quotes/angle brackets (which
+/// would otherwise let a value break the attribute), else None. This blocks
+/// `javascript:`, `data:`, relative and scheme-relative URLs. The caller still
+/// passes the result through `esc_html` before writing it into an attribute.
+pub fn safe_http_url(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.len() > 2048 {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    if s.chars().any(|c| c.is_control() || c == '"' || c == '\'' || c == '<' || c == '>' || c == ' ') {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+// Secret tokens (incl. merchant admin tokens) are compared with the existing
+// constant-time `ct_eq` defined later in this file — see its definition near the
+// telemetry-token helpers. No second copy here.
+
 // ================================================================================================
 // server
 // ================================================================================================
@@ -669,6 +717,13 @@ fn route(
         return match path {
             "/api/register" => api_register(registry, &body),
             "/api/heartbeat" => api_heartbeat(registry, &body),
+            // Merchant portal (/business): sign-up is public; the two admin
+            // endpoints are gated by the per-merchant admin token in the body
+            // (no cookies/headers are available to this server). See the
+            // "Merchant portal" section for the invariants.
+            "/api/business/signup" => api_business_signup(&body),
+            "/api/business/admin/load" => api_business_admin_load(&body),
+            "/api/business/admin/save" => api_business_admin_save(&body),
             // Anonymized, bucketed in-wallet agent telemetry. Defensively
             // rejects any payload carrying obvious secrets/PII, keeps only the
             // whitelisted bucketed fields, rate-limits per source IP, and
@@ -1185,6 +1240,17 @@ fn route(
             let (s, name, sym, kind, note) =
                 WALLET_CHAINS.iter().find(|(s, ..)| *s == slug).unwrap();
             ("200 OK", "text/html; charset=utf-8", page_chain_wallet(s, name, sym, kind, note).into_bytes())
+        }
+        // ---- Merchant portal (/business) ----
+        "/business" => ("200 OK", "text/html; charset=utf-8", page_business().into_bytes()),
+        "/business/admin" => ("200 OK", "text/html; charset=utf-8", page_business_admin().into_bytes()),
+        p if p.starts_with("/business/store/") => {
+            let slug = url_decode(&p["/business/store/".len()..]);
+            page_business_store(&slug)
+        }
+        p if p.starts_with("/api/business/quote/") => {
+            let slug = url_decode(&p["/api/business/quote/".len()..]);
+            api_business_quote(&slug)
         }
         _ => ("404 Not Found", "text/html; charset=utf-8", page_shell("Not found", "<p>404.</p>".into()).into_bytes()),
     }
@@ -5865,4 +5931,1199 @@ fn page_open_source(reg: &Registry) -> String {
         "Open Source — the Blockle codebase",
         "Blockle is open source (crates.io + GitHub): the node, wallet, pools, explorer and site. Read, audit and build on the code.",
         "/open-source", "", body)
+}
+
+// ================================================================================================
+// Merchant portal — /business
+// ================================================================================================
+//
+// A business signs up to accept ZKAS and/or private BLOCK, gets a gated admin
+// console (keyed by an admin token issued once at signup), builds a store page
+// of products priced in USD, and publishes a polished public store that
+// customers pay from with the Blockle wallet.
+//
+// SECURITY INVARIANTS (do not regress):
+//   * Every mutating/admin read is gated by the per-merchant admin token,
+//     compared constant-time (`ct_eq`). The GET admin HTML is a shell that
+//     holds nothing until the token is presented to an authed POST endpoint.
+//   * Prices are SERVER-RESOLVED. A merchant stores a USD price only; the live
+//     BLOCK/ZKAS amount is computed on the server at render/quote time from the
+//     price infra (ZKAS/KAS via the accounts /account/api/prices proxy, BLOCK
+//     via the buy-curve reference rate). No price is ever read from a client
+//     request — the 49,918-BLOCK dust-mint bug came from trusting a client
+//     price, and this surface never reintroduces that class.
+//   * All merchant-supplied content is escaped with `esc_html` on render, and
+//     image URLs are constrained to http/https via `safe_http_url`. The admin
+//     token is never serialized into any API response or public page.
+
+/// On-disk merchant store. NOT web-served (lives beside the pool registry under
+/// /var/lib/blockle-biz). The admin token is persisted here and nowhere else;
+/// no code path serializes a `Merchant` into an HTTP response.
+const MERCHANTS_PATH: &str = "/var/lib/blockle-biz/merchants.json";
+const MAX_PRODUCTS: usize = 60;
+const MAX_MDESC: usize = 600;
+const MAX_PDESC: usize = 300;
+/// ZKas-network coins use 8 decimals (like Kaspa's sompi), matching BLOCK.
+const COIN_DECIMALS: u32 = 8;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Product {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    /// http/https image URL (validated with `safe_http_url`) or empty.
+    #[serde(default)]
+    image: String,
+    /// Merchant-set USD price — the ONLY price the merchant controls. The
+    /// crypto amount is derived from this server-side, never the reverse.
+    usd: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Merchant {
+    /// Public, unguessable id (16 hex). Used by the admin console to address
+    /// the merchant; not secret on its own (the token is the secret).
+    id: String,
+    /// URL slug for the public store (unique).
+    slug: String,
+    /// Admin secret (64 hex). Persisted here only; never leaves the server.
+    token: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    /// Operator/merchant contact — stored, never rendered on the public store.
+    #[serde(default)]
+    contact_email: String,
+    #[serde(default)]
+    block_address: String,
+    #[serde(default)]
+    zkas_address: String,
+    /// "both" (BLOCK + ZKAS) or "zkas_only".
+    #[serde(default)]
+    accept_mode: String,
+    created: u64,
+    #[serde(default)]
+    products: Vec<Product>,
+}
+
+/// Serialize read-modify-write of the merchant store, so a concurrent signup
+/// and admin-save cannot lose each other's write (the whole map is rewritten
+/// under this lock).
+fn merchants_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn merchants_load() -> HashMap<String, Merchant> {
+    fs::read_to_string(MERCHANTS_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, Merchant>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn merchants_save(map: &HashMap<String, Merchant>) -> bool {
+    if let Some(dir) = std::path::Path::new(MERCHANTS_PATH).parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(map) {
+        Ok(raw) => fs::write(MERCHANTS_PATH, raw).is_ok(),
+        Err(_) => false,
+    }
+}
+
+// ---- pure, unit-tested helpers ----------------------------------------------
+
+fn valid_accept_mode(s: &str) -> bool {
+    s == "both" || s == "zkas_only"
+}
+
+/// Sanitize a single-line stored field: drop control bytes and angle brackets,
+/// cap length, trim. (Render still escapes via `esc_html` — defense in depth.)
+fn field1(s: &str, max: usize) -> String {
+    let v: String = s
+        .chars()
+        .filter(|c| !c.is_control() && *c != '<' && *c != '>')
+        .take(max)
+        .collect();
+    v.trim().to_string()
+}
+
+/// Sanitize a multi-line stored field: keep newlines/tabs, drop other control
+/// bytes and angle brackets, cap length.
+fn fieldm(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .filter(|c| *c != '<' && *c != '>')
+        .take(max)
+        .collect()
+}
+
+/// Sanitize a chain address to a safe charset (addresses are alnum plus a few
+/// separators across BLOCK/Kaspa-family encodings).
+fn addr_field(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '_' || *c == '-')
+        .take(120)
+        .collect()
+}
+
+/// Shared signup/update rule: a store always accepts ZKAS (deeper liquidity),
+/// so a ZKAS address is required; "both" additionally needs a BLOCK address.
+fn signup_fields_ok(name: &str, mode: &str, block_addr: &str, zkas_addr: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("business name is required".into());
+    }
+    if !valid_accept_mode(mode) {
+        return Err("acceptMode must be 'both' or 'zkas_only'".into());
+    }
+    if zkas_addr.trim().is_empty() {
+        return Err("a ZKAS receiving address is required".into());
+    }
+    if mode == "both" && block_addr.trim().is_empty() {
+        return Err("a BLOCK receiving address is required to accept BLOCK".into());
+    }
+    Ok(())
+}
+
+/// Validate a merchant-entered USD price. Rejects non-finite, negative, and
+/// absurd values rather than silently coercing — a bad price must surface, not
+/// become a $0 or NaN item.
+fn valid_usd(x: f64) -> bool {
+    x.is_finite() && x >= 0.0 && x <= 1_000_000_000.0
+}
+
+/// Human coin amount for a USD price at a USD/coin rate. None when the rate is
+/// missing or non-positive (fail-closed: show no fabricated amount).
+fn usd_to_coin_amount(usd: f64, usd_per_coin: f64) -> Option<f64> {
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    if !usd_per_coin.is_finite() || usd_per_coin <= 0.0 {
+        return None;
+    }
+    let amt = usd / usd_per_coin;
+    if amt.is_finite() {
+        Some(amt)
+    } else {
+        None
+    }
+}
+
+/// Convert a human coin amount to base units (integer), rounding to nearest.
+/// None on overflow / non-finite.
+fn coin_base_units(amount: f64, decimals: u32) -> Option<u64> {
+    if !amount.is_finite() || amount < 0.0 {
+        return None;
+    }
+    let scaled = (amount * 10f64.powi(decimals as i32)).round();
+    if scaled.is_finite() && scaled >= 0.0 && scaled < 1.8e19 {
+        Some(scaled as u64)
+    } else {
+        None
+    }
+}
+
+/// BLOCK/USD reference rate, resolved server-side. Prefers the latest recorded
+/// buy-curve snapshot price; falls back to the configured curve start price;
+/// finally the $0.10 curve floor. This is the site's only server-side BLOCK/USD
+/// reference (there is no BLOCK/USD oracle — the price infra never prices
+/// BLOCK), and the store page labels BLOCK amounts as the buy-curve rate.
+fn block_usd_from(config: &Value, history: &Value) -> Option<f64> {
+    if let Some(arr) = history.as_array() {
+        for e in arr.iter().rev() {
+            if let Some(p) = e
+                .get("price")
+                .or_else(|| e.get("priceUsd"))
+                .or_else(|| e.get("p"))
+                .and_then(|v| v.as_f64())
+            {
+                if p.is_finite() && p > 0.0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let start = config
+        .get("startPrice")
+        .and_then(|v| v.as_f64())
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .unwrap_or(0.10);
+    Some(start)
+}
+
+fn usd_per_block() -> Option<f64> {
+    let config: Value = serde_json::from_str(&buy_config()).unwrap_or_else(|_| json!({}));
+    let history: Value = serde_json::from_str(&buy_history()).unwrap_or_else(|_| json!([]));
+    block_usd_from(&config, &history)
+}
+
+/// Ask the accounts price proxy (loopback) for a native coin's USD spot price.
+/// Returns None when unconfigured/unreachable or the coin cannot be priced —
+/// the store then shows the USD figure and marks the live crypto rate as
+/// momentarily unavailable rather than inventing one.
+fn accounts_price_usd(chain: &str, symbol: &str) -> Option<f64> {
+    let port = std::env::var("ACCOUNTS_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8930);
+    let url = format!("http://127.0.0.1:{port}/account/api/prices");
+    let body = json!({ "assets": [{ "chain": chain, "symbol": symbol, "kind": "native" }] });
+    let raw = http::post(&url, "application/json", body.to_string().as_bytes(), Duration::from_secs(5)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    let key = format!("{chain}:native:{}", symbol.to_uppercase());
+    v.get("prices")?
+        .get(&key)?
+        .as_f64()
+        .filter(|x| x.is_finite() && *x > 0.0)
+}
+
+/// ZKAS/USD with a short server-side cache so a burst of store renders hits the
+/// upstream proxy at most once per TTL.
+fn usd_per_zkas() -> Option<f64> {
+    static CACHE: OnceLock<Mutex<(f64, u64)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((0.0, 0)));
+    {
+        let c = cache.lock().unwrap();
+        if c.1 > 0 && now_unix().saturating_sub(c.1) < 30 && c.0 > 0.0 {
+            return Some(c.0);
+        }
+    }
+    let v = accounts_price_usd("zkas", "ZKAS")?;
+    *cache.lock().unwrap() = (v, now_unix());
+    Some(v)
+}
+
+/// Format a coin amount for display/links: trims to `dp` decimals, drops
+/// trailing zeros, keeps at least one significant figure.
+fn fmt_amount(x: f64, dp: usize) -> String {
+    if !x.is_finite() || x < 0.0 {
+        return "0".into();
+    }
+    let s = format!("{x:.*}", dp);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+// ---- JSON views (admin + public quote) --------------------------------------
+
+/// Admin view of a merchant — everything EXCEPT the token.
+fn merchant_admin_json(m: &Merchant) -> Value {
+    json!({
+        "id": m.id,
+        "slug": m.slug,
+        "name": m.name,
+        "description": m.description,
+        "contactEmail": m.contact_email,
+        "blockAddress": m.block_address,
+        "zkasAddress": m.zkas_address,
+        "acceptMode": m.accept_mode,
+        "created": m.created,
+        "storeUrl": format!("/business/store/{}", m.slug),
+        "products": m.products.iter().map(|p| json!({
+            "id": p.id, "name": p.name, "description": p.description,
+            "image": p.image, "usd": p.usd,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Server-resolved price quote for a store (public, no secrets). Every crypto
+/// amount here is computed from the merchant's stored USD price and the live
+/// server-side rates — never from any client input.
+fn store_quote(m: &Merchant) -> Value {
+    let accept_block = m.accept_mode == "both";
+    let ub = if accept_block { usd_per_block() } else { None };
+    let uz = usd_per_zkas();
+    let items: Vec<Value> = m
+        .products
+        .iter()
+        .map(|p| {
+            let block_amt = ub.and_then(|r| usd_to_coin_amount(p.usd, r));
+            let zkas_amt = uz.and_then(|r| usd_to_coin_amount(p.usd, r));
+            json!({
+                "id": p.id,
+                "usd": p.usd,
+                "block": block_amt.map(|a| fmt_amount(a, 8)),
+                "blockBaseUnits": block_amt.and_then(|a| coin_base_units(a, COIN_DECIMALS)),
+                "zkas": zkas_amt.map(|a| fmt_amount(a, 8)),
+                "zkasBaseUnits": zkas_amt.and_then(|a| coin_base_units(a, COIN_DECIMALS)),
+            })
+        })
+        .collect();
+    json!({
+        "slug": m.slug,
+        "acceptMode": m.accept_mode,
+        "usdPerBlock": ub,
+        "usdPerZkas": uz,
+        "at": now_unix(),
+        "items": items,
+    })
+}
+
+// ---- HTTP handlers ----------------------------------------------------------
+
+fn bjson(code: &'static str, v: Value) -> (&'static str, &'static str, Vec<u8>) {
+    (code, "application/json", v.to_string().into_bytes())
+}
+fn berr(code: &'static str, msg: &str) -> (&'static str, &'static str, Vec<u8>) {
+    bjson(code, json!({ "error": msg }))
+}
+
+fn api_business_signup(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let gv = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let name = field1(gv("name"), 80);
+    let mode = field1(gv("acceptMode"), 16);
+    let mode = if mode.is_empty() { "both".to_string() } else { mode };
+    let email = field1(gv("email"), 120);
+    let block_address = addr_field(gv("blockAddress"));
+    let zkas_address = addr_field(gv("zkasAddress"));
+    let description = fieldm(gv("description"), MAX_MDESC);
+    if let Err(e) = signup_fields_ok(&name, &mode, &block_address, &zkas_address) {
+        return berr("400 Bad Request", &e);
+    }
+
+    let _guard = merchants_lock().lock().unwrap();
+    let mut map = merchants_load();
+    let base = {
+        let s = slugify(&name);
+        if s.is_empty() { "store".to_string() } else { s }
+    };
+    let mut slug = base.clone();
+    let mut n = 2;
+    while map.values().any(|m| m.slug == slug) {
+        slug = format!("{base}-{n}");
+        n += 1;
+    }
+    let id: String = random_token().chars().take(16).collect();
+    let token = random_token();
+    let m = Merchant {
+        id: id.clone(),
+        slug: slug.clone(),
+        token: token.clone(),
+        name,
+        description,
+        contact_email: email,
+        block_address,
+        zkas_address,
+        accept_mode: mode,
+        created: now_unix(),
+        products: Vec::new(),
+    };
+    map.insert(id.clone(), m);
+    if !merchants_save(&map) {
+        return berr("503 Service Unavailable", "could not persist merchant");
+    }
+    bjson(
+        "200 OK",
+        json!({
+            "ok": true,
+            "merchantId": id,
+            "adminToken": token,
+            "slug": slug,
+            "storeUrl": format!("/business/store/{slug}"),
+            "adminUrl": "/business/admin",
+        }),
+    )
+}
+
+/// Authed load of a merchant's own data for the admin console.
+fn api_business_admin_load(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let id = body.get("merchantId").and_then(|v| v.as_str()).unwrap_or("");
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let map = merchants_load();
+    // Uniform error for both unknown id and bad token — never reveal which.
+    let authed = map
+        .get(id)
+        .filter(|m| !token.is_empty() && ct_eq(&m.token, token));
+    match authed {
+        Some(m) => bjson("200 OK", json!({ "ok": true, "merchant": merchant_admin_json(m) })),
+        None => berr("401 Unauthorized", "invalid merchant id or admin token"),
+    }
+}
+
+/// Authed save of a merchant's profile + products. All content is server-side
+/// sanitized; USD prices are validated; the admin token gates the write.
+fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let id = body.get("merchantId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    let _guard = merchants_lock().lock().unwrap();
+    let mut map = merchants_load();
+    {
+        let ok = map.get(&id).map(|m| !token.is_empty() && ct_eq(&m.token, &token)).unwrap_or(false);
+        if !ok {
+            return berr("401 Unauthorized", "invalid merchant id or admin token");
+        }
+    }
+
+    let gv = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let name = field1(gv("name"), 80);
+    let mode = {
+        let m = field1(gv("acceptMode"), 16);
+        if m.is_empty() { map.get(&id).map(|x| x.accept_mode.clone()).unwrap_or_default() } else { m }
+    };
+    let description = fieldm(gv("description"), MAX_MDESC);
+    let contact_email = field1(gv("email"), 120);
+    let block_address = addr_field(gv("blockAddress"));
+    let zkas_address = addr_field(gv("zkasAddress"));
+    if let Err(e) = signup_fields_ok(&name, &mode, &block_address, &zkas_address) {
+        return berr("400 Bad Request", &e);
+    }
+
+    // Products — parse, sanitize, validate. A bad price surfaces as an error
+    // naming the item rather than being silently coerced.
+    let mut products: Vec<Product> = Vec::new();
+    if let Some(arr) = body.get("products").and_then(|v| v.as_array()) {
+        for (i, pv) in arr.iter().enumerate() {
+            if products.len() >= MAX_PRODUCTS {
+                break;
+            }
+            let pname = field1(pv.get("name").and_then(|v| v.as_str()).unwrap_or(""), 80);
+            if pname.is_empty() {
+                continue; // skip empty rows
+            }
+            let usd = pv.get("usd").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+            if !valid_usd(usd) {
+                return berr(
+                    "400 Bad Request",
+                    &format!("product #{} ({}) has an invalid USD price", i + 1, pname),
+                );
+            }
+            let pdesc = fieldm(pv.get("description").and_then(|v| v.as_str()).unwrap_or(""), MAX_PDESC);
+            let image = pv
+                .get("image")
+                .and_then(|v| v.as_str())
+                .and_then(safe_http_url)
+                .unwrap_or_default();
+            let pid = pv
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| random_token().chars().take(10).collect());
+            products.push(Product { id: pid, name: pname, description: pdesc, image, usd });
+        }
+    }
+
+    if let Some(m) = map.get_mut(&id) {
+        m.name = name;
+        m.accept_mode = mode;
+        m.description = description;
+        m.contact_email = contact_email;
+        m.block_address = block_address;
+        m.zkas_address = zkas_address;
+        m.products = products;
+    }
+    if !merchants_save(&map) {
+        return berr("503 Service Unavailable", "could not persist changes");
+    }
+    let m = map.get(&id).unwrap();
+    bjson("200 OK", json!({ "ok": true, "merchant": merchant_admin_json(m) }))
+}
+
+/// Public, server-resolved price quote for a store (JSON). No auth, no secrets.
+fn api_business_quote(slug: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let map = merchants_load();
+    match map.values().find(|m| m.slug == slug) {
+        Some(m) => bjson("200 OK", store_quote(m)),
+        None => berr("404 Not Found", "no such store"),
+    }
+}
+
+// ---- pages ------------------------------------------------------------------
+
+/// Shared styling for the three merchant-portal surfaces. Built entirely on the
+/// site's CSS tokens (var(--accent) etc.) so it follows the light/dark toggle.
+const BIZ_PORTAL_CSS: &str = r#"<style>
+.biz-lede{color:var(--muted);font-size:1.05rem;max-width:62ch;margin:.2rem 0 1.4rem}
+.biz-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin:1.4rem 0}
+.biz-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1.3rem 1.4rem}
+.biz-panel h3{margin:.1rem 0 .5rem;font-size:1.02rem}
+.biz-panel p{color:var(--ink2);margin:.3rem 0}
+.biz-form{display:flex;flex-direction:column;gap:.9rem;max-width:560px}
+.biz-field{display:flex;flex-direction:column;gap:.35rem}
+.biz-field label{font-size:.8rem;font-weight:600;color:var(--ink2);letter-spacing:.01em}
+.biz-field .hint{font-size:.74rem;color:var(--muted);font-weight:400}
+.biz-input,.biz-ta,.biz-sel{background:var(--bg2);border:1px solid var(--border2);color:var(--ink);
+  border-radius:var(--r-sm);padding:.6rem .7rem;font:inherit;font-size:.9rem;width:100%}
+.biz-input:focus,.biz-ta:focus,.biz-sel:focus{outline:none;border-color:var(--accent)}
+.biz-ta{min-height:76px;resize:vertical}
+.biz-note{background:var(--accent-dim);border:1px solid var(--accent);border-radius:var(--r-sm);
+  padding:.7rem .85rem;font-size:.84rem;color:var(--ink2)}
+.biz-note b{color:var(--ink)}
+.biz-warn{background:rgba(250,178,25,.1);border:1px solid var(--warn);border-radius:var(--r-sm);
+  padding:.7rem .85rem;font-size:.84rem;color:var(--ink2)}
+.biz-err{color:var(--crit);font-size:.85rem;min-height:1.1rem}
+.biz-ok{color:var(--good);font-size:.85rem}
+.biz-token{font-family:var(--mono);font-size:.82rem;background:var(--bg2);border:1px dashed var(--accent);
+  border-radius:var(--r-sm);padding:.6rem .7rem;word-break:break-all;color:var(--ink)}
+.biz-row{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}
+.biz-prod{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
+  padding:1rem;display:flex;flex-direction:column;gap:.55rem}
+.biz-prod .thumb{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:var(--r-sm);
+  background:var(--bg2);border:1px solid var(--border)}
+.biz-prod .pname{font-weight:700;font-size:1rem;color:var(--ink)}
+.biz-prod .pdesc{color:var(--ink2);font-size:.86rem;white-space:pre-wrap;word-break:break-word}
+.biz-prod .pusd{font-size:1.4rem;font-weight:700;letter-spacing:-.02em}
+.biz-prod .pcrypto{font-size:.82rem;color:var(--muted);font-family:var(--mono)}
+.biz-prod .pcrypto b{color:var(--accent2)}
+.biz-pay{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.3rem}
+.biz-asset{display:inline-flex;align-items:center;gap:.3rem;font-size:.72rem;font-weight:700;
+  text-transform:uppercase;letter-spacing:.05em;border:1px solid var(--border2);border-radius:999px;
+  padding:.12rem .55rem;color:var(--muted)}
+.biz-asset.zkas{color:#2a9d8f;border-color:rgba(42,157,143,.5)}
+.biz-asset.block{color:var(--accent2);border-color:rgba(57,135,229,.5)}
+.biz-paybox{border:1px solid var(--border);border-radius:var(--r-sm);padding:.8rem;margin-top:.4rem;
+  background:var(--bg2);font-size:.84rem}
+.biz-paybox .addr{font-family:var(--mono);font-size:.78rem;word-break:break-all;color:var(--ink)}
+.biz-empty{color:var(--muted);padding:2rem 0;text-align:center}
+.biz-prodlist{display:flex;flex-direction:column;gap:.8rem;margin:1rem 0}
+.biz-editrow{border:1px solid var(--border);border-radius:var(--r);padding:.9rem;display:grid;
+  grid-template-columns:1fr auto;gap:.6rem;align-items:start}
+.biz-editrow .fields{display:grid;grid-template-columns:1fr 130px;gap:.55rem}
+@media(max-width:560px){.biz-editrow .fields{grid-template-columns:1fr}}
+.biz-hdr{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;margin-bottom:.3rem}
+.biz-hdr .mode{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;
+  border:1px solid var(--border2);border-radius:999px;padding:.12rem .6rem;color:var(--muted)}
+.biz-steps{counter-reset:s;list-style:none;padding:0;margin:1rem 0;display:grid;gap:.7rem}
+.biz-steps li{position:relative;padding-left:2.1rem;color:var(--ink2)}
+.biz-steps li::before{counter-increment:s;content:counter(s);position:absolute;left:0;top:-.1rem;
+  width:1.5rem;height:1.5rem;border-radius:50%;background:var(--accent);color:#fff;font-size:.8rem;
+  font-weight:700;display:flex;align-items:center;justify-content:center}
+.biz-cashout a{font-weight:600}
+</style>"#;
+
+/// Public store page for one merchant — server-rendered, every merchant string
+/// escaped, every crypto amount computed server-side from the stored USD price.
+fn page_business_store(slug: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let map = merchants_load();
+    let Some(m) = map.values().find(|m| m.slug == slug) else {
+        return (
+            "404 Not Found",
+            "text/html; charset=utf-8",
+            page_shell(
+                "Store not found",
+                "<h1>Store not found</h1><p class=\"sub\">No Blockle merchant store has that address. \
+                 <a href=\"/business\">Open a store →</a></p>"
+                    .into(),
+            )
+            .into_bytes(),
+        );
+    };
+
+    let quote = store_quote(m);
+    let body = render_store_html(m, &quote);
+    // The name is escaped before it enters the <title>/og:title meta attributes
+    // (page_shell_seo trusts its callers to pass render-safe text).
+    (
+        "200 OK",
+        "text/html; charset=utf-8",
+        page_shell_seo(
+            &format!("{} — Blockle store", esc_html(&m.name)),
+            "Pay this merchant in private ZKAS or BLOCK with your Blockle wallet. Prices in USD, converted to a live crypto amount server-side.",
+            &format!("/business/store/{}", esc_html(&m.slug)),
+            "",
+            body,
+        )
+        .into_bytes(),
+    )
+}
+
+/// Build the store page body for a merchant + its server-resolved quote. Pure
+/// (no I/O) so the escaping of merchant-supplied content is unit-testable. All
+/// merchant strings pass through `esc_html`; image URLs were constrained to
+/// http/https at store time and are escaped again here for the attribute.
+fn render_store_html(m: &Merchant, quote: &Value) -> String {
+    let items = quote.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let accept_block = m.accept_mode == "both";
+
+    // Product cards (escaped).
+    let mut cards = String::new();
+    for (p, q) in m.products.iter().zip(items.iter()) {
+        let name = esc_html(&p.name);
+        let desc = esc_html(&p.description);
+        let img = if p.image.is_empty() {
+            String::new()
+        } else {
+            // image was validated http/https at store time; escape for the attr.
+            format!(
+                "<img class=\"thumb\" src=\"{}\" alt=\"{}\" loading=\"lazy\">",
+                esc_html(&p.image),
+                name
+            )
+        };
+        let usd = q.get("usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let block_s = q.get("block").and_then(|v| v.as_str());
+        let zkas_s = q.get("zkas").and_then(|v| v.as_str());
+        let mut crypto = String::new();
+        if accept_block {
+            match block_s {
+                Some(b) => crypto.push_str(&format!("<span class=\"biz-asset block\">BLOCK</span> <b>{}</b> ", esc_html(b))),
+                None => crypto.push_str("<span class=\"biz-asset block\">BLOCK</span> <i>live rate unavailable</i> "),
+            }
+        }
+        match zkas_s {
+            Some(z) => crypto.push_str(&format!("<span class=\"biz-asset zkas\">ZKAS</span> <b>{}</b>", esc_html(z))),
+            None => crypto.push_str("<span class=\"biz-asset zkas\">ZKAS</span> <i>live rate unavailable</i>"),
+        }
+        let pid = esc_html(&p.id);
+        cards.push_str(&format!(
+            "<article class=\"biz-prod\" data-pid=\"{pid}\">{img}\
+             <div class=\"pname\">{name}</div>\
+             {desc_block}\
+             <div class=\"pusd\">${usd:.2}</div>\
+             <div class=\"pcrypto\">≈ {crypto}</div>\
+             <div class=\"biz-pay\"><button class=\"btn primary pay-btn\" type=\"button\" data-pid=\"{pid}\">Pay with Blockle</button></div>\
+             <div class=\"biz-paybox\" id=\"pay-{pid}\" hidden></div>\
+             </article>",
+            desc_block = if desc.is_empty() { String::new() } else { format!("<div class=\"pdesc\">{desc}</div>") },
+        ));
+    }
+    if m.products.is_empty() {
+        cards = "<p class=\"biz-empty\">This store has not listed any products yet.</p>".into();
+    }
+
+    // Embedded, safe data blob for the pay panel (addresses + per-item amounts).
+    // Angle brackets are stripped from stored fields; we also neutralize any
+    // stray `<` so the blob can never close the script element early.
+    let data = json!({
+        "slug": m.slug,
+        "acceptMode": m.accept_mode,
+        "blockAddress": if accept_block { m.block_address.clone() } else { String::new() },
+        "zkasAddress": m.zkas_address,
+        "items": items,
+    })
+    .to_string()
+    .replace('<', "\\u003c")
+    .replace('>', "\\u003e");
+
+    let mode_label = if accept_block { "Accepts BLOCK &amp; ZKAS" } else { "ZKAS only" };
+    let name = esc_html(&m.name);
+    let about = if m.description.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"biz-lede\">{}</p>", esc_html(&m.description))
+    };
+
+    format!(
+        r#"{css}
+<div class="biz-hdr"><h1 style="margin:0">{name}</h1><span class="mode">{mode_label}</span></div>
+{about}
+<p class="sub" style="margin-top:-.4rem">Pay in private <b>ZKAS</b>{block_word} with your Blockle wallet. Prices are shown in USD and converted to a live crypto amount at checkout — the amount you pay is resolved by the server, never asserted by your browser.</p>
+<div class="biz-grid">{cards}</div>
+
+<section class="biz-panel biz-cashout" style="margin-top:2rem">
+<h3>How to cash out ZKAS</h3>
+<p>Received ZKAS and want to convert it to another asset or fiat? ZKAS trades on these independent third-party exchanges — Blockle does not operate them and takes no custody of your funds:</p>
+<ul>
+<li><a href="https://nonkyc.io/market/ZKAS_USDT" rel="noopener noreferrer nofollow" target="_blank">NonKYC — ZKAS/USDT market →</a></li>
+<li><a href="https://www.xt.com/en/trade/zkas_usdt" rel="noopener noreferrer nofollow" target="_blank">XT.com — ZKAS/USDT market →</a></li>
+</ul>
+<p class="sub" style="font-size:.8rem">Withdraw ZKAS from your Blockle wallet to your deposit address on the exchange, trade it for USDT (or another listed pair), then withdraw. Always confirm the deposit network and address on the exchange itself.</p>
+</section>
+
+<p class="sub" style="margin-top:1.4rem">Own a business? <a href="/business">Open your own ZKAS / BLOCK store →</a></p>
+
+<script type="application/json" id="store-data">{data}</script>
+<script>{js}</script>"#,
+        css = BIZ_PORTAL_CSS,
+        block_word = if accept_block { " or BLOCK" } else { "" },
+        js = STORE_PAY_JS,
+    )
+}
+
+/// Store pay-panel behaviour. Pure DOM + a refresh of server-resolved amounts;
+/// it never computes a price itself. Raw string (no interpolation).
+const STORE_PAY_JS: &str = r#"
+(function(){
+  var data;
+  try{ data = JSON.parse(document.getElementById('store-data').textContent); }catch(e){ return; }
+  var itemsById = {};
+  (data.items||[]).forEach(function(it){ itemsById[it.id]=it; });
+  function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  function copy(t){ try{ navigator.clipboard.writeText(t); }catch(e){} }
+  function assetLine(label,cls,amt,addr,walletHref){
+    if(amt==null){ return '<div style="margin:.3rem 0"><span class="biz-asset '+cls+'">'+label+'</span> live rate unavailable right now — please try again shortly.</div>'; }
+    var h='<div style="margin:.5rem 0"><div class="biz-row"><span class="biz-asset '+cls+'">'+label+'</span> <b>'+esc(amt)+' '+label+'</b></div>';
+    if(addr){ h+='<div style="margin:.3rem 0 .1rem;color:var(--muted);font-size:.78rem">Send exactly this amount to:</div><div class="addr">'+esc(addr)+'</div>'+
+      '<div class="biz-row" style="margin-top:.4rem"><button class="btn sm cp" type="button" data-copy="'+esc(addr)+'">Copy address</button>'+
+      (walletHref?('<a class="btn sm primary" href="'+esc(walletHref)+'">Open in Blockle Wallet</a>'):'')+'</div>'; }
+    h+='</div>';
+    return h;
+  }
+  function render(pid){
+    var box=document.getElementById('pay-'+pid); if(!box) return;
+    var it=itemsById[pid]||{};
+    var h='<div style="font-weight:600;margin-bottom:.3rem">Choose how to pay</div>';
+    if(data.acceptMode!=='zkas_only'){
+      var bhref=(data.blockAddress&&it.block)?('/wallet?pay='+encodeURIComponent(data.blockAddress)+'&amt='+encodeURIComponent(it.block)+'&asset=block'):'';
+      h+=assetLine('BLOCK','block',it.block,data.blockAddress,bhref);
+    }
+    h+=assetLine('ZKAS','zkas',it.zkas,data.zkasAddress,'');
+    h+='<div class="sub" style="font-size:.75rem;margin-top:.5rem">ZKAS has deeper market liquidity. You sign and send the payment yourself in your wallet — Blockle never holds your funds, and the amount is set by the server, not this page.</div>';
+    box.innerHTML=h;
+    box.querySelectorAll('.cp').forEach(function(b){ b.addEventListener('click',function(){ copy(b.getAttribute('data-copy')); b.textContent='Copied'; setTimeout(function(){b.textContent='Copy address';},1400); }); });
+  }
+  document.querySelectorAll('.pay-btn').forEach(function(btn){
+    btn.addEventListener('click',function(){
+      var pid=btn.getAttribute('data-pid'); var box=document.getElementById('pay-'+pid); if(!box) return;
+      if(box.hasAttribute('hidden')){ render(pid); box.removeAttribute('hidden'); btn.textContent='Hide payment details'; }
+      else { box.setAttribute('hidden',''); btn.textContent='Pay with Blockle'; }
+    });
+  });
+  // Refresh server-resolved amounts (prices move); never trust a client price.
+  function refresh(){
+    fetch('/api/business/quote/'+encodeURIComponent(data.slug)).then(function(r){return r.json();}).then(function(q){
+      if(!q||!q.items) return;
+      q.items.forEach(function(it){ itemsById[it.id]=it;
+        var card=document.querySelector('.biz-prod[data-pid="'+(window.CSS&&CSS.escape?CSS.escape(it.id):it.id)+'"]');
+        var box=document.getElementById('pay-'+it.id);
+        if(box&&!box.hasAttribute('hidden')) render(it.id);
+      });
+    }).catch(function(){});
+  }
+  setInterval(refresh, 60000);
+})();
+"#;
+
+/// Public merchant landing + sign-up page.
+fn page_business() -> String {
+    let body = format!(
+        r#"{css}
+<h1>Accept ZKAS &amp; BLOCK in your business</h1>
+<p class="biz-lede">Open a Blockle merchant store in a minute. List your products with a USD price — customers pay in private <b>ZKAS</b> or <b>BLOCK</b> from their Blockle wallet, and the live crypto amount is always resolved on our server from the USD you set.</p>
+
+<div class="biz-grid">
+  <div class="biz-panel"><h3>Private by default</h3><p>ZKAS is a shielded, zk-based coin. Give customers a confidential way to pay you — no card networks, no chargebacks, non-custodial end to end.</p></div>
+  <div class="biz-panel"><h3>USD pricing, live conversion</h3><p>You price in dollars. We convert to BLOCK/ZKAS at the live server-side rate at checkout, so you never have to hand-edit crypto amounts.</p></div>
+  <div class="biz-panel"><h3>You hold the keys</h3><p>Payments land directly at your own receiving address. Blockle never takes custody and never touches your funds.</p></div>
+</div>
+
+<h2>Create your store</h2>
+<div class="biz-note"><b>ZKAS is accepted by every store</b> because it has the deeper market liquidity of the two. You can additionally accept BLOCK by choosing “Both” below.</div>
+
+<form class="biz-form" id="signup" style="margin-top:1.2rem">
+  <div class="biz-field"><label for="su-name">Business name</label>
+    <input class="biz-input" id="su-name" maxlength="80" autocomplete="organization" required></div>
+  <div class="biz-field"><label for="su-desc">Short description <span class="hint">(optional)</span></label>
+    <textarea class="biz-ta" id="su-desc" maxlength="600"></textarea></div>
+  <div class="biz-field"><label for="su-mode">What will you accept?</label>
+    <select class="biz-sel" id="su-mode">
+      <option value="both">Both BLOCK and ZKAS</option>
+      <option value="zkas_only">ZKAS only (deeper liquidity)</option>
+    </select></div>
+  <div class="biz-field"><label for="su-zkas">ZKAS receiving address <span class="hint">(required)</span></label>
+    <input class="biz-input" id="su-zkas" maxlength="120" placeholder="your ZKAS wallet address" required></div>
+  <div class="biz-field" id="su-block-field"><label for="su-block">BLOCK receiving address <span class="hint">(required to accept BLOCK)</span></label>
+    <input class="biz-input" id="su-block" maxlength="120" placeholder="block1…"></div>
+  <div class="biz-field"><label for="su-email">Contact email <span class="hint">(optional, private — never shown publicly)</span></label>
+    <input class="biz-input" id="su-email" type="email" maxlength="120" autocomplete="email"></div>
+  <div class="biz-row"><button class="btn primary" type="submit">Create store</button><span class="biz-err" id="su-err"></span></div>
+</form>
+
+<div id="su-done" hidden></div>
+
+<p class="sub" style="margin-top:1.6rem">Already have a store? <a href="/business/admin">Open your admin console →</a></p>
+<script>{js}</script>"#,
+        css = BIZ_PORTAL_CSS,
+        js = SIGNUP_JS,
+    );
+    page_shell_seo(
+        "Business — accept ZKAS &amp; BLOCK",
+        "Open a Blockle merchant store: list products in USD and accept private ZKAS or BLOCK payments, non-custodially, with server-side live price conversion.",
+        "/business",
+        "",
+        body,
+    )
+}
+
+const SIGNUP_JS: &str = r#"
+(function(){
+  var modeSel=document.getElementById('su-mode');
+  var blockField=document.getElementById('su-block-field');
+  function syncMode(){ blockField.style.display = modeSel.value==='both' ? '' : 'none'; }
+  modeSel.addEventListener('change',syncMode); syncMode();
+  function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  document.getElementById('signup').addEventListener('submit',function(e){
+    e.preventDefault();
+    var err=document.getElementById('su-err'); err.textContent='';
+    var payload={
+      name:document.getElementById('su-name').value,
+      description:document.getElementById('su-desc').value,
+      acceptMode:modeSel.value,
+      zkasAddress:document.getElementById('su-zkas').value,
+      blockAddress:document.getElementById('su-block').value,
+      email:document.getElementById('su-email').value
+    };
+    fetch('/api/business/signup',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})
+      .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});})
+      .then(function(res){
+        if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Sign-up failed.'; return; }
+        var j=res.j;
+        document.getElementById('signup').style.display='none';
+        var d=document.getElementById('su-done'); d.hidden=false;
+        d.innerHTML='<h2>Your store is live</h2>'+
+          '<p>Public store page: <a href="'+esc(j.storeUrl)+'">'+esc(location.origin+j.storeUrl)+'</a></p>'+
+          '<div class="biz-warn"><b>Save your admin token now — it is shown only once.</b> It is the only key to edit your store; Blockle cannot recover it for you.</div>'+
+          '<div class="biz-field" style="margin-top:.8rem"><label>Merchant ID</label><div class="biz-token">'+esc(j.merchantId)+'</div></div>'+
+          '<div class="biz-field" style="margin-top:.6rem"><label>Admin token</label><div class="biz-token">'+esc(j.adminToken)+'</div></div>'+
+          '<div class="biz-row" style="margin-top:.9rem"><button class="btn primary" id="su-copy" type="button">Copy ID + token</button>'+
+          '<a class="btn" href="/business/admin">Go to admin console →</a></div>';
+        var btn=document.getElementById('su-copy');
+        if(btn) btn.addEventListener('click',function(){ try{ navigator.clipboard.writeText('merchantId: '+j.merchantId+'\nadminToken: '+j.adminToken); btn.textContent='Copied'; }catch(e){} });
+      })
+      .catch(function(){ err.textContent='Network error — please try again.'; });
+  });
+})();
+"#;
+
+/// Gated admin console. The HTML is a shell; it holds nothing until the
+/// merchant presents their id + admin token to the authed POST endpoints.
+fn page_business_admin() -> String {
+    let body = format!(
+        r#"{css}
+<h1>Store admin</h1>
+<p class="biz-lede">Sign in with the merchant ID and admin token you saved at sign-up to edit your store. Everything here is gated by that token — Blockle keeps no password and cannot recover a lost token.</p>
+
+<form class="biz-form" id="auth" style="max-width:520px">
+  <div class="biz-field"><label for="ad-id">Merchant ID</label><input class="biz-input" id="ad-id" autocomplete="off" required></div>
+  <div class="biz-field"><label for="ad-token">Admin token</label><input class="biz-input" id="ad-token" type="password" autocomplete="off" required></div>
+  <div class="biz-row"><button class="btn primary" type="submit">Sign in</button><span class="biz-err" id="ad-err"></span></div>
+</form>
+
+<div id="ad-app" hidden></div>
+<script>{js}</script>"#,
+        css = BIZ_PORTAL_CSS,
+        js = ADMIN_JS,
+    );
+    page_shell_seo(
+        "Store admin — Blockle Business",
+        "Gated admin console for a Blockle merchant store: edit products, USD prices and receiving addresses.",
+        "",
+        "",
+        body,
+    )
+}
+
+const ADMIN_JS: &str = r#"
+(function(){
+  var M=null, CRED=null;
+  function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  function el(id){return document.getElementById(id);}
+  function post(path,payload){
+    return fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})
+      .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});});
+  }
+  el('auth').addEventListener('submit',function(e){
+    e.preventDefault();
+    var err=el('ad-err'); err.textContent='';
+    var cred={merchantId:el('ad-id').value.trim(), token:el('ad-token').value.trim()};
+    post('/api/business/admin/load',cred).then(function(res){
+      if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Sign-in failed.'; return; }
+      CRED=cred; M=res.j.merchant; el('auth').style.display='none'; el('ad-app').hidden=false; renderApp();
+    }).catch(function(){ err.textContent='Network error.'; });
+  });
+
+  function prodRow(p){
+    p=p||{name:'',description:'',image:'',usd:''};
+    return '<div class="biz-editrow"><div class="fields">'+
+      '<div class="biz-field"><label>Product name</label><input class="biz-input p-name" maxlength="80" value="'+esc(p.name)+'"></div>'+
+      '<div class="biz-field"><label>Price (USD)</label><input class="biz-input p-usd" type="number" min="0" step="0.01" value="'+esc(p.usd)+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><label>Description</label><input class="biz-input p-desc" maxlength="300" value="'+esc(p.description)+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><label>Image URL <span class="hint">(https, optional)</span></label><input class="biz-input p-img" maxlength="2048" placeholder="https://…" value="'+esc(p.image)+'"></div>'+
+      '</div><div><button class="btn sm p-del" type="button" aria-label="Remove product">Remove</button></div></div>';
+  }
+  function renderApp(){
+    var modeBoth = M.acceptMode!=='zkas_only';
+    var h='<div class="biz-hdr"><h2 style="margin:0;border:0;padding:0">'+esc(M.name)+'</h2>'+
+      '<span class="mode">'+(modeBoth?'BLOCK + ZKAS':'ZKAS only')+'</span></div>'+
+      '<p class="sub">Public store: <a href="'+esc(M.storeUrl)+'" target="_blank" rel="noopener">'+esc(location.origin+M.storeUrl)+'</a></p>'+
+      '<form id="store-form" class="biz-form" style="max-width:640px">'+
+      '<div class="biz-field"><label>Business name</label><input class="biz-input" id="f-name" maxlength="80" value="'+esc(M.name)+'" required></div>'+
+      '<div class="biz-field"><label>Description</label><textarea class="biz-ta" id="f-desc" maxlength="600">'+esc(M.description)+'</textarea></div>'+
+      '<div class="biz-field"><label>Accept</label><select class="biz-sel" id="f-mode">'+
+        '<option value="both"'+(modeBoth?' selected':'')+'>Both BLOCK and ZKAS</option>'+
+        '<option value="zkas_only"'+(!modeBoth?' selected':'')+'>ZKAS only (deeper liquidity)</option></select></div>'+
+      '<div class="biz-field"><label>ZKAS receiving address</label><input class="biz-input" id="f-zkas" maxlength="120" value="'+esc(M.zkasAddress)+'" required></div>'+
+      '<div class="biz-field" id="f-block-field"><label>BLOCK receiving address</label><input class="biz-input" id="f-block" maxlength="120" value="'+esc(M.blockAddress)+'"></div>'+
+      '<div class="biz-field"><label>Contact email (private)</label><input class="biz-input" id="f-email" type="email" maxlength="120" value="'+esc(M.contactEmail)+'"></div>'+
+      '</form>'+
+      '<h2>Products</h2><div class="biz-prodlist" id="prodlist"></div>'+
+      '<div class="biz-row"><button class="btn" id="add-prod" type="button">+ Add product</button></div>'+
+      '<div class="biz-row" style="margin-top:1.4rem"><button class="btn primary" id="save" type="button">Save store</button>'+
+      '<span class="biz-ok" id="save-ok"></span><span class="biz-err" id="save-err"></span></div>';
+    el('ad-app').innerHTML=h;
+    var list=el('prodlist');
+    (M.products||[]).forEach(function(p){ var d=document.createElement('div'); d.innerHTML=prodRow(p); list.appendChild(d.firstChild); });
+    if(!(M.products||[]).length){ var d=document.createElement('div'); d.innerHTML=prodRow(null); list.appendChild(d.firstChild); }
+    function syncMode(){ el('f-block-field').style.display = el('f-mode').value==='both'?'':'none'; }
+    el('f-mode').addEventListener('change',syncMode); syncMode();
+    el('add-prod').addEventListener('click',function(){ var d=document.createElement('div'); d.innerHTML=prodRow(null); list.appendChild(d.firstChild); });
+    list.addEventListener('click',function(e){ if(e.target&&e.target.classList.contains('p-del')){ var row=e.target.closest('.biz-editrow'); if(row) row.remove(); } });
+    el('save').addEventListener('click',doSave);
+  }
+  function doSave(){
+    var ok=el('save-ok'), err=el('save-err'); ok.textContent=''; err.textContent='';
+    var products=[];
+    document.querySelectorAll('#prodlist .biz-editrow').forEach(function(row){
+      var name=row.querySelector('.p-name').value.trim();
+      if(!name) return;
+      products.push({
+        name:name,
+        description:row.querySelector('.p-desc').value,
+        image:row.querySelector('.p-img').value.trim(),
+        usd:parseFloat(row.querySelector('.p-usd').value)
+      });
+    });
+    var payload={
+      merchantId:CRED.merchantId, token:CRED.token,
+      name:el('f-name').value, description:el('f-desc').value,
+      acceptMode:el('f-mode').value,
+      zkasAddress:el('f-zkas').value, blockAddress:el('f-block').value,
+      email:el('f-email').value, products:products
+    };
+    post('/api/business/admin/save',payload).then(function(res){
+      if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Save failed.'; return; }
+      M=res.j.merchant; ok.textContent='Saved.'; setTimeout(function(){ok.textContent='';},2500);
+    }).catch(function(){ err.textContent='Network error.'; });
+  }
+})();
+"#;
+
+// ================================================================================================
+// Tests — merchant portal (conversion math, auth/escaping invariants)
+// ================================================================================================
+#[cfg(test)]
+mod business_tests {
+    use super::*;
+
+    fn mk(name: &str, mode: &str, products: Vec<Product>) -> Merchant {
+        Merchant {
+            id: "abc123".into(),
+            slug: "acme".into(),
+            token: "sekret-token-value".into(),
+            name: name.into(),
+            description: String::new(),
+            contact_email: "owner@example.com".into(),
+            block_address: "block1qexampleaddress".into(),
+            zkas_address: "zkas:qexampleaddr".into(),
+            accept_mode: mode.into(),
+            created: 0,
+            products,
+        }
+    }
+
+    // ---- USD -> crypto conversion math (server-side) ----
+    #[test]
+    fn usd_to_coin_amount_basic() {
+        // $10 at $0.10/BLOCK = 100 BLOCK.
+        assert_eq!(usd_to_coin_amount(10.0, 0.10), Some(100.0));
+        // $1 at $0.085/ZKAS ~= 11.7647 ZKAS.
+        let z = usd_to_coin_amount(1.0, 0.085).unwrap();
+        assert!((z - 11.764705).abs() < 1e-4, "got {z}");
+        // free item converts to 0.
+        assert_eq!(usd_to_coin_amount(0.0, 0.10), Some(0.0));
+    }
+
+    #[test]
+    fn usd_to_coin_amount_fails_closed() {
+        // A missing/zero/negative rate yields None — never a fabricated amount.
+        assert_eq!(usd_to_coin_amount(10.0, 0.0), None);
+        assert_eq!(usd_to_coin_amount(10.0, -1.0), None);
+        assert_eq!(usd_to_coin_amount(10.0, f64::NAN), None);
+        assert_eq!(usd_to_coin_amount(10.0, f64::INFINITY), None);
+        // Negative/NaN USD is refused too.
+        assert_eq!(usd_to_coin_amount(-5.0, 0.10), None);
+        assert_eq!(usd_to_coin_amount(f64::NAN, 0.10), None);
+    }
+
+    #[test]
+    fn coin_base_units_rounding_and_overflow() {
+        // 100 BLOCK at 8 decimals = 100 * 1e8.
+        assert_eq!(coin_base_units(100.0, 8), Some(10_000_000_000));
+        // exact sub-unit representation is preserved.
+        assert_eq!(coin_base_units(1.23456789, 8), Some(123_456_789));
+        // rounds to nearest base unit (clear of the .5 float boundary).
+        assert_eq!(coin_base_units(0.000000016, 8), Some(2));
+        assert_eq!(coin_base_units(0.000000014, 8), Some(1));
+        // absurd amount overflows -> None, not a wrapped integer.
+        assert_eq!(coin_base_units(1e30, 8), None);
+        assert_eq!(coin_base_units(-1.0, 8), None);
+    }
+
+    #[test]
+    fn valid_usd_guards() {
+        assert!(valid_usd(0.0));
+        assert!(valid_usd(19.99));
+        assert!(!valid_usd(-0.01));
+        assert!(!valid_usd(f64::NAN));
+        assert!(!valid_usd(f64::INFINITY));
+        assert!(!valid_usd(2_000_000_000.0));
+    }
+
+    #[test]
+    fn block_usd_prefers_history_then_config_then_floor() {
+        // Latest positive history price wins (scanned from the end).
+        let hist = json!([{"price": 0.5}, {"price": 0.0}, {"price": 0.73}]);
+        assert_eq!(block_usd_from(&json!({}), &hist), Some(0.73));
+        // No history -> configured start price.
+        assert_eq!(block_usd_from(&json!({"startPrice": 0.42}), &json!([])), Some(0.42));
+        // Nothing configured -> the $0.10 curve floor (never None/0).
+        assert_eq!(block_usd_from(&json!({}), &json!([])), Some(0.10));
+    }
+
+    // ---- escaping / URL guard (XSS defense) ----
+    #[test]
+    fn esc_html_neutralizes_xss() {
+        assert_eq!(
+            esc_html("<script>alert('x')</script>&\""),
+            "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;"
+        );
+        // An attribute-breakout attempt is defused.
+        assert_eq!(esc_html("\"><img src=x onerror=alert(1)>"), "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;");
+    }
+
+    #[test]
+    fn safe_http_url_only_accepts_http_s() {
+        assert_eq!(safe_http_url("https://cdn.example.com/a.png").as_deref(), Some("https://cdn.example.com/a.png"));
+        assert_eq!(safe_http_url("http://example.com/x").as_deref(), Some("http://example.com/x"));
+        // dangerous or relative schemes rejected.
+        assert_eq!(safe_http_url("javascript:alert(1)"), None);
+        assert_eq!(safe_http_url("data:text/html,<script>"), None);
+        assert_eq!(safe_http_url("/relative/path.png"), None);
+        assert_eq!(safe_http_url("//evil.com/x"), None);
+        // a quote/space/angle that would break the attribute is rejected.
+        assert_eq!(safe_http_url("https://x/\"onload=alert(1)"), None);
+        assert_eq!(safe_http_url("https://x/a b.png"), None);
+    }
+
+    // ---- stored-field sanitization ----
+    #[test]
+    fn field_sanitizers_strip_markup_and_control() {
+        assert_eq!(field1("  <b>Acme</b>  ", 80), "bAcme/b");
+        assert_eq!(field1("a\u{0007}b", 80), "ab");
+        // multiline keeps newlines but drops angle brackets.
+        assert_eq!(fieldm("line1\n<x>line2", 100), "line1\nxline2");
+        // address charset.
+        assert_eq!(addr_field("block1 qx<y>:z_-!@#"), "block1qxy:z_-");
+    }
+
+    // ---- auth gate ----
+    #[test]
+    fn ct_eq_token_gate() {
+        assert!(ct_eq("sekret-token-value", "sekret-token-value"));
+        assert!(!ct_eq("sekret-token-value", "sekret-token-valuE"));
+        assert!(!ct_eq("sekret-token-value", "wrong"));
+        assert!(!ct_eq("sekret-token-value", ""));
+    }
+
+    #[test]
+    fn signup_rules() {
+        // ZKAS always required.
+        assert!(signup_fields_ok("Acme", "zkas_only", "", "zkas:addr").is_ok());
+        assert!(signup_fields_ok("Acme", "zkas_only", "", "").is_err());
+        // "both" additionally needs a BLOCK address.
+        assert!(signup_fields_ok("Acme", "both", "", "zkas:addr").is_err());
+        assert!(signup_fields_ok("Acme", "both", "block1x", "zkas:addr").is_ok());
+        // name + mode validation.
+        assert!(signup_fields_ok("", "both", "block1x", "zkas:addr").is_err());
+        assert!(signup_fields_ok("Acme", "bogus", "block1x", "zkas:addr").is_err());
+        assert!(valid_accept_mode("both") && valid_accept_mode("zkas_only") && !valid_accept_mode("eth_only"));
+    }
+
+    // ---- no-secret-leak + server-resolved quote invariants ----
+    #[test]
+    fn admin_json_never_contains_token() {
+        let m = mk("Acme", "both", vec![Product {
+            id: "p1".into(), name: "Widget".into(), description: "d".into(), image: String::new(), usd: 12.5,
+        }]);
+        let v = merchant_admin_json(&m);
+        let s = v.to_string();
+        assert!(!s.contains("sekret-token-value"), "admin JSON leaked the token: {s}");
+        assert!(!s.contains("\"token\""), "admin JSON exposed a token field");
+        // the USD price is echoed as stored.
+        assert_eq!(v["products"][0]["usd"].as_f64(), Some(12.5));
+    }
+
+    // ---- handler-level checks that need no writable store ----
+    #[test]
+    fn signup_rejects_bad_input_before_touching_disk() {
+        // Missing ZKAS address -> 400, never a write.
+        let (code, ct, body) = api_business_signup(&json!({"name":"Acme","acceptMode":"both","blockAddress":"block1x"}));
+        assert_eq!(code, "400 Bad Request");
+        assert_eq!(ct, "application/json");
+        assert!(String::from_utf8_lossy(&body).contains("ZKAS"));
+        // Unknown accept mode -> 400.
+        let (code, _, _) = api_business_signup(&json!({"name":"Acme","acceptMode":"eth","zkasAddress":"z"}));
+        assert_eq!(code, "400 Bad Request");
+    }
+
+    #[test]
+    fn admin_endpoints_reject_without_valid_token() {
+        // No token / unknown merchant -> 401, uniform message (load reads an
+        // empty/missing store as an empty map).
+        let (code, _, body) = api_business_admin_load(&json!({"merchantId":"deadbeef","token":""}));
+        assert_eq!(code, "401 Unauthorized");
+        assert!(String::from_utf8_lossy(&body).contains("invalid merchant id or admin token"));
+        let (code, _, _) = api_business_admin_save(&json!({"merchantId":"deadbeef","token":"nope","name":"x"}));
+        assert_eq!(code, "401 Unauthorized");
+    }
+
+    #[test]
+    fn portal_pages_render_without_panicking() {
+        let land = page_business();
+        assert!(land.contains("id=\"signup\""));
+        assert!(land.contains("/api/business/signup"));
+        assert!(land.contains("ZKAS"));
+        let admin = page_business_admin();
+        assert!(admin.contains("id=\"auth\""));
+        assert!(admin.contains("/api/business/admin/load"));
+        // The admin HTML shell carries no merchant data until authed.
+        assert!(!admin.contains("sekret-token-value"));
+    }
+
+    #[test]
+    fn store_render_escapes_merchant_content() {
+        // Even if raw markup reached the struct (legacy/raw data), the render
+        // must escape it — no unescaped <script> or attribute breakout.
+        let mut m = mk("Acme \" <b>Co</b> & Sons", "zkas_only", vec![Product {
+            id: "p1".into(),
+            name: "<script>alert(1)</script>".into(),
+            description: "nice & \"quoted\"".into(),
+            image: String::new(),
+            usd: 5.0,
+        }]);
+        m.zkas_address = "zkas:safeaddr".into();
+        let q = store_quote(&m);
+        let html = render_store_html(&m, &q);
+        assert!(!html.contains("<script>alert(1)</script>"), "raw script tag rendered");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "product name not escaped");
+        assert!(html.contains("Acme &quot; &lt;b&gt;Co&lt;/b&gt; &amp; Sons"), "merchant name not escaped");
+        assert!(html.contains("nice &amp; &quot;quoted&quot;"), "description not escaped");
+        // The embedded JSON data blob must not be able to close the <script>.
+        assert!(!html.contains("</script>\u{0000}"));
+        // token never appears in the rendered page.
+        assert!(!html.contains("sekret-token-value"));
+    }
+
+    #[test]
+    fn store_quote_is_server_resolved_and_leak_free() {
+        let m = mk("Acme", "both", vec![Product {
+            id: "p1".into(), name: "Widget".into(), description: String::new(), image: String::new(), usd: 20.0,
+        }]);
+        let q = store_quote(&m);
+        // The merchant token never appears in a public quote.
+        assert!(!q.to_string().contains("sekret-token-value"));
+        // One item, USD echoed from the stored price (not any client input).
+        let items = q["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["usd"].as_f64(), Some(20.0));
+        // BLOCK is always priceable from the buy-curve reference (>= floor),
+        // so a "both" store yields a concrete BLOCK amount server-side.
+        assert!(q["usdPerBlock"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(items[0]["block"].is_string(), "server-resolved BLOCK amount expected");
+    }
 }

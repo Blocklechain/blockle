@@ -16,6 +16,11 @@ const COINGECKO_IDS = {
   XRP: 'ripple', XLM: 'stellar', XTZ: 'tezos', ADA: 'cardano', BNB: 'binancecoin',
   AVAX: 'avalanche-2', POL: 'matic-network', MATIC: 'matic-network', HYPE: 'hyperliquid',
   DOT: 'polkadot', ATOM: 'cosmos', NEAR: 'near', ALGO: 'algorand', KAS: 'kaspa',
+  // ZKas-network coin (zkas.info) — listed on CoinGecko as `zkas` (NOT
+  // `zkasino`, an unrelated ETH token). Pairs with KAS above so both the
+  // mobile wallet and the blockle.org merchant portal resolve a server-side
+  // USD spot price through this same proxy.
+  ZKAS: 'zkas',
 };
 const COINGECKO_PLATFORMS = {
   ethereum: 'ethereum', base: 'base', arbitrum: 'arbitrum-one',
