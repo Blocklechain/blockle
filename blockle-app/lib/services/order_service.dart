@@ -160,13 +160,13 @@ class OrderService {
   // MERCHANT (token-gated by the per-merchant admin token)
   // -------------------------------------------------------------------------
 
-  /// GET /api/business/orders?merchantId= — the merchant's queue.
+  /// POST /api/business/orders — the merchant's queue.
   ///
-  /// The admin token is now sent in an `Authorization: Bearer` header, NOT on
-  /// the query string, so the secret never lands in a URL, a server access log
-  /// or a proxy cache. (The server also accepts it in a POST body; the header
-  /// keeps this a cacheless GET read.) [merchantId] stays on the query — it is
-  /// not a secret.
+  /// The admin token is sent in the POST BODY (never on the query string), so
+  /// the secret never lands in a URL, a server access log or a proxy cache. The
+  /// live server removed the old GET query-auth path (it 404s); auth is a POST
+  /// with {merchantId, token} in the body, matching the other merchant
+  /// endpoints (status / driver-location).
   Future<OrderResult<List<MerchantOrder>>> merchantOrders({
     required String merchantId,
     required String token,
@@ -175,12 +175,16 @@ class OrderService {
       return const OrderResult.fail('Sign in to load your orders.');
     }
     try {
-      final r = await _http.get(
-        _uri('/api/business/orders', {'merchantId': merchantId}),
-        headers: {
+      final r = await _http.post(
+        _uri('/api/business/orders'),
+        headers: const {
+          'content-type': 'application/json',
           'accept': 'application/json',
-          'authorization': 'Bearer ${token.trim()}',
         },
+        body: jsonEncode({
+          'merchantId': merchantId.trim(),
+          'token': token.trim(),
+        }),
       ).timeout(timeout);
       final json = await _decode(r);
       if (r.statusCode == 401 || r.statusCode == 403) {

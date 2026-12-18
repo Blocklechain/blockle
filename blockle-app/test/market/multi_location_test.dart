@@ -188,10 +188,10 @@ void main() {
     });
   });
 
-  group('merchant queue: token header + per-location scoping', () {
-    test('admin token is sent as a Bearer header, NOT on the query string',
+  group('merchant queue: token in POST body + per-location scoping', () {
+    test('admin token is POSTed in the body, NOT on the query string',
         () async {
-      http.BaseRequest? seen;
+      http.Request? seen;
       final client = MockClient((req) async {
         seen = req;
         return http.Response(jsonEncode({'orders': []}), 200,
@@ -200,10 +200,14 @@ void main() {
       final svc = OrderService(base: 'https://blockle.org', client: client);
       final res = await svc.merchantOrders(merchantId: 'm1', token: 'secret-tok');
       expect(res.ok, true);
-      expect(seen!.headers['authorization'], 'Bearer secret-tok');
+      // Live server auth is a POST with {merchantId, token} in the body.
+      expect(seen!.method, 'POST');
+      expect(seen!.url.path, '/api/business/orders');
+      final body = jsonDecode(seen!.body) as Map<String, dynamic>;
+      expect(body['merchantId'], 'm1');
+      expect(body['token'], 'secret-tok');
       // The secret must never appear in the URL.
       expect(seen!.url.toString().contains('secret-tok'), false);
-      expect(seen!.url.queryParameters['merchantId'], 'm1');
       expect(seen!.url.queryParameters.containsKey('token'), false);
     });
 
