@@ -77,6 +77,15 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     final chains = swap.liveChains.isEmpty
         ? allChains
         : allChains.where((c) => swap.liveChains.contains(c)).toList();
+    // The Blockle-family / native coins the relayer can't settle yet, so they are
+    // (correctly, fail-closed) absent from the pair pickers. Surface WHERE to move
+    // them today instead of leaving a silent gap: BLOCK has the in-wallet AMM,
+    // KAS/ZKAS have native Send. Only shown once the live set has actually loaded.
+    final excludedNative = swap.liveChains.isEmpty
+        ? const <String>[]
+        : ['block', 'kaspa', 'zkas']
+            .where((c) => allChains.contains(c) && !swap.liveChains.contains(c))
+            .toList();
     // Drop a previously-chosen chain that isn't fundable (e.g. default picked
     // before the live set loaded), so the dropdown value is always valid.
     if (_from != null && chains.isNotEmpty && !chains.contains(_from)) _from = null;
@@ -126,6 +135,14 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
               ],
             ),
           ),
+          if (excludedNative.isNotEmpty) ...[
+            BkSpace.gapMd,
+            BkNotice(
+              tone: BkTone.info,
+              icon: Icons.info_outline_rounded,
+              message: _excludedNativeMessage(excludedNative),
+            ),
+          ],
           BkSpace.gapMd,
 
           const BkNotice(
@@ -540,6 +557,25 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
     frac = frac.padRight(decimals, '0');
     final s = (parts[0] + frac).replaceFirst(RegExp(r'^0+(?=\d)'), '');
     return BigInt.tryParse(s.isEmpty ? '0' : s);
+  }
+
+  /// Why BLOCK/KAS/ZKAS aren't in the pair pickers, and where to move them now.
+  /// The cross-chain relayer has no signer for these yet, so they're fail-closed
+  /// out of the order book rather than handed a dead-end deposit address.
+  String _excludedNativeMessage(List<String> excluded) {
+    final hasBlock = excluded.contains('block');
+    final others = excluded.where((c) => c != 'block').map((c) => c.toUpperCase()).toList();
+    final parts = <String>[];
+    if (hasBlock) {
+      parts.add('BLOCK isn’t on the cross-chain relayer yet — swap it in-wallet '
+          'against the native AMM (Swap → BLOCK market).');
+    }
+    if (others.isNotEmpty) {
+      final list = others.join(' and ');
+      parts.add('$list can’t be cross-chain swapped yet — use Send to move '
+          '${others.length > 1 ? 'them' : 'it'} natively for now.');
+    }
+    return parts.join(' ');
   }
 
   String _expiryLabel(int hours) {

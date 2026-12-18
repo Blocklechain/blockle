@@ -103,9 +103,15 @@ class PriceService {
   /// Optional accounts-server origin (e.g. https://blockle.org). When set, the
   /// server price proxy is tried FIRST (server-side cached + rate-limit-safe);
   /// the public sources below are the client-side fallback. A single server
-  /// failure latches it off for the session so we don't re-hit a dead route.
+  /// failure puts it on a short COOLDOWN (not a permanent latch) so we don't
+  /// re-hit a momentarily-flaky route every call, but DO recover from a transient
+  /// blip. A permanent latch was a real bug: one timeout disabled the only
+  /// rate-limit-safe source for the whole session, dropping the app onto direct
+  /// CoinGecko (429s on mobile) + DeFiLlama/Coinbase (which don't list KAS/ZKAS),
+  /// so every price went null ("no price for …" across the liquidity + swap UI).
   final String? serverBase;
-  bool _serverDown = false;
+  int _serverCooldownUntilMs = 0;
+  static const Duration _serverCooldown = Duration(seconds: 30);
 
   final Map<String, double> _cache = {};
   final Map<String, int> _at = {}; // key -> epoch ms of last fetch
@@ -182,8 +188,8 @@ class PriceService {
       } catch (_) {/* fall through to the next source */}
     }
 
-    if (serverBase != null && serverBase!.isNotEmpty && !_serverDown) {
-      await run(_fromServer);
+    if (serverBase != null && serverBase!.isNotEmpty && now >= _serverCooldownUntilMs) {
+      await run((l) => _fromServer(l, now));
     }
     await run(_fromCoingecko);
     await run(_fromLlama);
@@ -192,7 +198,7 @@ class PriceService {
   }
 
   // ---- source 1: the accounts-server proxy (server-cached, rate-limit-safe) --
-  Future<Map<String, double>> _fromServer(List<AssetRef> list) async {
+  Future<Map<String, double>> _fromServer(List<AssetRef> list, int now) async {
     try {
       final body = jsonEncode({
         'assets': [
@@ -217,7 +223,9 @@ class PriceService {
       }
       return out;
     } catch (e) {
-      _serverDown = true; // latch off for the session on any failure
+      // Cool the proxy off briefly (not for the whole session) so a transient
+      // failure doesn't strand us on the rate-limited direct sources.
+      _serverCooldownUntilMs = now + _serverCooldown.inMilliseconds;
       rethrow;
     }
   }

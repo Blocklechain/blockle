@@ -314,7 +314,15 @@ class PriceHistoryService {
     this.minSpacing = const Duration(milliseconds: 1200),
     this.timeout = const Duration(seconds: 12),
     this.maxAttempts = 3,
+    this.serverBase = 'https://blockle.org',
   }) : _get = get ?? _httpGet;
+
+  /// The accounts-server origin that proxies CoinGecko's market_chart
+  /// (`/account/api/price-history`). Tried FIRST so a phone never hits the
+  /// keyless public CoinGecko API directly — that path 429s hard across devices
+  /// and blanked every coin's chart. Empty disables the proxy (tests). Direct
+  /// CoinGecko remains the fallback.
+  final String serverBase;
 
   /// The app-wide instance. Its cache is what makes switching ranges instant.
   static final PriceHistoryService instance = PriceHistoryService();
@@ -388,6 +396,22 @@ class PriceHistoryService {
     final addr = a.address!;
     return '$_base/coins/$platform/contract/$addr/market_chart'
         '?vs_currency=usd&days=${r.days}';
+  }
+
+  /// The blockle.org proxy URL for [a]'s series, or null when the proxy is
+  /// disabled. The proxy fetches CoinGecko server-side (not rate-limited per
+  /// device) and caches, returning the same `{prices:[[ms,usd],…]}` shape.
+  String? _proxyUrlFor(AssetRef a, PriceRange r) {
+    final base = serverBase.trim();
+    if (base.isEmpty) return null;
+    if (_isNative(a)) {
+      final id = coingeckoIdFor(a)!;
+      return '$base/account/api/price-history?id=$id&days=${r.days}';
+    }
+    final platform = coingeckoPlatformFor(a)!;
+    final addr = a.address!;
+    return '$base/account/api/price-history?platform=$platform'
+        '&contract=$addr&days=${r.days}';
   }
 
   // ---- cache --------------------------------------------------------------
@@ -476,6 +500,32 @@ class PriceHistoryService {
         retryAfter: rateLimitRemaining,
         detail: 'cooldown active after HTTP 429',
       );
+    }
+
+    // PROXY FIRST: the blockle.org server fetches CoinGecko for us (one upstream
+    // hit per id+range across all devices, server-cached), so the phone never
+    // trips the keyless 429 that blanked every chart. One best-effort attempt; on
+    // any failure we fall through to the direct CoinGecko path below. A proxy hit
+    // does NOT touch the 429 cooldown — that guards only the direct quota.
+    final proxyUrl = _proxyUrlFor(a, r);
+    if (proxyUrl != null) {
+      try {
+        await _space();
+        final body = await _get(proxyUrl).timeout(timeout);
+        final pts = _parse(body);
+        if (pts.length >= 2) {
+          final series = PriceSeries(
+            assetKey: keyFor(a),
+            range: r,
+            points: pts,
+            fetchedAtMs: DateTime.now().millisecondsSinceEpoch,
+          );
+          _cache[key] = series;
+          return series;
+        }
+      } catch (_) {
+        // Fall through to direct CoinGecko.
+      }
     }
 
     final url = _urlFor(a, r);

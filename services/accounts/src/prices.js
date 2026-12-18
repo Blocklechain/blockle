@@ -16,6 +16,7 @@ const COINGECKO_IDS = {
   XRP: 'ripple', XLM: 'stellar', XTZ: 'tezos', ADA: 'cardano', BNB: 'binancecoin',
   AVAX: 'avalanche-2', POL: 'matic-network', MATIC: 'matic-network', HYPE: 'hyperliquid',
   DOT: 'polkadot', ATOM: 'cosmos', NEAR: 'near', ALGO: 'algorand', KAS: 'kaspa',
+  ZKAS: 'zkas', // ZKas shielded coin (zkas.info) — distinct from `zkasino`
 };
 const COINGECKO_PLATFORMS = {
   ethereum: 'ethereum', base: 'base', arbitrum: 'arbitrum-one',
@@ -37,7 +38,7 @@ const numOf = (v) => {
   return Number.isFinite(n) && n > 0 ? n : null;
 };
 
-export function makePrices({ ttlMs = 60_000, staleMs = 24 * 60 * 60_000, fetchFn = fetch } = {}) {
+export function makePrices({ ttlMs = 60_000, staleMs = 24 * 60 * 60_000, histTtlMs = 5 * 60_000, fetchFn = fetch } = {}) {
   const cache = new Map(); // key -> { usd, at }
   const STALE_MS = staleMs; // how long a last-known price may be served on upstream failure
   const now = () => Date.now();
@@ -154,5 +155,50 @@ export function makePrices({ ttlMs = 60_000, staleMs = 24 * 60 * 60_000, fetchFn
     return out;
   }
 
-  return { resolve, priceKey };
+  // ---- price HISTORY (market_chart) proxy -----------------------------------
+  //
+  // The wallet's asset-detail chart needs a time series, which clients used to
+  // fetch straight from CoinGecko. From a phone that hammers the keyless public
+  // API from many devices/IPs and gets HTTP 429 fast, which blanks the chart for
+  // EVERY coin at once. We proxy it here (server IP, one upstream hit per id+range
+  // per TTL) so the device never talks to CoinGecko directly. Native coins resolve
+  // by coingecko id; tokens by {platform, contract}. Returns the upstream shape
+  // unchanged: { prices: [[tsMs, usd], ...], ... }.
+  const histCache = new Map(); // key -> { data, at }
+  const HIST_TTL_MS = histTtlMs; // 5 min default: a chart doesn't need second-fresh points
+  const HIST_STALE_MS = 24 * 60 * 60_000; // serve last-known on upstream 429/blip
+
+  async function history({ id, days, platform, contract } = {}) {
+    const d = Number(days);
+    const range = Number.isFinite(d) && d > 0 ? Math.min(d, 365) : 1;
+    let url;
+    if (platform && contract) {
+      url = 'https://api.coingecko.com/api/v3/coins/' + encodeURIComponent(String(platform)) +
+        '/contract/' + encodeURIComponent(String(contract)) +
+        '/market_chart?vs_currency=usd&days=' + range;
+    } else if (id) {
+      url = 'https://api.coingecko.com/api/v3/coins/' + encodeURIComponent(String(id)) +
+        '/market_chart?vs_currency=usd&days=' + range;
+    } else {
+      throw new Error('price-history: need id or {platform,contract}');
+    }
+    const key = url;
+    const t = now();
+    const cached = histCache.get(key);
+    if (cached && t - cached.at < HIST_TTL_MS) return cached.data;
+    try {
+      const j = await getJson(url);
+      if (j && Array.isArray(j.prices)) {
+        histCache.set(key, { data: j, at: t });
+        return j;
+      }
+      throw new Error('price-history: unexpected upstream shape');
+    } catch (e) {
+      // Stale-while-error: a 429/blip must not blank a chart we loaded minutes ago.
+      if (cached && t - cached.at < HIST_STALE_MS) return cached.data;
+      throw e;
+    }
+  }
+
+  return { resolve, priceKey, history };
 }

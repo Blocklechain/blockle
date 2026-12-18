@@ -639,6 +639,27 @@ export function createApp(overrides = {}) {
     catch { return json(res, 200, { prices: {} }); }
   });
 
+  // Public price-HISTORY proxy for the wallet's asset-detail chart. Clients used
+  // to hit CoinGecko's keyless market_chart directly, which 429s hard from phones
+  // and blanked EVERY coin's chart at once (reported: "KAS/ZKAS history
+  // unavailable"). We proxy server-side with a short cache so the device never
+  // talks to CoinGecko. Native: ?id=<coingecko id>&days=<n>. Token:
+  // ?platform=<cg platform>&contract=<addr>&days=<n>. Returns the upstream
+  // { prices:[[tsMs,usd],...] } shape unchanged. 502 on a hard upstream failure
+  // so the client can fall back to its own direct fetch.
+  on('GET', /^\/account\/api\/price-history$/, async (req, res, url) => {
+    const id = url.searchParams.get('id') || '';
+    const platform = url.searchParams.get('platform') || '';
+    const contract = url.searchParams.get('contract') || '';
+    const days = url.searchParams.get('days') || '1';
+    try {
+      const data = await prices.history({ id, platform, contract, days });
+      return json(res, 200, data);
+    } catch (e) {
+      return json(res, 502, { error: 'price history upstream unavailable' });
+    }
+  });
+
   // ===== Server-side live-bot delegation (Stage 1: lifecycle only; NO signing) =
   // A live bot that keeps running while the app is closed registers an EPHEMERAL,
   // per-active-chain, capped delegation here; stopping it / Kill-all revokes it.

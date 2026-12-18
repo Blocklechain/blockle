@@ -121,7 +121,7 @@ void main() {
     expect(cgCalls, 0); // server resolved it; no public-source calls
   });
 
-  test('server failure latches off and public sources take over', () async {
+  test('server failure cools the proxy off briefly and public sources take over', () async {
     var posts = 0;
     final svc = PriceService(
       serverBase: 'https://blockle.org',
@@ -134,7 +134,28 @@ void main() {
     );
     final a = [native('ethereum', 'ETH')];
     await svc.fetchUsd(a, nowMs: 0);
-    await svc.fetchUsd([native('bitcoin', 'BTC')], nowMs: 0); // different asset
-    expect(posts, 1); // server not re-hit after the first failure this session
+    await svc.fetchUsd([native('bitcoin', 'BTC')], nowMs: 1000); // inside the 30s cooldown
+    expect(posts, 1); // not re-hit during the cooldown
+    final usd = await svc.fetchUsd(a, nowMs: 0);
+    expect(usd[priceKey(native('ethereum', 'ETH'))], 10); // CoinGecko fallback still works
+  });
+
+  test('server proxy RECOVERS after the cooldown — a transient blip is not permanent', () async {
+    var posts = 0;
+    final svc = PriceService(
+      serverBase: 'https://blockle.org',
+      post: (url, body) async {
+        posts++;
+        if (posts == 1) throw StateError('transient 503');
+        return '{"prices":{"ethereum:native:ETH":1500}}';
+      },
+      get: (url) async => '{}', // public sources resolve nothing
+    );
+    final a = [native('ethereum', 'ETH')];
+    await svc.fetchUsd(a, nowMs: 0); // 1st: server fails → cooldown starts at 0
+    // A call PAST the 30s cooldown must hit the server again (not stay stranded).
+    final usd = await svc.fetchUsd(a, nowMs: 31000);
+    expect(posts, 2); // server retried after cooldown
+    expect(usd[priceKey(native('ethereum', 'ETH'))], 1500); // and it recovered
   });
 }
