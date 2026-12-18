@@ -250,6 +250,7 @@ int _nativeDecimals(String chain) {
     case 'litecoin':
     case 'dogecoin':
     case 'bitcoincash':
+    case 'zcash':
       return 8;
     case 'solana':
       return 9;
