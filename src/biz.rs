@@ -1090,7 +1090,9 @@ fn route(
             .into_bytes(),
         ),
         // Verified-licensed dispensary directory. Optional ?lat=&lng=&radius=
-        // for local discovery. Only sellable (verified-licensed) retailers.
+        // for local discovery, ?cover=1 to keep only stores that deliver to the
+        // point ("shop local"), and ?accept=ZKAS|ZEC to filter by accepted
+        // (shielded) crypto. Only sellable (verified-licensed, legal-state).
         "/api/market/directory" => {
             let getf = |k: &str| -> Option<f64> {
                 query
@@ -1098,11 +1100,29 @@ fn route(
                     .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
                     .and_then(|v| v.parse::<f64>().ok())
             };
+            let gets = |k: &str| -> Option<String> {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                    .map(|v| v.to_string())
+            };
             let near = match (getf("lat"), getf("lng")) {
                 (Some(lat), Some(lng)) => Some((lat, lng, getf("radius").unwrap_or(0.0))),
                 _ => None,
             };
-            let v = marketplace::directory_json(near);
+            let filter = marketplace::DirectoryFilter {
+                near,
+                cover_only: gets("cover").as_deref() == Some("1"),
+                accept: gets("accept").as_deref().and_then(marketplace::Currency::parse),
+            };
+            let v = marketplace::directory_json_filtered(&filter);
+            ("200 OK", "application/json", v.to_string().into_bytes())
+        }
+        // Device-state gate: whether the cannabis category may be shown in a
+        // US state, plus the resolved fee model. Fail-closed for unknown codes.
+        p if p.starts_with("/api/market/state/") => {
+            let code = &p["/api/market/state/".len()..];
+            let v = marketplace::state_info_json(code);
             ("200 OK", "application/json", v.to_string().into_bytes())
         }
         // Contact/support form (posts to the accounts service → alex@blockle.org)

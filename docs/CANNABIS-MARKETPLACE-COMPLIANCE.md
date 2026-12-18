@@ -16,7 +16,49 @@ disagree, that is a bug — fix the code or the doc so they match.
 
 ---
 
-## 1. Minnesota OCM licensing (dispensaries)
+## 0. Multi-category marketplace & per-state model
+
+Cannabis is **one category** of a multi-category marketplace, surfaced as a
+**filter option**. The cannabis category is only shown where adult-use cannabis
+is legal; every other guardrail below applies on top of that.
+
+- **Device-state gating (fail-closed to hidden).** `state_policy(code)` is the
+  single source of truth for legality and the fee cap per US state/territory.
+  `cannabis_allowed_in(code)` returns `false` for any medical-only, illegal, or
+  unknown code — so an unknown region never shows cannabis. `GET
+  /api/market/state/{code}` exposes this to the client for the category gate.
+  The server is authoritative regardless of the client: `Dispensary::sellable()`
+  also requires `cannabis_allowed_in(dispensary.state)`, and the directory only
+  ever emits stores from adult-use-legal states.
+- **Per-state platform fee.** For cannabis the fee is resolved **server-side**
+  from the dispensary's state via `cannabis_per_order_fee_bps(state,
+  on_subscription)`: the state's max percentage per order, **or** `0%` per order
+  when the dispensary is on the flat **$100/month subscription**
+  (`CANNABIS_SUBSCRIPTION_CENTS_MONTHLY`). In states where a
+  percentage-of-sales platform fee is **prohibited** (CA — 4 CCR § 15415.1; MA —
+  935 CMR 500.050, `max_platform_fee_pct == 0`) the per-order percentage is
+  refused (`SubscriptionRequired`); the subscription is the only compliant plan.
+  Non-cannabis categories use a flat 10% (`GENERAL_FEE_BPS`).
+- **Store-provided delivery only.** Delivery is the licensed dispensary's **own
+  staff** — there is no gig/third-party driver layer. A store offers delivery
+  only if it staffs it (`Fulfillment::Delivery` in its `fulfillment` list) and
+  its `delivery_radius_mi` (capped at `MAX_DELIVERY_RADIUS_MI` = 30mi) is its own
+  service area. `covers_address()` / the `?cover=1` directory filter ("shop
+  local") keep only stores whose radius covers the shopper's address.
+- **Shielded-only payment.** Cannabis orders must be paid with a **shielded**
+  asset (`Currency::is_shielded()`): ZKAS or ZEC today. Transparent BLOCK is
+  rejected (`NonShieldedCurrency`); a shielded-BLOCK pool must be wired before
+  BLOCK can pay for cannabis.
+- **Fee sweep to the shared treasury.** The platform fee routes, in the
+  non-custodial payment intent, straight to the **same per-chain treasury
+  addresses the swap uses** (`services/escrow-swap/treasury.json`, via
+  `treasury_address()`). If there is no treasury address for the selected
+  currency's chain the quote **fails closed** (`NoTreasury`) rather than route a
+  fee to a placeholder.
+
+---
+
+## 1. State OCM licensing (dispensaries)
 
 - Every dispensary listing carries a Minnesota **Office of Cannabis Management
   (OCM) license number** (`Dispensary.ocm_license`) and a verification status

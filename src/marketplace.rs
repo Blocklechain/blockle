@@ -43,6 +43,129 @@ use serde_json::{json, Value};
 pub const PLATFORM_FEE_BPS: u64 = 1000;
 pub const BPS_DENOM: u64 = 10_000;
 
+/// Flat-rate platform fee for **non-cannabis** categories: 10%.
+pub const GENERAL_FEE_BPS: u64 = 1000;
+
+/// Flat monthly subscription, in US cents, that a cannabis dispensary may pay
+/// INSTEAD of a per-order percentage fee ($100 / month). Billed out of band —
+/// a dispensary on the subscription pays **0%** per order. This is the ONLY
+/// compliant plan in states where a percentage-of-sales platform fee is
+/// prohibited (see [`cannabis_per_order_fee_bps`]).
+pub const CANNABIS_SUBSCRIPTION_CENTS_MONTHLY: u64 = 10_000;
+
+// ---------------------------------------------------------------------------
+// Per-state cannabis policy (legality + max platform fee).
+//
+// The authority for each row is tracked in COMPLIANCE.md. Two things matter
+// here and both are enforced fail-closed:
+//
+//   * `legal_adult_use` — the cannabis category is ONLY offered where adult-use
+//     is legal. Everywhere else (illegal, medical-only, or unknown code) the
+//     category is hidden and no cannabis order can be quoted.
+//   * `max_platform_fee_pct` — the largest percentage platform fee this module
+//     will charge per order in that state. `0` means a percentage-of-sales fee
+//     is PROHIBITED (CA: 4 CCR § 15415.1; MA: 935 CMR 500.050): in those states
+//     the ONLY compliant plan is the flat monthly subscription, so a per-order
+//     percentage quote is refused unless the dispensary is on the subscription.
+// ---------------------------------------------------------------------------
+
+/// Cannabis policy for a US state/territory code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateCannabisPolicy {
+    pub legal_adult_use: bool,
+    /// Max per-order platform fee, in whole percent. `0` ⇒ percentage fee
+    /// prohibited (subscription-only state).
+    pub max_platform_fee_pct: u32,
+}
+
+/// Look up the cannabis policy for a 2-letter state/territory code
+/// (case-insensitive). Unknown codes ⇒ `None` (fail-closed: no cannabis).
+pub fn state_policy(code: &str) -> Option<StateCannabisPolicy> {
+    let c = code.trim().to_ascii_uppercase();
+    // (legal_adult_use, max_pct). Derived from the per-state table in the spec.
+    let (legal, pct): (bool, u32) = match c.as_str() {
+        "AK" | "AZ" => (true, 10),
+        "CA" => (true, 0), // percentage prohibited → subscription only
+        "CO" | "CT" | "DE" => (true, 10),
+        "IL" => (true, 10),
+        "ME" | "MD" => (true, 10),
+        "MA" => (true, 0), // revenue-share banned → subscription only
+        "MI" | "MN" | "MO" | "MT" => (true, 10),
+        "NV" | "NJ" | "NM" | "NY" => (true, 10),
+        "OH" | "OR" => (true, 10),
+        "RI" => (true, 10),
+        "VT" | "VA" | "WA" => (true, 10),
+        // Explicitly NOT legal for adult-use (medical-only, illegal, or no
+        // operable retail market). Fee column is moot but kept at the default.
+        "AL" | "AR" | "FL" | "GA" | "HI" | "ID" | "IN" | "IA" | "KS" | "KY"
+        | "LA" | "MS" | "NE" | "NH" | "NC" | "ND" | "OK" | "PA" | "SC" | "SD"
+        | "TN" | "TX" | "UT" | "WV" | "WI" | "WY" | "DC" => (false, 10),
+        _ => return None,
+    };
+    Some(StateCannabisPolicy { legal_adult_use: legal, max_platform_fee_pct: pct })
+}
+
+/// Whether the cannabis category may be shown/sold in a given state. Coarse
+/// device region is enough; unknown/illegal ⇒ hidden (fail-closed).
+pub fn cannabis_allowed_in(code: &str) -> bool {
+    state_policy(code).map(|p| p.legal_adult_use).unwrap_or(false)
+}
+
+/// Why a cannabis per-order fee cannot be charged as a percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeePlanError {
+    /// Adult-use cannabis is not legal in this state (or the code is unknown).
+    NotLegal,
+    /// This state prohibits a percentage-of-sales platform fee; the dispensary
+    /// MUST be on the flat monthly subscription to transact here.
+    SubscriptionRequired,
+}
+
+impl FeePlanError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            FeePlanError::NotLegal => "cannabis_not_legal_in_state",
+            FeePlanError::SubscriptionRequired => "subscription_required",
+        }
+    }
+    pub fn message(&self) -> &'static str {
+        match self {
+            FeePlanError::NotLegal => {
+                "Adult-use cannabis is not available for sale in this state."
+            }
+            FeePlanError::SubscriptionRequired => {
+                "This state prohibits a percentage platform fee; the dispensary must be on the flat monthly plan."
+            }
+        }
+    }
+}
+
+/// Resolve the **per-order** cannabis platform fee, in basis points, for a
+/// dispensary in `state`. `on_subscription` ⇒ the dispensary pays the flat
+/// $100/month plan instead, so the per-order fee is `0`.
+///
+/// Fail-closed:
+///   * not legal / unknown state → `Err(NotLegal)`
+///   * on subscription           → `Ok(0)`
+///   * percentage prohibited      → `Err(SubscriptionRequired)` (must subscribe)
+///   * otherwise                  → `Ok(max_pct * 100)` bps
+pub fn cannabis_per_order_fee_bps(
+    state: &str,
+    on_subscription: bool,
+) -> Result<u64, FeePlanError> {
+    let p = state_policy(state).ok_or(FeePlanError::NotLegal)?;
+    if !p.legal_adult_use {
+        return Err(FeePlanError::NotLegal);
+    }
+    if on_subscription {
+        return Ok(0);
+    }
+    if p.max_platform_fee_pct == 0 {
+        return Err(FeePlanError::SubscriptionRequired);
+    }
+    Ok(p.max_platform_fee_pct as u64 * 100)
+}
+
 /// Minimum purchase age (years). Minnesota adult-use: 21+.
 pub const MIN_AGE_YEARS: u32 = 21;
 
@@ -235,6 +358,9 @@ pub struct Product {
     /// Unit price in ZKAS base units. `None` ⇒ not sold in ZKAS.
     #[serde(default)]
     pub price_zkas: Option<u64>,
+    /// Unit price in ZEC (shielded Zcash) base units. `None` ⇒ not sold in ZEC.
+    #[serde(default)]
+    pub price_zec: Option<u64>,
     /// THC per unit, milligrams (lab-reported).
     #[serde(default)]
     pub thc_mg: u64,
@@ -259,6 +385,14 @@ pub struct Dispensary {
     #[serde(default)]
     pub license_status: LicenseStatus,
     pub city: String,
+    /// 2-letter US state code the dispensary is licensed in. Drives the
+    /// per-state fee and the legality gate. Defaults to Minnesota.
+    #[serde(default = "default_state")]
+    pub state: String,
+    /// `true` ⇒ the dispensary pays the flat $100/month subscription instead of
+    /// a per-order percentage fee (the only compliant plan in CA/MA).
+    #[serde(default)]
+    pub on_subscription: bool,
     #[serde(default)]
     pub lat: f64,
     #[serde(default)]
@@ -275,10 +409,32 @@ pub struct Dispensary {
     pub products: Vec<Product>,
 }
 
+fn default_state() -> String {
+    "MN".to_string()
+}
+
 impl Dispensary {
-    /// Sellable ⇔ license verified AND a non-empty OCM number on file.
+    /// Sellable ⇔ license verified AND a non-empty OCM number on file AND
+    /// adult-use cannabis is legal in the dispensary's state (fail-closed).
     pub fn sellable(&self) -> bool {
-        self.license_status == LicenseStatus::Verified && !self.ocm_license.trim().is_empty()
+        self.license_status == LicenseStatus::Verified
+            && !self.ocm_license.trim().is_empty()
+            && cannabis_allowed_in(&self.state)
+    }
+
+    /// The shielded currencies this dispensary actually prices products in
+    /// (for the "filter by accepted crypto" browse filter).
+    pub fn accepted_currencies(&self) -> Vec<Currency> {
+        let mut out = Vec::new();
+        for c in [Currency::Zkas, Currency::Zec, Currency::Block] {
+            if !c.is_shielded() {
+                continue; // cannabis is shielded-only
+            }
+            if self.products.iter().any(|p| c.price_of(p).is_some()) {
+                out.push(c);
+            }
+        }
+        out
     }
 }
 
@@ -477,6 +633,7 @@ pub fn verify_attestation(secret: Option<&[u8]>, att: &AgeAttestation, now: u64)
 pub enum Currency {
     Block,
     Zkas,
+    Zec,
 }
 
 impl Currency {
@@ -484,6 +641,7 @@ impl Currency {
         match s.trim().to_ascii_uppercase().as_str() {
             "BLOCK" => Some(Currency::Block),
             "ZKAS" => Some(Currency::Zkas),
+            "ZEC" => Some(Currency::Zec),
             _ => None,
         }
     }
@@ -491,12 +649,32 @@ impl Currency {
         match self {
             Currency::Block => "BLOCK",
             Currency::Zkas => "ZKAS",
+            Currency::Zec => "ZEC",
+        }
+    }
+    /// The per-chain treasury key this currency sweeps its platform fee to
+    /// (matches the keys in `services/escrow-swap/treasury.json`).
+    fn treasury_chain(&self) -> &'static str {
+        match self {
+            Currency::Block => "block",
+            Currency::Zkas => "zkas",
+            Currency::Zec => "zec",
+        }
+    }
+    /// Shielded (privacy-preserving) assets. Cannabis purchases are restricted
+    /// to shielded payment. Transparent BLOCK is NOT shielded — a shielded
+    /// BLOCK pool is required before BLOCK can pay for cannabis.
+    pub fn is_shielded(&self) -> bool {
+        match self {
+            Currency::Zkas | Currency::Zec => true,
+            Currency::Block => false, // transparent; shielded-BLOCK not yet wired
         }
     }
     fn price_of(&self, p: &Product) -> Option<u64> {
         match self {
             Currency::Block => p.price_block,
             Currency::Zkas => p.price_zkas,
+            Currency::Zec => p.price_zec,
         }
     }
 }
@@ -523,6 +701,16 @@ pub enum QuoteError {
     /// (category, requested, limit) — a statutory single-transaction cap.
     OverLimit(String, u64, u64),
     Overflow,
+    /// Cannabis must be paid for with a shielded asset (ZKAS / ZEC / shielded
+    /// BLOCK). A transparent currency was selected.
+    NonShieldedCurrency,
+    /// Adult-use cannabis is not legal in the dispensary's state.
+    CannabisNotLegal,
+    /// The state prohibits a percentage fee; dispensary must be on subscription.
+    SubscriptionRequired,
+    /// Fail-closed: no treasury fee-sweep address is configured for the chain of
+    /// the selected currency, so the platform refuses to route a fee anywhere.
+    NoTreasury,
 }
 
 impl QuoteError {
@@ -539,6 +727,10 @@ impl QuoteError {
             QuoteError::FulfillmentUnavailable => "fulfillment_unavailable",
             QuoteError::OverLimit(_, _, _) => "over_statutory_limit",
             QuoteError::Overflow => "overflow",
+            QuoteError::NonShieldedCurrency => "non_shielded_currency",
+            QuoteError::CannabisNotLegal => "cannabis_not_legal_in_state",
+            QuoteError::SubscriptionRequired => "subscription_required",
+            QuoteError::NoTreasury => "no_treasury",
         }
     }
     pub fn message(&self) -> String {
@@ -561,9 +753,21 @@ impl QuoteError {
                 "This dispensary does not offer the selected fulfillment option.".into()
             }
             QuoteError::OverLimit(cat, req, lim) => format!(
-                "Order exceeds the Minnesota single-transaction {cat} limit ({req} > {lim})."
+                "Order exceeds the single-transaction {cat} limit ({req} > {lim})."
             ),
             QuoteError::Overflow => "Order total is too large.".into(),
+            QuoteError::NonShieldedCurrency => {
+                "Cannabis purchases must be paid with a shielded asset (ZKAS or ZEC).".into()
+            }
+            QuoteError::CannabisNotLegal => {
+                "Adult-use cannabis is not available for sale in this state.".into()
+            }
+            QuoteError::SubscriptionRequired => {
+                "This state prohibits a percentage platform fee; the dispensary must be on the flat monthly plan.".into()
+            }
+            QuoteError::NoTreasury => {
+                "Payment is temporarily unavailable for the selected currency.".into()
+            }
         }
     }
 }
@@ -588,23 +792,30 @@ pub struct Quote {
     pub fulfillment: Fulfillment,
     pub lines: Vec<QuoteLine>,
     pub subtotal: u64,
+    /// The basis-point rate actually applied (per-state for cannabis; 10% for
+    /// general categories; 0 when the dispensary is on the flat subscription).
+    pub fee_bps: u64,
     pub platform_fee: u64,
     pub buyer_total: u64,
     pub dispensary_receives: u64,
     pub total_thc_mg: u64,
 }
 
-/// Compute the platform fee for a subtotal (10%, integer math, floors).
-/// Separated out so the fee math is trivially unit-testable.
+/// Compute the platform fee for a subtotal at the default 10% rate (integer
+/// math, floors). Kept for callers/tests that want the flat rate.
 pub fn platform_fee(subtotal: u64) -> u64 {
-    // subtotal * BPS / DENOM, widened to avoid overflow at large subtotals.
-    ((subtotal as u128 * PLATFORM_FEE_BPS as u128) / BPS_DENOM as u128) as u64
+    platform_fee_bps(subtotal, PLATFORM_FEE_BPS)
 }
 
-/// Build a priced quote. `age_verified` MUST be the result of
-/// [`verify_attestation`] — the caller cannot skip it. Prices come only from
-/// `disp`'s catalog; `lines` carry no prices.
-#[allow(clippy::too_many_arguments)]
+/// Compute the platform fee for a subtotal at an arbitrary bps rate (integer
+/// math, floors, widened to u128 to avoid overflow at large subtotals).
+pub fn platform_fee_bps(subtotal: u64, bps: u64) -> u64 {
+    ((subtotal as u128 * bps as u128) / BPS_DENOM as u128) as u64
+}
+
+/// Build a priced quote at the default 10% flat fee with no shielded-payment
+/// requirement. Thin wrapper over [`build_quote_ex`]; used by general
+/// (non-cannabis) flows and the existing test-suite.
 pub fn build_quote(
     disp: &Dispensary,
     currency: Currency,
@@ -612,8 +823,29 @@ pub fn build_quote(
     lines: &[LineRequest],
     age_verified: bool,
 ) -> Result<Quote, QuoteError> {
+    build_quote_ex(disp, currency, fulfillment, lines, age_verified, PLATFORM_FEE_BPS, false)
+}
+
+/// Build a priced quote. `age_verified` MUST be the result of
+/// [`verify_attestation`] — the caller cannot skip it. Prices come only from
+/// `disp`'s catalog; `lines` carry no prices. `fee_bps` is the server-resolved
+/// platform rate (per-state for cannabis). `require_shielded` ⇒ reject a
+/// transparent payment currency (the cannabis guardrail).
+#[allow(clippy::too_many_arguments)]
+pub fn build_quote_ex(
+    disp: &Dispensary,
+    currency: Currency,
+    fulfillment: Fulfillment,
+    lines: &[LineRequest],
+    age_verified: bool,
+    fee_bps: u64,
+    require_shielded: bool,
+) -> Result<Quote, QuoteError> {
     if !age_verified {
         return Err(QuoteError::AgeNotVerified);
+    }
+    if require_shielded && !currency.is_shielded() {
+        return Err(QuoteError::NonShieldedCurrency);
     }
     if !disp.sellable() {
         return Err(QuoteError::DispensaryNotSellable);
@@ -701,7 +933,7 @@ pub fn build_quote(
         ));
     }
 
-    let fee = platform_fee(subtotal);
+    let fee = platform_fee_bps(subtotal, fee_bps);
     let buyer_total = subtotal.checked_add(fee).ok_or(QuoteError::Overflow)?;
 
     Ok(Quote {
@@ -710,6 +942,7 @@ pub fn build_quote(
         fulfillment,
         lines: out_lines,
         subtotal,
+        fee_bps,
         platform_fee: fee,
         buyer_total,
         dispensary_receives: subtotal,
@@ -730,7 +963,8 @@ impl Quote {
             "custodial": false,
             "legs": [
                 { "to": dispensary_payout, "amount": self.dispensary_receives, "memo": "dispensary" },
-                { "to": platform_payout, "amount": self.platform_fee, "memo": "platform-fee-10pct" }
+                { "to": platform_payout, "amount": self.platform_fee,
+                  "memo": format!("platform-fee-{}bps", self.fee_bps) }
             ],
             "buyer_total": self.buyer_total
         })
@@ -750,7 +984,7 @@ impl Quote {
                 "lineTotal": l.line_total,
             })).collect::<Vec<_>>(),
             "subtotal": self.subtotal,
-            "platformFeeBps": PLATFORM_FEE_BPS,
+            "platformFeeBps": self.fee_bps,
             "platformFee": self.platform_fee,
             "buyerTotal": self.buyer_total,
             "dispensaryReceives": self.dispensary_receives,
@@ -781,10 +1015,58 @@ fn sanitize_dispensary(d: &mut Dispensary) {
     d.name = clean_field(&d.name, 120);
     d.ocm_license = clean_field(&d.ocm_license, 64);
     d.city = clean_field(&d.city, 80);
+    d.state = clean_field(&d.state, 2).to_ascii_uppercase();
+    if d.state.is_empty() {
+        d.state = default_state();
+    }
     d.payout_block = clean_field(&d.payout_block, 128);
     for p in &mut d.products {
         p.name = clean_field(&p.name, 120);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fee-sweep treasury (shared with the non-custodial swap). The per-chain
+// platform-fee destination is the SAME committed map the escrow swap uses:
+// `services/escrow-swap/treasury.json`. The platform never holds the fee — the
+// payment intent routes it straight to the chain's treasury address. Absent /
+// unparseable ⇒ no address ⇒ the quote fails closed (no placeholder payout).
+// Override with BLOCKLE_MARKET_TREASURY (inline JSON) or
+// BLOCKLE_MARKET_TREASURY_FILE / ESCROW_TREASURY_FILE (path).
+// ---------------------------------------------------------------------------
+pub fn treasury_map() -> serde_json::Map<String, Value> {
+    if let Ok(inline) = std::env::var("BLOCKLE_MARKET_TREASURY") {
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&inline) {
+            return m;
+        }
+    }
+    let candidates = [
+        std::env::var("BLOCKLE_MARKET_TREASURY_FILE").ok(),
+        std::env::var("ESCROW_TREASURY_FILE").ok(),
+        Some("services/escrow-swap/treasury.json".to_string()),
+        Some("/opt/blockle/escrow-swap/treasury.json".to_string()),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if c.trim().is_empty() {
+            continue;
+        }
+        if let Ok(s) = fs::read_to_string(&c) {
+            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&s) {
+                return m;
+            }
+        }
+    }
+    serde_json::Map::new()
+}
+
+/// The platform fee-sweep address for a currency's chain, from [`treasury_map`].
+/// `None` ⇒ no configured destination (caller must fail closed).
+pub fn treasury_address(currency: Currency) -> Option<String> {
+    treasury_map()
+        .get(currency.treasury_chain())
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// A clearly-labeled SAMPLE directory, returned ONLY when
@@ -802,6 +1084,8 @@ pub fn demo_directory() -> Vec<Dispensary> {
             ocm_license: "MN-OCM-SAMPLE-0001".into(),
             license_status: LicenseStatus::Verified,
             city: "Minneapolis".into(),
+            state: "MN".into(),
+            on_subscription: false,
             lat: 44.9778,
             lng: -93.2650,
             delivery_radius_mi: 12.0,
@@ -814,6 +1098,7 @@ pub fn demo_directory() -> Vec<Dispensary> {
                     category: Category::Flower,
                     price_block: Some(4_200_000_000),
                     price_zkas: Some(1_800_000_000),
+                    price_zec: None,
                     thc_mg: 735,
                     cbd_mg: 12,
                     net_weight_mg: 3_500,
@@ -825,6 +1110,7 @@ pub fn demo_directory() -> Vec<Dispensary> {
                     category: Category::Edible,
                     price_block: Some(1_500_000_000),
                     price_zkas: Some(640_000_000),
+                    price_zec: Some(120_000_000),
                     thc_mg: 50,
                     cbd_mg: 0,
                     net_weight_mg: 20_000,
@@ -838,6 +1124,8 @@ pub fn demo_directory() -> Vec<Dispensary> {
             ocm_license: "MN-OCM-SAMPLE-0002".into(),
             license_status: LicenseStatus::Verified,
             city: "Saint Paul".into(),
+            state: "MN".into(),
+            on_subscription: false,
             lat: 44.9537,
             lng: -93.0900,
             delivery_radius_mi: 8.0,
@@ -849,6 +1137,7 @@ pub fn demo_directory() -> Vec<Dispensary> {
                 category: Category::Concentrate,
                 price_block: Some(6_000_000_000),
                 price_zkas: Some(2_560_000_000),
+                price_zec: None,
                 thc_mg: 780,
                 cbd_mg: 5,
                 net_weight_mg: 1_000,
@@ -868,32 +1157,84 @@ pub fn distance_mi(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     2.0 * r * a.sqrt().atan2((1.0 - a).sqrt())
 }
 
-/// Public directory view: verified-licensed only, with an optional
-/// local-discovery filter by `lat`/`lng`/`radius_mi`. Prices/potency come from
-/// the server catalog. Nothing un-sellable is ever emitted.
+/// Whether a dispensary's own delivery-radius circle covers a point — i.e. the
+/// store's staff will hand-deliver to that address. Radius is capped at
+/// [`MAX_DELIVERY_RADIUS_MI`]; a `0` radius (pickup-only) never covers.
+pub fn covers_address(d: &Dispensary, lat: f64, lng: f64) -> bool {
+    let radius = d.delivery_radius_mi.min(MAX_DELIVERY_RADIUS_MI);
+    radius > 0.0 && distance_mi(lat, lng, d.lat, d.lng) <= radius
+}
+
+/// Maximum store-provided delivery radius, miles. Deliveries are the licensed
+/// dispensary's OWN staff (no third-party / gig drivers), so the radius is
+/// capped to a realistic same-staff service area.
+pub const MAX_DELIVERY_RADIUS_MI: f64 = 30.0;
+
+/// Filters for the public directory view.
+#[derive(Debug, Clone, Default)]
+pub struct DirectoryFilter {
+    /// `(lat, lng, user_radius_mi)`. `user_radius_mi == 0` ⇒ no user cap.
+    pub near: Option<(f64, f64, f64)>,
+    /// When set with `near`, keep ONLY stores whose own delivery radius covers
+    /// the point ("SHOP LOCAL" — stores that can deliver to this address).
+    pub cover_only: bool,
+    /// When set, keep ONLY stores that price products in this shielded currency
+    /// ("filter by accepted crypto").
+    pub accept: Option<Currency>,
+}
+
+/// Public directory view: verified-licensed, legal-state only. Honors the
+/// local-discovery, delivery-coverage, and accepted-crypto filters. Prices /
+/// potency come from the server catalog. Nothing un-sellable is ever emitted.
 pub fn directory_json(near: Option<(f64, f64, f64)>) -> Value {
+    directory_json_filtered(&DirectoryFilter { near, ..Default::default() })
+}
+
+pub fn directory_json_filtered(f: &DirectoryFilter) -> Value {
     let list = load_directory();
     let mut out: Vec<Value> = Vec::new();
     for d in &list {
         if !d.sellable() {
-            continue; // licensed-only guardrail
+            continue; // licensed-only + legal-state guardrail
         }
-        let dist = near.map(|(lat, lng, _)| distance_mi(lat, lng, d.lat, d.lng));
-        if let (Some((_, _, radius)), Some(dm)) = (near, dist) {
-            if radius > 0.0 && dm > radius {
-                continue;
+        if let Some(cur) = f.accept {
+            if !d.accepted_currencies().contains(&cur) {
+                continue; // accepted-crypto filter
             }
         }
+        let dist = f.near.map(|(lat, lng, _)| distance_mi(lat, lng, d.lat, d.lng));
+        if let Some((lat, lng, radius)) = f.near {
+            let dm = dist.unwrap_or(f64::MAX);
+            if radius > 0.0 && dm > radius {
+                continue; // outside the shopper's chosen radius
+            }
+            if f.cover_only && !covers_address(d, lat, lng) {
+                continue; // store does not deliver to this address
+            }
+        }
+        let accepted: Vec<&str> = d
+            .accepted_currencies()
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        let covers = match f.near {
+            Some((lat, lng, _)) => Some(covers_address(d, lat, lng)),
+            None => None,
+        };
         out.push(json!({
             "id": d.id,
             "name": d.name,
             "ocmLicense": d.ocm_license,
             "licensed": true,
             "city": d.city,
+            "state": d.state,
+            "category": "cannabis",
             "lat": d.lat,
             "lng": d.lng,
             "distanceMi": dist,
-            "deliveryRadiusMi": d.delivery_radius_mi,
+            "deliveryRadiusMi": d.delivery_radius_mi.min(MAX_DELIVERY_RADIUS_MI),
+            "coversAddress": covers,
+            "acceptedCrypto": accepted,
             "fulfillment": d.fulfillment.iter().map(|f| match f {
                 Fulfillment::Delivery => "delivery",
                 Fulfillment::Pickup => "pickup",
@@ -904,6 +1245,7 @@ pub fn directory_json(near: Option<(f64, f64, f64)>) -> Value {
                 "category": p.category.as_str(),
                 "priceBlock": p.price_block,
                 "priceZkas": p.price_zkas,
+                "priceZec": p.price_zec,
                 "thcMg": p.thc_mg,
                 "cbdMg": p.cbd_mg,
                 "netWeightMg": p.net_weight_mg,
@@ -912,7 +1254,7 @@ pub fn directory_json(near: Option<(f64, f64, f64)>) -> Value {
         }));
     }
     // sort nearest-first when a location was given
-    if near.is_some() {
+    if f.near.is_some() {
         out.sort_by(|a, b| {
             let da = a.get("distanceMi").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
             let db = b.get("distanceMi").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
@@ -972,24 +1314,65 @@ pub fn quote_response(body: &Value, age_verified: bool) -> (u16, Value) {
             return (404, json!({ "error": e.code(), "message": e.message() }));
         }
     };
+    // Cannabis is shielded-only; the per-order fee is resolved server-side from
+    // the dispensary's state (+ subscription), never asserted by the client.
+    let fee_bps = match cannabis_per_order_fee_bps(&disp.state, disp.on_subscription) {
+        Ok(bps) => bps,
+        Err(FeePlanError::NotLegal) => {
+            let e = QuoteError::CannabisNotLegal;
+            return (403, json!({ "error": e.code(), "message": e.message() }));
+        }
+        Err(FeePlanError::SubscriptionRequired) => {
+            let e = QuoteError::SubscriptionRequired;
+            return (403, json!({ "error": e.code(), "message": e.message() }));
+        }
+    };
+    // Fail-closed: refuse to quote a fee we cannot sweep to a real treasury.
+    let platform_payout = match treasury_address(currency) {
+        Some(a) => a,
+        None => {
+            let e = QuoteError::NoTreasury;
+            return (503, json!({ "error": e.code(), "message": e.message() }));
+        }
+    };
     let lines = parse_lines(body);
-    match build_quote(disp, currency, fulfillment, &lines, age_verified) {
+    match build_quote_ex(disp, currency, fulfillment, &lines, age_verified, fee_bps, true) {
         Ok(q) => {
-            let platform_payout = std::env::var("BLOCKLE_MARKET_PAYOUT")
-                .unwrap_or_else(|_| "block1marketplacetreasuryplaceholder".to_string());
             let intent = q.to_payment_intent(&platform_payout, &disp.payout_block);
             let mut v = q.to_json();
             v["paymentIntent"] = intent;
+            v["state"] = json!(disp.state);
             (200, v)
         }
         Err(e) => {
-            let code = if matches!(e, QuoteError::AgeNotVerified) {
-                403
-            } else {
-                400
+            let code = match e {
+                QuoteError::AgeNotVerified => 403,
+                QuoteError::DispensaryNotFound => 404,
+                _ => 400,
             };
             (code, json!({ "error": e.code(), "message": e.message() }))
         }
+    }
+}
+
+/// GET /api/market/state/{code} → whether the cannabis category may be shown in
+/// a state and the resolved platform-fee model. The client uses this for the
+/// device-state gate (fail-closed: unknown ⇒ not available).
+pub fn state_info_json(code: &str) -> Value {
+    match state_policy(code) {
+        None => json!({
+            "state": code.trim().to_ascii_uppercase(),
+            "cannabisAvailable": false,
+            "known": false,
+        }),
+        Some(p) => json!({
+            "state": code.trim().to_ascii_uppercase(),
+            "known": true,
+            "cannabisAvailable": p.legal_adult_use,
+            "maxPlatformFeePct": p.max_platform_fee_pct,
+            "subscriptionOnly": p.legal_adult_use && p.max_platform_fee_pct == 0,
+            "subscriptionUsdMonthly": CANNABIS_SUBSCRIPTION_CENTS_MONTHLY / 100,
+        }),
     }
 }
 
@@ -999,7 +1382,7 @@ pub fn quote_response(body: &Value, age_verified: bool) -> (u16, Value) {
 
 pub const PAGE_TITLE: &str = "Cannabis Marketplace";
 pub const PAGE_DESC: &str =
-    "Blockle Market — a licensed Minnesota adult-use cannabis delivery & pickup marketplace. 21+ only. Pay in BLOCK or ZKAS.";
+    "Blockle Market — a licensed adult-use cannabis delivery & pickup marketplace, shown only where adult-use is legal. 21+ only. Pay privately in a shielded asset (ZKAS or ZEC).";
 
 /// The page body (inner HTML). biz.rs wraps this in the site shell.
 pub fn page_body() -> String {
@@ -1063,29 +1446,47 @@ pub fn page_body() -> String {
 
 <main-marker class="mkt-wrap mkt-hidden" id="mkt-main">
 <div class="hero" style="padding:2rem 0 1rem">
-  <span class="badge">Minnesota · Adult-use · 21+</span>
+  <span class="badge">Adult-use · 21+ · shielded pay</span>
   <h1 style="margin-top:.6rem">Cannabis, <span class="grad">delivered or ready for pickup</span></h1>
-  <p class="lede">Browse <b>licensed</b> Minnesota dispensaries, order for hand-delivery or in-store
-    pickup, and pay in <b>BLOCK</b> or <b>ZKAS</b>. Every retailer here carries a verified MN OCM
-    license. A 10% platform fee is added at checkout.</p>
+  <p class="lede">Browse <b>licensed</b> dispensaries, order for the store's own hand-delivery or
+    in-store pickup, and pay privately in a <b>shielded</b> asset (<b>ZKAS</b> or <b>ZEC</b>).
+    Every retailer carries a verified state cannabis license. The platform fee is set by your
+    state's rules and is shown before you pay.</p>
+</div>
+
+<!-- Category filter — cannabis is ONE category, shown only where adult-use is
+     legal in your region (resolved server-side, fail-closed to hidden). -->
+<div class="filters" id="cat-row" style="margin-bottom:.4rem" aria-label="categories">
+  <span class="sub" style="font-size:.82rem">Category</span>
+  <label class="pill ver" style="cursor:pointer"><i></i>
+    <input type="radio" name="mkt-cat" value="cannabis" checked
+      style="margin:0 .4rem 0 0;width:auto"> Cannabis</label>
+  <span class="sub" id="cat-note" style="font-size:.78rem"></span>
 </div>
 
 <form class="filters" id="near-form" onsubmit="return false">
   <label class="pill ver" style="cursor:pointer"><i></i>
     <input type="checkbox" id="use-loc" style="margin:0 .4rem 0 0;width:auto"> Near me</label>
-  <input id="radius" class="qty" type="number" min="1" max="60" value="15" aria-label="radius miles"
+  <input id="radius" class="qty" type="number" min="1" max="30" value="15" aria-label="radius miles"
     style="width:5rem"> <span class="sub" style="font-size:.82rem">mi radius</span>
+  <label class="pill" style="cursor:pointer">
+    <input type="checkbox" id="cover" style="margin:0 .4rem 0 0;width:auto"> Shop local — delivers to me</label>
+  <select id="acc-filter" aria-label="filter by accepted crypto">
+    <option value="">Accepts any crypto</option>
+    <option value="ZKAS">Accepts ZKAS</option>
+    <option value="ZEC">Accepts ZEC</option>
+  </select>
   <select id="currency" aria-label="payment currency">
-    <option value="BLOCK">Pay in BLOCK</option>
     <option value="ZKAS">Pay in ZKAS</option>
+    <option value="ZEC">Pay in ZEC</option>
   </select>
 </form>
 
 <div id="disp-list" class="disp-grid" aria-live="polite"></div>
 <div id="disp-empty" class="empty mkt-hidden">
   <h3 style="margin:0 0 .4rem">No verified dispensaries yet</h3>
-  <p style="margin:0">No licensed Minnesota retailers have been onboarded in this area yet.
-    Only dispensaries with a verified OCM license are listed.</p>
+  <p style="margin:0">No licensed retailers have been onboarded for these filters yet.
+    Only dispensaries with a verified state cannabis license in an adult-use-legal state are listed.</p>
 </div>
 
 <div class="cart-bar" id="cart-bar">
@@ -1094,10 +1495,14 @@ pub fn page_body() -> String {
 </div>
 
 <div class="note" style="margin-top:1.6rem">
-  <b>Compliance:</b> sales are limited to verified-licensed Minnesota dispensaries and to adults
-  21+. Minnesota single-transaction limits (2&nbsp;oz flower / 8&nbsp;g concentrate / 800&nbsp;mg
-  edible THC) are enforced server-side at quote time. Payment is non-custodial — the platform never
-  holds your funds. See <a href="/cannabis/compliance">compliance details</a>.
+  <b>Compliance:</b> sales are limited to verified-licensed dispensaries in states where adult-use
+  cannabis is legal, and to adults 21+. Deliveries are the dispensary's <b>own staff</b> (no
+  third-party drivers) or in-store pickup. Single-transaction limits (2&nbsp;oz flower /
+  8&nbsp;g concentrate / 800&nbsp;mg edible THC) are enforced server-side at quote time. The
+  platform fee is set by your state's rules (a per-order percentage, or a flat monthly plan where a
+  percentage fee is prohibited) and is resolved server-side. Payment is <b>shielded-only</b> and
+  non-custodial — the platform never holds your funds and the fee sweeps directly to the chain
+  treasury. See <a href="/cannabis/compliance">compliance details</a>.
 </div>
 </main-marker>
 
@@ -1149,23 +1554,43 @@ pub fn page_body() -> String {
   }}
   document.getElementById('gate-go').addEventListener('click',doVerify);
 
+  function priceOf(p, cur){{
+    if(cur==='ZEC') return p.priceZec;
+    if(cur==='ZKAS') return p.priceZkas;
+    return p.priceBlock;
+  }}
+
   // ---- directory ----
   async function loadDirectory(){{
-    var url='/api/market/directory';
-    if(document.getElementById('use-loc').checked&&navigator.geolocation){{
+    var params=[];
+    var acc=document.getElementById('acc-filter').value;
+    if(acc) params.push('accept='+encodeURIComponent(acc));
+    var useLoc=document.getElementById('use-loc').checked;
+    var cover=document.getElementById('cover').checked;
+    if((useLoc||cover)&&navigator.geolocation){{
       await new Promise(function(resolve){{
         navigator.geolocation.getCurrentPosition(function(pos){{
-          var r=document.getElementById('radius').value||15;
-          url+='?lat='+pos.coords.latitude+'&lng='+pos.coords.longitude+'&radius='+r;
+          params.push('lat='+pos.coords.latitude,'lng='+pos.coords.longitude);
+          if(useLoc) params.push('radius='+(document.getElementById('radius').value||15));
+          if(cover) params.push('cover=1');
           resolve();
         }},function(){{resolve();}},{{timeout:6000}});
       }});
     }}
+    var url='/api/market/directory'+(params.length?('?'+params.join('&')):'');
     var data=await fetch(url).then(function(r){{return r.json();}}).catch(function(){{return {{dispensaries:[]}};}});
     catalog=data.dispensaries||[];
+    // Category note reflects the states these verified-licensed stores operate
+    // in — the server only ever returns stores from adult-use-legal states.
+    var note=document.getElementById('cat-note');
+    var states={{}};catalog.forEach(function(d){{if(d.state)states[d.state]=1;}});
+    var keys=Object.keys(states);
+    note.textContent=keys.length?('Legal in '+keys.join(', ')):'';
     render();
   }}
   document.getElementById('use-loc').addEventListener('change',loadDirectory);
+  document.getElementById('cover').addEventListener('change',loadDirectory);
+  document.getElementById('acc-filter').addEventListener('change',loadDirectory);
   document.getElementById('radius').addEventListener('change',function(){{
     if(document.getElementById('use-loc').checked)loadDirectory();}});
 
@@ -1180,11 +1605,14 @@ pub fn page_body() -> String {
       var card=document.createElement('div');card.className='disp';
       var ff=(d.fulfillment||[]).map(function(f){{return f==='delivery'?'Delivery':'Pickup';}}).join(' · ');
       var dist=d.distanceMi!=null?(' · '+d.distanceMi.toFixed(1)+' mi'):'';
+      var deliv=d.coversAddress===true?' · <span style="color:var(--acc,#4d8bff)">delivers to you</span>':'';
+      var acc=(d.acceptedCrypto||[]).join(' · ');
       var h='<h3>'+esc(d.name)+'</h3>'
-        +'<div class="lic">MN OCM '+esc(d.ocmLicense)+'</div>'
-        +'<div class="sub" style="font-size:.8rem;margin:.3rem 0 .6rem">'+esc(d.city)+dist+' · '+esc(ff)+'</div>';
+        +'<div class="lic">'+esc(d.state||'')+' OCM '+esc(d.ocmLicense)+'</div>'
+        +'<div class="sub" style="font-size:.8rem;margin:.3rem 0 .3rem">'+esc(d.city)+dist+' · '+esc(ff)+deliv+'</div>'
+        +'<div class="sub" style="font-size:.74rem;margin:0 0 .6rem;color:var(--muted)">Accepts '+esc(acc||'—')+'</div>';
       (d.products||[]).forEach(function(p){{
-        var price=cur==='ZKAS'?p.priceZkas:p.priceBlock;
+        var price=priceOf(p,cur);
         var key=d.id+'::'+p.id;
         h+='<div class="prod"><div><div class="nm">'+esc(p.name)+'</div>'
           +'<div class="pot">'+esc(p.category)+' · THC '+(p.thcMg||0)+'mg · CBD '+(p.cbdMg||0)+'mg'
@@ -1234,7 +1662,9 @@ pub fn page_body() -> String {
     var t=document.getElementById('cart-totals');
     if(res.error){{t.innerHTML='<span style="color:var(--crit)">'+esc(res.message||res.error)+'</span>';return;}}
     var cur=res.currency;
-    t.innerHTML='Subtotal <b>'+fmtAmt(res.subtotal,cur)+'</b> · platform fee (10%) <b>'
+    var pct=((res.platformFeeBps||0)/100);
+    var feeLbl=pct>0?('platform fee ('+pct+'%)'):'platform fee (subscription plan — 0% per order)';
+    t.innerHTML='Subtotal <b>'+fmtAmt(res.subtotal,cur)+'</b> · '+feeLbl+' <b>'
       +fmtAmt(res.platformFee,cur)+'</b> · <b>you pay '+fmtAmt(res.buyerTotal,cur)+'</b>'
       +' <span class="sub" style="font-size:.78rem">(total THC '+(res.totalThcMg||0)+'mg)</span>';
     // A real checkout would hand res.paymentIntent to the wallet Send flow here.
@@ -1263,6 +1693,7 @@ mod tests {
             category: cat,
             price_block: Some(price),
             price_zkas: Some(price / 2),
+            price_zec: Some(price / 4),
             thc_mg: thc,
             cbd_mg: 0,
             net_weight_mg: wt,
@@ -1277,6 +1708,8 @@ mod tests {
             ocm_license: "MN-OCM-000123".into(),
             license_status: LicenseStatus::Verified,
             city: "Minneapolis".into(),
+            state: "MN".into(),
+            on_subscription: false,
             lat: 44.98,
             lng: -93.27,
             delivery_radius_mi: 10.0,
@@ -1563,5 +1996,172 @@ mod tests {
             esc_html("<script>alert('x')&\"y\""),
             "&lt;script&gt;alert(&#39;x&#39;)&amp;&quot;y&quot;"
         );
+    }
+
+    // ---- per-state cannabis fee + legality ----
+
+    #[test]
+    fn state_policy_known_and_unknown() {
+        assert!(cannabis_allowed_in("MN"));
+        assert!(cannabis_allowed_in("mn")); // case-insensitive
+        assert!(cannabis_allowed_in("CA"));
+        assert!(!cannabis_allowed_in("TX")); // medical-only
+        assert!(!cannabis_allowed_in("ID")); // illegal
+        assert!(!cannabis_allowed_in("DC")); // no licensed adult-use retail
+        assert!(!cannabis_allowed_in("ZZ")); // unknown ⇒ fail-closed hidden
+        assert!(!cannabis_allowed_in("")); // empty ⇒ fail-closed
+    }
+
+    #[test]
+    fn default_state_ten_percent_fee() {
+        // A "default 10" legal state charges 10% = 1000 bps per order.
+        assert_eq!(cannabis_per_order_fee_bps("MN", false), Ok(1000));
+        assert_eq!(cannabis_per_order_fee_bps("IL", false), Ok(1000));
+        assert_eq!(cannabis_per_order_fee_bps("NY", false), Ok(1000));
+    }
+
+    #[test]
+    fn california_and_mass_are_subscription_only() {
+        // Percentage prohibited ⇒ cannot charge a per-order % without subscribing.
+        assert_eq!(
+            cannabis_per_order_fee_bps("CA", false),
+            Err(FeePlanError::SubscriptionRequired)
+        );
+        assert_eq!(
+            cannabis_per_order_fee_bps("MA", false),
+            Err(FeePlanError::SubscriptionRequired)
+        );
+        // On the flat subscription, the per-order fee is 0 — the compliant path.
+        assert_eq!(cannabis_per_order_fee_bps("CA", true), Ok(0));
+        assert_eq!(cannabis_per_order_fee_bps("MA", true), Ok(0));
+    }
+
+    #[test]
+    fn subscription_zeroes_per_order_fee_everywhere() {
+        assert_eq!(cannabis_per_order_fee_bps("MN", true), Ok(0));
+        assert_eq!(cannabis_per_order_fee_bps("CO", true), Ok(0));
+    }
+
+    #[test]
+    fn illegal_or_unknown_state_has_no_fee_plan() {
+        assert_eq!(cannabis_per_order_fee_bps("TX", false), Err(FeePlanError::NotLegal));
+        assert_eq!(cannabis_per_order_fee_bps("TX", true), Err(FeePlanError::NotLegal));
+        assert_eq!(cannabis_per_order_fee_bps("ZZ", false), Err(FeePlanError::NotLegal));
+    }
+
+    #[test]
+    fn non_cannabis_flat_ten_percent_constant() {
+        // General (non-cannabis) categories: flat 10%.
+        assert_eq!(GENERAL_FEE_BPS, 1000);
+        assert_eq!(platform_fee_bps(5_000_000_000, GENERAL_FEE_BPS), 500_000_000);
+    }
+
+    #[test]
+    fn quote_applies_per_state_fee_bps() {
+        // At a non-default rate (e.g. a hypothetical 5% cap state) the fee math
+        // must follow fee_bps, not the 10% constant.
+        let d = disp_with(vec![product("a", Category::Edible, 2_000_000_000, 10, 0)]);
+        let lines = vec![LineRequest { product_id: "a".into(), qty: 1 }];
+        let q = build_quote_ex(&d, Currency::Zkas, Fulfillment::Pickup, &lines, true, 500, true)
+            .unwrap();
+        assert_eq!(q.fee_bps, 500);
+        assert_eq!(q.subtotal, 1_000_000_000); // zkas price = price/2
+        assert_eq!(q.platform_fee, 50_000_000); // 5% of 1 BLOCK-equiv
+    }
+
+    // ---- shielded-only payment guardrail ----
+
+    #[test]
+    fn cannabis_requires_shielded_currency() {
+        let d = disp_with(vec![product("a", Category::Edible, 1_000_000_000, 10, 0)]);
+        let lines = vec![LineRequest { product_id: "a".into(), qty: 1 }];
+        // Transparent BLOCK rejected when shielded is required.
+        let err = build_quote_ex(&d, Currency::Block, Fulfillment::Pickup, &lines, true, 1000, true)
+            .unwrap_err();
+        assert_eq!(err, QuoteError::NonShieldedCurrency);
+        // ZKAS and ZEC accepted.
+        assert!(build_quote_ex(&d, Currency::Zkas, Fulfillment::Pickup, &lines, true, 1000, true).is_ok());
+        assert!(build_quote_ex(&d, Currency::Zec, Fulfillment::Pickup, &lines, true, 1000, true).is_ok());
+    }
+
+    #[test]
+    fn currency_shielded_classification() {
+        assert!(Currency::Zkas.is_shielded());
+        assert!(Currency::Zec.is_shielded());
+        assert!(!Currency::Block.is_shielded()); // transparent until shielded pool wired
+    }
+
+    #[test]
+    fn accepted_currencies_lists_only_shielded_priced() {
+        // Helper product prices BLOCK + ZKAS + ZEC; only the shielded two surface.
+        let d = disp_with(vec![product("a", Category::Flower, 1_000, 0, 10)]);
+        let acc = d.accepted_currencies();
+        assert!(acc.contains(&Currency::Zkas));
+        assert!(acc.contains(&Currency::Zec));
+        assert!(!acc.contains(&Currency::Block));
+    }
+
+    // ---- delivery coverage (store-provided delivery radius) ----
+
+    #[test]
+    fn covers_address_within_and_outside_radius() {
+        let mut d = disp_with(vec![]);
+        d.lat = 44.9778;
+        d.lng = -93.2650; // Minneapolis
+        d.delivery_radius_mi = 10.0;
+        // Saint Paul (~9-10 mi) is on the edge; a point 2 mi away is covered.
+        assert!(covers_address(&d, 44.9778, -93.2300)); // ~1.7 mi east
+        // Rochester MN (~75 mi) is not covered.
+        assert!(!covers_address(&d, 44.0121, -92.4802));
+    }
+
+    #[test]
+    fn covers_address_pickup_only_store_never_covers() {
+        let mut d = disp_with(vec![]);
+        d.delivery_radius_mi = 0.0; // pickup only
+        assert!(!covers_address(&d, d.lat, d.lng)); // even at its own location
+    }
+
+    #[test]
+    fn delivery_radius_capped_at_30mi() {
+        let mut d = disp_with(vec![]);
+        d.lat = 44.9778;
+        d.lng = -93.2650;
+        d.delivery_radius_mi = 500.0; // over-broad claim
+        // A point 40 mi away must NOT be covered despite the inflated radius.
+        // (0.6 deg lat ~ 41 mi.)
+        assert!(!covers_address(&d, 45.57, -93.2650));
+    }
+
+    // ---- treasury fee-sweep resolution ----
+
+    #[test]
+    fn treasury_address_resolves_from_inline_env() {
+        // Use the inline-JSON override so the test is hermetic.
+        std::env::set_var(
+            "BLOCKLE_MARKET_TREASURY",
+            r#"{"zkas":"zkas:treasurytest","block":"block1treasurytest"}"#,
+        );
+        assert_eq!(
+            treasury_address(Currency::Zkas).as_deref(),
+            Some("zkas:treasurytest")
+        );
+        assert_eq!(
+            treasury_address(Currency::Block).as_deref(),
+            Some("block1treasurytest")
+        );
+        // ZEC has no entry ⇒ None ⇒ caller must fail closed.
+        assert_eq!(treasury_address(Currency::Zec), None);
+        std::env::remove_var("BLOCKLE_MARKET_TREASURY");
+    }
+
+    #[test]
+    fn state_info_json_fail_closed_for_unknown() {
+        let v = state_info_json("ZZ");
+        assert_eq!(v["cannabisAvailable"], serde_json::json!(false));
+        assert_eq!(v["known"], serde_json::json!(false));
+        let ca = state_info_json("CA");
+        assert_eq!(ca["cannabisAvailable"], serde_json::json!(true));
+        assert_eq!(ca["subscriptionOnly"], serde_json::json!(true));
     }
 }
