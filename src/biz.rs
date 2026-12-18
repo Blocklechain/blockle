@@ -867,6 +867,9 @@ fn route(
             "/api/business/signup" => api_business_signup(&body),
             "/api/business/admin/load" => api_business_admin_load(&body),
             "/api/business/admin/save" => api_business_admin_save(&body),
+            // Token-gated embed-verification scan: proves the merchant controls
+            // the declared site before the store can appear in the directory.
+            "/api/business/admin/verify-embed" => api_business_verify_embed(&body),
             _ => jerr("404 Not Found", "unknown endpoint"),
         };
     }
@@ -1105,6 +1108,9 @@ fn route(
             let slug = url_decode(&p["/api/business/quote/".len()..]);
             api_business_quote(&slug)
         }
+        // Public marketplace directory (no auth, read-only).
+        "/api/market/categories" => api_market_categories(),
+        "/api/market/stores" => api_market_stores(query),
         "/tokenomics" => ("200 OK", "text/html; charset=utf-8", page_tokenomics().into_bytes()),
         "/roadmap" => ("200 OK", "text/html; charset=utf-8", page_roadmap().into_bytes()),
         "/post-quantum" => ("200 OK", "text/html; charset=utf-8", page_post_quantum().into_bytes()),
@@ -6121,6 +6127,170 @@ fn state_name(code: &str) -> String {
         .unwrap_or_else(|| c.clone())
 }
 
+// ---- Public marketplace directory: categories, coverage, filtering ----------
+//
+// The directory is a READ-ONLY, no-auth view over the live merchant store. A
+// store is only ever listed when it is PUBLISHED (`embed_verified == true`);
+// setup/drafting is unrestricted but going live requires the embed scan. The
+// filter rules below are server-enforced and fail-closed — in particular the
+// cannabis category is never returned unless a legal adult-use `state` is
+// supplied that matches the store's licensed compliance state.
+
+/// Categories the portal supports. Always includes "cannabis" (a cannabis
+/// merchant is forced into it; a non-cannabis merchant can never self-assign
+/// it, so it cannot be used to dodge the state gate). `(key, label)`.
+fn store_categories() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("general", "General"),
+        ("food", "Food & Drink"),
+        ("apparel", "Apparel & Accessories"),
+        ("art", "Art & Collectibles"),
+        ("electronics", "Electronics"),
+        ("home", "Home & Garden"),
+        ("services", "Services"),
+        ("digital", "Digital Goods"),
+        ("cannabis", "Cannabis"),
+        ("other", "Other"),
+    ]
+}
+
+/// Normalize a requested category key against the supported set. A cannabis
+/// merchant is always "cannabis"; a non-cannabis merchant that asks for
+/// "cannabis" (or anything unknown/empty) falls back to "general".
+fn normalize_category(raw: &str, cannabis: bool) -> String {
+    if cannabis {
+        return "cannabis".to_string();
+    }
+    let c = raw.trim().to_ascii_lowercase();
+    if c == "cannabis" {
+        return "general".to_string();
+    }
+    store_categories()
+        .iter()
+        .find(|(k, _)| *k == c)
+        .map(|(k, _)| k.to_string())
+        .unwrap_or_else(|| "general".to_string())
+}
+
+/// The effective, trusted category for a stored merchant (forces cannabis).
+fn merchant_category(m: &Merchant) -> String {
+    normalize_category(&m.category, m.cannabis)
+}
+
+/// Finite, in-range WGS84 coordinate.
+fn valid_latlng(lat: f64, lng: f64) -> bool {
+    lat.is_finite() && lng.is_finite() && lat.abs() <= 90.0 && lng.abs() <= 180.0
+}
+
+/// Great-circle distance in miles between two points (haversine).
+fn haversine_mi(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    const R_MI: f64 = 3958.7613; // mean Earth radius in miles
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = (lat2 - lat1).to_radians();
+    let dl = (lng2 - lng1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * R_MI * a.sqrt().min(1.0).asin()
+}
+
+/// Does a published store cover a query point? Requires a valid location, a
+/// positive radius, and that the store delivers OR offers pickup; the point
+/// must then fall inside the radius. Fail-closed on anything missing.
+fn store_covers(m: &Merchant, qlat: f64, qlng: f64) -> bool {
+    let (Some(la), Some(lo)) = (m.lat, m.lng) else { return false };
+    if !valid_latlng(la, lo) || !valid_latlng(qlat, qlng) {
+        return false;
+    }
+    if !m.delivery_radius_mi.is_finite() || m.delivery_radius_mi <= 0.0 {
+        return false;
+    }
+    if !(m.delivery || m.pickup) {
+        return false;
+    }
+    haversine_mi(la, lo, qlat, qlng) <= m.delivery_radius_mi
+}
+
+/// Is a store eligible to appear in the public directory for these filters?
+/// SERVER-ENFORCED + FAIL-CLOSED:
+///   * not published (embed-unverified) -> never;
+///   * cannabis -> only with a legal `state` supplied that equals the store's
+///     licensed compliance state (terms recorded), regardless of category filter;
+///   * `category`/`crypto` filters applied when supplied;
+///   * `coord` (lat/lng) -> only stores whose coverage includes the point.
+fn store_matches(
+    m: &Merchant,
+    category: &str,
+    state: &str,
+    crypto: &str,
+    coord: Option<(f64, f64)>,
+) -> bool {
+    // Published gate — the single source of "live".
+    if !m.embed_verified {
+        return false;
+    }
+    // Category filter (empty = any).
+    if !category.trim().is_empty() && !merchant_category(m).eq_ignore_ascii_case(category.trim()) {
+        return false;
+    }
+    // Cannabis compliance gate runs for every cannabis store, even with no
+    // category filter, so a bare query can never surface a cannabis store.
+    if m.cannabis {
+        if m.terms_accepted_at == 0 || !legal_state(&m.state) {
+            return false; // not a properly-licensed cannabis posture
+        }
+        let st = state.trim().to_ascii_uppercase();
+        if st.is_empty() || !legal_state(&st) || st != m.state.to_ascii_uppercase() {
+            return false;
+        }
+    }
+    // Accepted-crypto filter.
+    if !crypto.trim().is_empty() {
+        let want = crypto.trim().to_ascii_uppercase();
+        if !m.accept.iter().any(|s| s.eq_ignore_ascii_case(&want)) {
+            return false;
+        }
+    }
+    // Geo coverage.
+    if let Some((la, lo)) = coord {
+        if !store_covers(m, la, lo) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Public directory view of a store — NO secrets (no token, no verify id, no
+/// contact email). Addresses are omitted too; customers read those from the
+/// store page itself.
+fn market_store_json(m: &Merchant) -> Value {
+    let shielded: Vec<&str> = m
+        .accept
+        .iter()
+        .filter(|s| is_shielded(s))
+        .map(|s| s.as_str())
+        .collect();
+    let location = match (m.lat, m.lng) {
+        (Some(la), Some(lo)) if valid_latlng(la, lo) => json!({ "lat": la, "lng": lo }),
+        _ => Value::Null,
+    };
+    // Cannabis stores surface their licensed compliance state; others their
+    // self-declared store state.
+    let state = if m.cannabis { m.state.clone() } else { m.store_state.clone() };
+    json!({
+        "slug": m.slug,
+        "name": m.name,
+        "category": merchant_category(m),
+        "acceptedAssets": m.accept,
+        "shieldedAssets": shielded,
+        "location": location,
+        "deliveryRadiusMi": m.delivery_radius_mi,
+        "delivery": m.delivery,
+        "pickup": m.pickup,
+        "storeUrl": format!("/business/store/{}", m.slug),
+        "city": m.city,
+        "state": state,
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Product {
     id: String,
@@ -6169,6 +6339,46 @@ struct Merchant {
     created: u64,
     #[serde(default)]
     products: Vec<Product>,
+
+    // ---- Directory + go-live (additive; all default so existing records load) ----
+    /// Store category key (one of `store_categories()`). A cannabis merchant is
+    /// always "cannabis"; a non-cannabis merchant can never self-assign it.
+    #[serde(default)]
+    category: String,
+    /// Declared merchant website (http/https), where the verification embed must
+    /// live. Always passed through `safe_http_url`. Changing it invalidates a
+    /// prior embed verification.
+    #[serde(default)]
+    website: String,
+    /// Embed-verification state. `embed_verified` is the ONE thing that makes a
+    /// store PUBLISHED (eligible for the public directory). Set true only by the
+    /// scanner finding this merchant's `data-blockle-verify` id on `website`.
+    #[serde(default)]
+    embed_verified: bool,
+    /// UTC seconds of the last embed-verification attempt (0 = never).
+    #[serde(default)]
+    embed_checked_at: u64,
+    /// Human city label (display only).
+    #[serde(default)]
+    city: String,
+    /// 2-letter US state the (non-cannabis) store is in / serves — directory
+    /// display + is NOT a compliance gate. Cannabis stores use the fixed
+    /// compliance `state` instead.
+    #[serde(default)]
+    store_state: String,
+    /// Admin-set coordinates for coverage matching (geocoding is NOT done
+    /// server-side — see the no-third-party-geocoder rule; admin supplies these).
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lng: Option<f64>,
+    /// Delivery / pickup coverage radius in miles (0 = no coverage match).
+    #[serde(default)]
+    delivery_radius_mi: f64,
+    #[serde(default)]
+    delivery: bool,
+    #[serde(default)]
+    pickup: bool,
 }
 
 /// Serialize read-modify-write of the merchant store, so a concurrent signup
@@ -6445,6 +6655,20 @@ fn merchant_admin_json(m: &Merchant) -> Value {
         "created": m.created,
         // Non-secret embed verification id (NOT the admin token).
         "verifyId": merchant_verify_id(&m.token),
+        // Directory + go-live state (non-secret; the admin console renders these).
+        "category": merchant_category(m),
+        "website": m.website,
+        "embedVerified": m.embed_verified,
+        "embedCheckedAt": m.embed_checked_at,
+        // A store is PUBLISHED (in the directory) exactly when its embed is verified.
+        "published": m.embed_verified,
+        "city": m.city,
+        "storeState": m.store_state,
+        "lat": m.lat,
+        "lng": m.lng,
+        "deliveryRadiusMi": m.delivery_radius_mi,
+        "delivery": m.delivery,
+        "pickup": m.pickup,
         "storeUrl": format!("/business/store/{}", m.slug),
         "products": m.products.iter().map(|p| json!({
             "id": p.id, "name": p.name, "description": p.description,
@@ -6601,6 +6825,19 @@ fn api_business_signup(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
         terms_accepted_at: now_unix(),
         created: now_unix(),
         products: Vec::new(),
+        // New stores start unpublished (private) with empty directory fields;
+        // the merchant fills these in and runs the embed scan to go live.
+        category: if cannabis { "cannabis".to_string() } else { "general".to_string() },
+        website: String::new(),
+        embed_verified: false,
+        embed_checked_at: 0,
+        city: String::new(),
+        store_state: String::new(),
+        lat: None,
+        lng: None,
+        delivery_radius_mi: 0.0,
+        delivery: false,
+        pickup: false,
     };
     map.insert(id.clone(), m);
     if !merchants_save(&map) {
@@ -6655,6 +6892,39 @@ fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>
     let contact_email = field1(gv("email"), 120);
     let (accept, addresses) = parse_accept(body);
 
+    // ---- directory / go-live fields (additive) ----
+    // Website is validated with the same http(s) guard used for product images.
+    let website = {
+        let w = gv("website").trim();
+        if w.is_empty() {
+            String::new()
+        } else {
+            match safe_http_url(w) {
+                Some(u) => u,
+                None => return berr("400 Bad Request", "website must be a valid http(s) URL"),
+            }
+        }
+    };
+    // Category is normalized; a non-cannabis store can never become "cannabis".
+    let category = normalize_category(gv("category"), cannabis);
+    let city = field1(gv("city"), 80);
+    let store_state = field1(gv("storeState"), 2).to_ascii_uppercase();
+    let (lat, lng) = {
+        let la = body.get("lat").and_then(|v| v.as_f64());
+        let lo = body.get("lng").and_then(|v| v.as_f64());
+        match (la, lo) {
+            (Some(a), Some(o)) if valid_latlng(a, o) => (Some(a), Some(o)),
+            _ => (None, None),
+        }
+    };
+    let delivery = body.get("delivery").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pickup = body.get("pickup").and_then(|v| v.as_bool()).unwrap_or(false);
+    let delivery_radius_mi = body
+        .get("deliveryRadiusMi")
+        .and_then(|v| v.as_f64())
+        .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 12_000.0)
+        .unwrap_or(0.0);
+
     // Re-validate with the merchant's FIXED compliance posture; terms stay
     // accepted (the merchant already agreed at signup), so pass accept_terms.
     if let Err(e) = validate_merchant_input(&name, &accept, &addresses, cannabis, &state, true) {
@@ -6697,12 +6967,27 @@ fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>
     }
 
     if let Some(m) = map.get_mut(&id) {
+        // Changing the declared website invalidates any prior embed verification:
+        // a store must re-verify on its new domain before it can appear live.
+        if m.website != website {
+            m.embed_verified = false;
+            m.embed_checked_at = 0;
+        }
         m.name = name;
         m.description = description;
         m.contact_email = contact_email;
         m.accept = accept;
         m.addresses = addresses;
         m.products = products;
+        m.website = website;
+        m.category = category;
+        m.city = city;
+        m.store_state = store_state;
+        m.lat = lat;
+        m.lng = lng;
+        m.delivery_radius_mi = delivery_radius_mi;
+        m.delivery = delivery;
+        m.pickup = pickup;
     }
     if !merchants_save(&map) {
         return berr("503 Service Unavailable", "could not persist changes");
@@ -6718,6 +7003,278 @@ fn api_business_quote(slug: &str) -> (&'static str, &'static str, Vec<u8>) {
         Some(m) => bjson("200 OK", store_quote(m)),
         None => berr("404 Not Found", "no such store"),
     }
+}
+
+// ---- embed-verification scanner (SSRF-guarded) ------------------------------
+//
+// Going live requires proving the merchant controls the site they declared: an
+// admin triggers a scan, the server GETs the declared URL and checks the HTML
+// carries this merchant's `data-blockle-verify="<verifyId>"`. The fetch is
+// SSRF-hardened — it rejects non-http(s), resolves the host, and refuses any
+// address that is loopback / private / link-local / metadata / non-public — and
+// is capped in size and time. Setup is unrestricted; only this scan flips the
+// `published` bit that puts a store in the directory.
+
+/// True when an IP is a routable public unicast address. Everything
+/// loopback / private / link-local / metadata / multicast / reserved is denied
+/// (fail-closed). IPv4-mapped IPv6 is validated as its embedded v4.
+fn ip_is_public(ip: &std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback()      // 127.0.0.0/8
+                || v4.is_private()   // 10/8, 172.16/12, 192.168/16
+                || v4.is_link_local() // 169.254/16 (incl. 169.254.169.254 metadata)
+                || v4.is_unspecified() // 0.0.0.0
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+            {
+                return false;
+            }
+            if o[0] == 0 || o[0] >= 240 {
+                return false; // 0.0.0.0/8 and 240.0.0.0/4 reserved
+            }
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                return false; // 100.64.0.0/10 CGNAT (cloud metadata proxies live here)
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false; // ::1, ::, ff00::/8
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_public(&IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            if (s[0] & 0xffc0) == 0xfe80 {
+                return false; // fe80::/10 link-local
+            }
+            if (s[0] & 0xfe00) == 0xfc00 {
+                return false; // fc00::/7 unique local
+            }
+            true
+        }
+    }
+}
+
+/// SSRF host guard: literal denials (localhost / metadata names) plus a real DNS
+/// resolution where EVERY resolved address must be public. Returns the first
+/// validated socket address to connect to (so we connect to exactly what we
+/// validated — no re-resolution/rebind window).
+fn ssrf_resolve(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h.is_empty() || h.len() > 255 {
+        return Err("empty or oversized host".into());
+    }
+    const BLOCKED: &[&str] = &["localhost", "metadata", "metadata.google.internal"];
+    if BLOCKED.contains(&h.as_str()) {
+        return Err("refusing to fetch a loopback/metadata host".into());
+    }
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve host: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("host did not resolve".into());
+    }
+    // Fail-closed: if ANY resolved address is non-public, refuse the whole host.
+    for sa in &addrs {
+        if !ip_is_public(&sa.ip()) {
+            return Err("host resolves to a non-public (loopback/private/metadata) address".into());
+        }
+    }
+    Ok(addrs[0])
+}
+
+/// Fetch a merchant site for embed verification. http(s)-only, SSRF-guarded,
+/// size-capped and time-bounded, no redirect following. Returns the raw
+/// response text (headers + body, lossy UTF-8), truncated to `max` bytes.
+///
+/// NOTE: the site server's minimal HTTP client has no TLS, so https:// cannot
+/// be fetched here yet — an https URL returns a clear error and verification is
+/// deferred for https-only sites (see the deploy report's honest gaps).
+fn embed_fetch(url: &str, max: usize, timeout: Duration) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Err(
+            "the verification scanner cannot fetch https:// yet (the site server has no TLS client) — \
+             this is a known limitation; https embed verification is deferred"
+                .into(),
+        );
+    }
+    if !lower.starts_with("http://") {
+        return Err("website must be an http(s) URL".into());
+    }
+    let rest = &u["http://".len()..];
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if hostport.contains('@') {
+        return Err("credentials in the URL are not allowed".into());
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "invalid port".to_string())?),
+        None => (hostport.to_string(), 80u16),
+    };
+    if host.is_empty() {
+        return Err("empty host".into());
+    }
+    let addr = ssrf_resolve(&host, port)?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("connect failed: {e}"))?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: BlockleEmbedVerify/1.0\r\n\
+         Accept: text/html\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() >= max {
+                    buf.truncate(max);
+                    break;
+                }
+            }
+            // A read timeout after we already have data is fine (Connection:close
+            // servers sometimes idle); with nothing read it is a hard failure.
+            Err(_) if !buf.is_empty() => break,
+            Err(e) => return Err(format!("read failed: {e}")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// POST /api/business/admin/verify-embed — token-gated. Body:
+/// `{ merchantId, token, url? }`. GETs the merchant's declared site (or `url`)
+/// and sets `embed_verified` true iff it carries this merchant's
+/// `data-blockle-verify` id. Persists the result + a last-checked timestamp.
+fn api_business_verify_embed(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let id = body.get("merchantId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let url_in = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+
+    let _guard = merchants_lock().lock().unwrap();
+    let mut map = merchants_load();
+    // Constant-time auth; capture the verify id + stored site while borrowed.
+    let (verify_id, stored_site) = match map.get(&id) {
+        Some(m) if !token.is_empty() && ct_eq(&m.token, &token) => {
+            (merchant_verify_id(&m.token), m.website.clone())
+        }
+        _ => return berr("401 Unauthorized", "invalid merchant id or admin token"),
+    };
+
+    // Which site to scan: an explicit `url` (sanitized) overrides, else stored.
+    let site = if !url_in.trim().is_empty() {
+        match safe_http_url(url_in) {
+            Some(u) => u,
+            None => return berr("400 Bad Request", "website must be a valid http(s) URL"),
+        }
+    } else if !stored_site.trim().is_empty() {
+        stored_site
+    } else {
+        return berr("400 Bad Request", "add your website URL first, then verify");
+    };
+
+    let marker_dq = format!("data-blockle-verify=\"{verify_id}\"");
+    let marker_sq = format!("data-blockle-verify='{verify_id}'");
+    let now = now_unix();
+    let (ok, message) = match embed_fetch(&site, 512 * 1024, Duration::from_secs(8)) {
+        Ok(text) => {
+            if text.contains(&marker_dq) || text.contains(&marker_sq) {
+                (true, "Verified — your store is now live in the Blockle marketplace directory.".to_string())
+            } else {
+                (
+                    false,
+                    "Could not find the Blockle verification badge on that page. Paste one of the \
+                     ready-made embeds (each carries your data-blockle-verify id) onto your site, \
+                     then verify again."
+                        .to_string(),
+                )
+            }
+        }
+        Err(e) => (false, e),
+    };
+
+    if let Some(m) = map.get_mut(&id) {
+        m.website = site;
+        m.embed_checked_at = now;
+        m.embed_verified = ok;
+    }
+    if !merchants_save(&map) {
+        return berr("503 Service Unavailable", "could not persist verification");
+    }
+    let m = map.get(&id).unwrap();
+    bjson(
+        "200 OK",
+        json!({
+            "ok": ok,
+            "verified": ok,
+            "published": m.embed_verified,
+            "checkedAt": now,
+            "message": message,
+            "merchant": merchant_admin_json(m),
+        }),
+    )
+}
+
+// ---- public marketplace directory API (no auth, read-only) ------------------
+
+/// GET /api/market/categories — supported categories (always the full set) with
+/// a live count of PUBLISHED stores in each.
+fn api_market_categories() -> (&'static str, &'static str, Vec<u8>) {
+    let map = merchants_load();
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    for m in map.values() {
+        if m.embed_verified {
+            *counts.entry(merchant_category(m)).or_insert(0) += 1;
+        }
+    }
+    let cats: Vec<Value> = store_categories()
+        .iter()
+        .map(|(k, label)| {
+            json!({ "key": k, "label": label, "count": counts.get(*k).copied().unwrap_or(0) })
+        })
+        .collect();
+    bjson("200 OK", json!({ "categories": cats }))
+}
+
+/// GET /api/market/stores?category=&state=&crypto=&lat=&lng= — published stores
+/// matching the (server-enforced, fail-closed) filters. No secrets in the view.
+fn api_market_stores(query: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let category = query_get(query, "category").map(url_decode).unwrap_or_default();
+    let state = query_get(query, "state").map(url_decode).unwrap_or_default();
+    let crypto = query_get(query, "crypto").map(url_decode).unwrap_or_default();
+    let lat = query_get(query, "lat").and_then(|s| url_decode(s).parse::<f64>().ok());
+    let lng = query_get(query, "lng").and_then(|s| url_decode(s).parse::<f64>().ok());
+    let coord = match (lat, lng) {
+        (Some(a), Some(o)) if valid_latlng(a, o) => Some((a, o)),
+        _ => None,
+    };
+
+    let map = merchants_load();
+    let mut stores: Vec<Value> = map
+        .values()
+        .filter(|m| store_matches(m, &category, &state, &crypto, coord))
+        .map(market_store_json)
+        .collect();
+    // Deterministic order (by slug) so the listing is stable across requests.
+    stores.sort_by(|a, b| {
+        a["slug"].as_str().unwrap_or("").cmp(b["slug"].as_str().unwrap_or(""))
+    });
+    bjson("200 OK", json!({ "stores": stores }))
 }
 
 // ---- pages ------------------------------------------------------------------
@@ -7041,9 +7598,14 @@ fn biz_config_blob() -> String {
         .iter()
         .map(|(c, n)| json!({ "code": c, "name": n }))
         .collect();
+    let categories: Vec<Value> = store_categories()
+        .iter()
+        .map(|(k, n)| json!({ "key": k, "label": n }))
+        .collect();
     json!({
         "assets": assets,
         "states": states,
+        "categories": categories,
         "feeBps": PLATFORM_FEE_BPS,
         "standardTermsVersion": STANDARD_TERMS_VERSION,
         "cannabisTermsVersion": CANNABIS_TERMS_VERSION,
@@ -7321,11 +7883,36 @@ const ADMIN_JS: &str = r#"
         '<span class="hint">'+(can?'Shielded coins only.':'Choose any supported coin.')+'</span></div>'+
       '<div class="biz-field"><label>Receiving addresses</label><div class="biz-addrs" id="f-addrs"></div></div>'+
       '<div class="biz-field"><label>Contact email (private)</label><input class="biz-input" id="f-email" type="email" maxlength="120" value="'+esc(M.contactEmail)+'"></div>'+
+      // ---- directory / marketplace listing fields ----
+      '<h3 style="margin:.6rem 0 0">Marketplace listing</h3>'+
+      '<p class="hint" style="margin:0 0 .2rem">These control how your store appears in the Blockle in-wallet marketplace once you go live (below).</p>'+
+      '<div class="biz-field"><label>Category</label>'+
+        (can
+          ? '<input class="biz-input" id="f-cat" value="Cannabis" disabled><span class="hint">Cannabis stores are always listed under Cannabis.</span>'
+          : '<select class="biz-sel" id="f-cat">'+catOptions(M.category)+'</select>')+'</div>'+
+      '<div class="biz-field"><label>Website <span class="hint">(http/https — where you paste a Promote embed to verify)</span></label>'+
+        '<input class="biz-input" id="f-website" maxlength="2048" placeholder="http://yourstore.example" value="'+esc(M.website||'')+'"></div>'+
+      '<div class="biz-row">'+
+        '<div class="biz-field" style="flex:2 1 220px"><label>City</label><input class="biz-input" id="f-city" maxlength="80" value="'+esc(M.city||'')+'"></div>'+
+        '<div class="biz-field" style="flex:1 1 90px"><label>State</label><input class="biz-input" id="f-state" maxlength="2" placeholder="'+(can?esc(M.state||''):'MN')+'" value="'+esc(can?(M.state||''):(M.storeState||''))+'"'+(can?' disabled':'')+'></div>'+
+      '</div>'+
+      '<div class="biz-field"><label>Service area <span class="hint">(for local discovery — optional)</span></label>'+
+        '<div class="biz-row">'+
+          '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" id="f-delivery"'+(M.delivery?' checked':'')+'> Delivery</label>'+
+          '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" id="f-pickup"'+(M.pickup?' checked':'')+'> Pickup</label>'+
+        '</div></div>'+
+      '<div class="biz-row">'+
+        '<div class="biz-field" style="flex:1 1 120px"><label>Latitude</label><input class="biz-input" id="f-lat" type="number" step="any" placeholder="44.98" value="'+esc(M.lat==null?'':M.lat)+'"></div>'+
+        '<div class="biz-field" style="flex:1 1 120px"><label>Longitude</label><input class="biz-input" id="f-lng" type="number" step="any" placeholder="-93.26" value="'+esc(M.lng==null?'':M.lng)+'"></div>'+
+        '<div class="biz-field" style="flex:1 1 120px"><label>Coverage radius (mi)</label><input class="biz-input" id="f-radius" type="number" min="0" step="1" placeholder="0" value="'+esc(M.deliveryRadiusMi||0)+'"></div>'+
+      '</div>'+
+      '<p class="hint" style="margin:0">Enter your coordinates to be matched by customers browsing nearby (we do not look up your address for you).</p>'+
       '</form>'+
       '<h2>Products</h2><div class="biz-prodlist" id="prodlist"></div>'+
       '<div class="biz-row"><button class="btn" id="add-prod" type="button">+ Add product</button></div>'+
       '<div class="biz-row" style="margin-top:1.4rem"><button class="btn primary" id="save" type="button">Save store</button>'+
       '<span class="biz-ok" id="save-ok"></span><span class="biz-err" id="save-err"></span></div>'+
+      '<div id="golive"></div>'+
       '<div id="promote"></div>';
     el('ad-app').innerHTML=h;
 
@@ -7360,6 +7947,49 @@ const ADMIN_JS: &str = r#"
     list.addEventListener('click',function(e){ if(e.target&&e.target.classList.contains('p-del')){ var row=e.target.closest('.biz-editrow'); if(row) row.remove(); } });
     el('save').addEventListener('click',doSave);
     renderPromote();
+    renderGoLive();
+  }
+
+  // Category <option> list for the listing select.
+  function catOptions(cur){
+    var cats=(CFG.categories||[]).filter(function(c){ return c.key!=='cannabis'; });
+    cur=(cur||'general');
+    return cats.map(function(c){
+      return '<option value="'+esc(c.key)+'"'+(c.key===cur?' selected':'')+'>'+esc(c.label)+'</option>';
+    }).join('');
+  }
+
+  // ---- Go live: embed-verification scan + published state -------------------
+  // A store only appears in the in-wallet marketplace once its website carries
+  // the Blockle verification badge (data-blockle-verify) and the server scan
+  // confirms it. This panel shows the state and triggers the scan.
+  function renderGoLive(){
+    var box=el('golive'); if(!box) return;
+    var pub=!!M.published;
+    var checked=M.embedCheckedAt?(' · last checked '+new Date(M.embedCheckedAt*1000).toLocaleString()):'';
+    var badgeClass=pub?'biz-ok':'biz-warn';
+    var statusLine=pub
+      ? '<div class="biz-note" style="border-color:var(--good)"><b>✓ Live in the marketplace.</b> Your store is published in the Blockle in-wallet directory'+esc(checked)+'.</div>'
+      : '<div class="biz-warn"><b>Not live yet.</b> Add your website above, paste a “Promote your store” embed onto it (each embed carries your verification id), then run the scan below. Your store stays private until it verifies'+esc(checked)+'.</div>';
+    box.innerHTML='<h2>Go live in the marketplace</h2>'+
+      '<p class="biz-lede" style="margin:.2rem 0 .8rem">Setup and drafting are always private. To appear in the in-wallet marketplace, verify that the Blockle badge is on your own website.</p>'+
+      statusLine+
+      '<div class="biz-row" style="margin-top:.8rem"><button class="btn primary" id="verify-embed" type="button">Scan my website &amp; go live</button>'+
+      '<span class="biz-ok" id="verify-ok"></span><span class="biz-err" id="verify-err"></span></div>';
+    el('verify-embed').addEventListener('click',doVerify);
+  }
+  function doVerify(){
+    var ok=el('verify-ok'), err=el('verify-err'); ok.textContent=''; err.textContent='';
+    var site=(el('f-website')?el('f-website').value.trim():'')||(M.website||'');
+    if(!site){ err.textContent='Enter your website URL above first.'; return; }
+    var btn=el('verify-embed'); btn.disabled=true; var lbl=btn.textContent; btn.textContent='Scanning…';
+    post('/api/business/admin/verify-embed',{merchantId:CRED.merchantId,token:CRED.token,url:site}).then(function(res){
+      btn.disabled=false; btn.textContent=lbl;
+      if(res.j&&res.j.merchant){ M=res.j.merchant; }
+      if(res.j&&res.j.verified){ ok.textContent=(res.j.message||'Verified — you are live.'); }
+      else { err.textContent=(res.j&&res.j.message)||(res.j&&res.j.error)||'Verification failed.'; }
+      renderGoLive();
+    }).catch(function(){ btn.disabled=false; btn.textContent=lbl; err.textContent='Network error.'; });
   }
 
   // ---- "Promote your store" embed picker ------------------------------------
@@ -7498,11 +8128,21 @@ const ADMIN_JS: &str = r#"
         usd:parseFloat(row.querySelector('.p-usd').value)
       });
     });
+    function numOrNull(id){ var e=el(id); if(!e||e.value.trim()==='') return null; var n=parseFloat(e.value); return isFinite(n)?n:null; }
     var payload={
       merchantId:CRED.merchantId, token:CRED.token,
       name:el('f-name').value, description:el('f-desc').value,
       accept:accept, addresses:addresses,
-      email:el('f-email').value, products:products
+      email:el('f-email').value, products:products,
+      // marketplace listing fields
+      website:(el('f-website')?el('f-website').value.trim():''),
+      category:(el('f-cat')&&el('f-cat').value)?el('f-cat').value:'general',
+      city:(el('f-city')?el('f-city').value.trim():''),
+      storeState:(el('f-state')&&!el('f-state').disabled)?el('f-state').value.trim():'',
+      lat:numOrNull('f-lat'), lng:numOrNull('f-lng'),
+      deliveryRadiusMi:(numOrNull('f-radius')||0),
+      delivery:!!(el('f-delivery')&&el('f-delivery').checked),
+      pickup:!!(el('f-pickup')&&el('f-pickup').checked)
     };
     post('/api/business/admin/save',payload).then(function(res){
       if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Save failed.'; return; }
@@ -7539,6 +8179,17 @@ mod business_tests {
             terms_accepted_at: 0,
             created: 0,
             products,
+            category: String::new(),
+            website: String::new(),
+            embed_verified: false,
+            embed_checked_at: 0,
+            city: String::new(),
+            store_state: String::new(),
+            lat: None,
+            lng: None,
+            delivery_radius_mi: 0.0,
+            delivery: false,
+            pickup: false,
         }
     }
 
@@ -7804,5 +8455,229 @@ mod business_tests {
         // The assets array carries the public receiving address + shielded flag.
         let assets = q["assets"].as_array().unwrap();
         assert!(assets.iter().any(|a| a["symbol"] == "BLOCK" && a["shielded"] == true));
+    }
+
+    // ============================================================================
+    // Marketplace directory + embed-verification scanner
+    // ============================================================================
+
+    /// A published (embed-verified) store with a location, used across the
+    /// directory tests.
+    fn mk_published(name: &str, accept: &[&str]) -> Merchant {
+        let mut m = mk(name, accept, Vec::new());
+        m.embed_verified = true;
+        m.embed_checked_at = 1_000;
+        m.website = "http://shop.example".into();
+        m.category = "general".into();
+        m.city = "Minneapolis".into();
+        m.store_state = "MN".into();
+        m.lat = Some(44.9778);
+        m.lng = Some(-93.2650);
+        m.delivery_radius_mi = 25.0;
+        m.delivery = true;
+        m.pickup = true;
+        m
+    }
+
+    #[test]
+    fn category_normalization_cannabis_is_locked() {
+        // A cannabis merchant is always "cannabis".
+        assert_eq!(normalize_category("general", true), "cannabis");
+        assert_eq!(normalize_category("", true), "cannabis");
+        // A non-cannabis merchant can NEVER self-assign cannabis (anti-evasion).
+        assert_eq!(normalize_category("cannabis", false), "general");
+        // Unknown/empty -> general; known passes through.
+        assert_eq!(normalize_category("bogus", false), "general");
+        assert_eq!(normalize_category("", false), "general");
+        assert_eq!(normalize_category("Food", false), "food");
+    }
+
+    #[test]
+    fn haversine_known_distance() {
+        // Minneapolis -> Saint Paul city halls ~ 9 mi; allow a wide band.
+        let d = haversine_mi(44.9778, -93.2650, 44.9537, -93.0900);
+        assert!((7.0..12.0).contains(&d), "got {d} mi");
+        // Zero distance.
+        assert!(haversine_mi(10.0, 20.0, 10.0, 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn store_coverage_haversine_gate() {
+        let m = mk_published("Acme", &["BLOCK"]); // 25 mi radius, delivery+pickup
+        // A point ~9 mi away is covered.
+        assert!(store_covers(&m, 44.9537, -93.0900));
+        // A point far away (Chicago) is not.
+        assert!(!store_covers(&m, 41.8781, -87.6298));
+        // No coverage flags -> never matches even in range.
+        let mut none = m.clone();
+        none.delivery = false;
+        none.pickup = false;
+        assert!(!store_covers(&none, 44.9537, -93.0900));
+        // No location / zero radius -> no match.
+        let mut noloc = m.clone();
+        noloc.lat = None;
+        assert!(!store_covers(&noloc, 44.9537, -93.0900));
+        let mut zero = m.clone();
+        zero.delivery_radius_mi = 0.0;
+        assert!(!store_covers(&zero, 44.9778, -93.2650));
+    }
+
+    #[test]
+    fn directory_published_gate() {
+        // An embed-unverified store is NEVER returned, even with a perfect filter.
+        let mut draft = mk_published("Draft", &["BLOCK"]);
+        draft.embed_verified = false;
+        assert!(!store_matches(&draft, "", "", "", None));
+        // Verified -> returned for a bare query.
+        let live = mk_published("Live", &["BLOCK"]);
+        assert!(store_matches(&live, "", "", "", None));
+    }
+
+    #[test]
+    fn directory_cannabis_state_gate_is_fail_closed() {
+        // A published cannabis store, licensed in MN.
+        let mut weed = mk_published("Bud", &["BLOCK", "ZKAS"]);
+        weed.cannabis = true;
+        weed.state = "MN".into();
+        weed.terms_accepted_at = 123;
+        // No state supplied -> NOT returned (fail-closed), even bare query.
+        assert!(!store_matches(&weed, "", "", "", None));
+        // Non-legal state -> NOT returned.
+        assert!(!store_matches(&weed, "", "TX", "", None));
+        // Legal state that is NOT the store's state -> NOT returned.
+        assert!(!store_matches(&weed, "", "CA", "", None));
+        // Correct legal + matching state -> returned.
+        assert!(store_matches(&weed, "", "MN", "", None));
+        assert!(store_matches(&weed, "cannabis", "mn", "", None));
+        // A cannabis store with no recorded terms (not licensed) is never shown.
+        let mut unlicensed = weed.clone();
+        unlicensed.terms_accepted_at = 0;
+        assert!(!store_matches(&unlicensed, "", "MN", "", None));
+    }
+
+    #[test]
+    fn directory_non_cannabis_ignores_state_and_filters_crypto() {
+        let m = mk_published("Acme", &["BLOCK", "ETH"]); // general, not cannabis
+        // Non-cannabis stores are returned regardless of the state filter.
+        assert!(store_matches(&m, "", "TX", "", None));
+        assert!(store_matches(&m, "", "", "", None));
+        // Crypto filter: present symbol matches, absent does not.
+        assert!(store_matches(&m, "", "", "ETH", None));
+        assert!(store_matches(&m, "", "", "eth", None));
+        assert!(!store_matches(&m, "", "", "SOL", None));
+        // Category filter.
+        assert!(store_matches(&m, "general", "", "", None));
+        assert!(!store_matches(&m, "food", "", "", None));
+        // Coverage filter.
+        assert!(store_matches(&m, "", "", "", Some((44.9537, -93.0900))));
+        assert!(!store_matches(&m, "", "", "", Some((41.8781, -87.6298))));
+    }
+
+    #[test]
+    fn market_store_json_has_no_secrets() {
+        let mut m = mk_published("Acme", &["BLOCK", "ZKAS", "ETH"]);
+        m.contact_email = "owner@example.com".into();
+        let v = market_store_json(&m);
+        let s = v.to_string();
+        assert!(!s.contains("sekret-token-value"), "leaked admin token");
+        assert!(!s.contains("\"token\""), "token field present");
+        assert!(!s.contains("verifyId") && !s.contains("verify"), "leaked verify id");
+        assert!(!s.contains("owner@example.com"), "leaked contact email");
+        assert!(!s.contains("addresses"), "leaked receiving addresses map");
+        // But it DOES carry the public directory shape.
+        assert_eq!(v["slug"].as_str(), Some("acme"));
+        assert_eq!(v["category"].as_str(), Some("general"));
+        assert!(v["acceptedAssets"].as_array().unwrap().iter().any(|x| x == "BLOCK"));
+        assert!(v["shieldedAssets"].as_array().unwrap().iter().any(|x| x == "ZKAS"));
+        assert!(!v["shieldedAssets"].as_array().unwrap().iter().any(|x| x == "ETH"));
+        assert_eq!(v["location"]["lat"].as_f64(), Some(44.9778));
+        assert_eq!(v["state"].as_str(), Some("MN"));
+    }
+
+    #[test]
+    fn market_categories_always_includes_full_supported_set() {
+        // The handler always lists every supported category (incl. cannabis),
+        // regardless of what is in the live store.
+        let (code, _ct, body) = api_market_categories();
+        assert_eq!(code, "200 OK");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let keys: Vec<String> = v["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["key"].as_str().unwrap().to_string())
+            .collect();
+        for (k, _) in store_categories() {
+            assert!(keys.iter().any(|x| x == k), "missing category {k}");
+        }
+        assert!(keys.iter().any(|x| x == "cannabis"));
+    }
+
+    // ---- SSRF guard on the embed scanner ----
+    #[test]
+    fn ip_public_classifier_rejects_internal() {
+        let p = |s: &str| ip_is_public(&s.parse::<std::net::IpAddr>().unwrap());
+        // Public.
+        assert!(p("1.1.1.1"));
+        assert!(p("8.8.8.8"));
+        assert!(p("93.184.216.34"));
+        // Internal / special -> rejected.
+        assert!(!p("127.0.0.1"));
+        assert!(!p("10.0.0.5"));
+        assert!(!p("172.16.0.1"));
+        assert!(!p("172.31.255.255"));
+        assert!(!p("192.168.1.1"));
+        assert!(!p("169.254.169.254")); // cloud metadata
+        assert!(!p("0.0.0.0"));
+        assert!(!p("100.64.1.1")); // CGNAT
+        assert!(!p("::1"));
+        assert!(!p("fe80::1"));
+        assert!(!p("fc00::1"));
+        assert!(!p("::ffff:127.0.0.1")); // v4-mapped loopback
+    }
+
+    #[test]
+    fn ssrf_resolve_blocks_loopback_and_literals() {
+        assert!(ssrf_resolve("localhost", 80).is_err());
+        assert!(ssrf_resolve("127.0.0.1", 80).is_err());
+        assert!(ssrf_resolve("10.0.0.1", 80).is_err());
+        assert!(ssrf_resolve("169.254.169.254", 80).is_err());
+        assert!(ssrf_resolve("metadata.google.internal", 80).is_err());
+        assert!(ssrf_resolve("", 80).is_err());
+    }
+
+    #[test]
+    fn embed_fetch_rejects_bad_scheme_and_ssrf_host() {
+        // Non-http(s) schemes.
+        assert!(embed_fetch("ftp://example.com", 1024, Duration::from_millis(50)).is_err());
+        assert!(embed_fetch("javascript:alert(1)", 1024, Duration::from_millis(50)).is_err());
+        // https is a documented limitation (no TLS) -> error, not a silent pass.
+        assert!(embed_fetch("https://example.com", 1024, Duration::from_millis(50)).is_err());
+        // SSRF hosts are refused before any connect.
+        assert!(embed_fetch("http://127.0.0.1/", 1024, Duration::from_millis(50)).is_err());
+        assert!(embed_fetch("http://localhost:8900/admin", 1024, Duration::from_millis(50)).is_err());
+        assert!(embed_fetch("http://169.254.169.254/latest/meta-data/", 1024, Duration::from_millis(50)).is_err());
+        assert!(embed_fetch("http://user:pass@example.com/", 1024, Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn verify_embed_requires_valid_token() {
+        let (code, _ct, body) =
+            api_business_verify_embed(&json!({"merchantId":"deadbeef","token":"nope","url":"http://x.example"}));
+        assert_eq!(code, "401 Unauthorized");
+        assert!(String::from_utf8_lossy(&body).contains("invalid merchant id or admin token"));
+    }
+
+    #[test]
+    fn admin_json_exposes_published_but_not_token() {
+        let mut m = mk_published("Acme", &["BLOCK"]);
+        m.embed_verified = true;
+        let v = merchant_admin_json(&m);
+        assert_eq!(v["published"].as_bool(), Some(true));
+        assert_eq!(v["embedVerified"].as_bool(), Some(true));
+        assert_eq!(v["category"].as_str(), Some("general"));
+        // Still never the token.
+        assert!(!v.to_string().contains("sekret-token-value"));
+        assert!(v.get("token").is_none());
     }
 }
