@@ -870,6 +870,20 @@ fn route(
             // Token-gated embed-verification scan: proves the merchant controls
             // the declared site before the store can appear in the directory.
             "/api/business/admin/verify-embed" => api_business_verify_embed(&body),
+            // ---- Order flow (additive) ----
+            // Place an order (public): server resolves the crypto amount from the
+            // store's stored USD prices; records the order + pay instruction.
+            "/api/market/order" => api_market_order_place(&body),
+            // Merchant advances an order's status (per-merchant admin token).
+            p if p.starts_with("/api/business/order/") && p.ends_with("/status") => {
+                let id = &p["/api/business/order/".len()..p.len() - "/status".len()];
+                api_business_order_status(id, &body)
+            }
+            // Assigned driver posts live location (per-order driver token).
+            p if p.starts_with("/api/business/order/") && p.ends_with("/driver-location") => {
+                let id = &p["/api/business/order/".len()..p.len() - "/driver-location".len()];
+                api_business_order_driver_location(id, &body)
+            }
             _ => jerr("404 Not Found", "unknown endpoint"),
         };
     }
@@ -1111,6 +1125,14 @@ fn route(
         // Public marketplace directory (no auth, read-only).
         "/api/market/categories" => api_market_categories(),
         "/api/market/stores" => api_market_stores(query),
+        // Customer's live order tracker (public-safe; a valid customer token in
+        // ?token= unlocks the private dropoff + line items).
+        p if p.starts_with("/api/market/order/") => {
+            let id = &p["/api/market/order/".len()..];
+            api_market_order_get(id, query)
+        }
+        // Merchant's order queue (token-gated via ?merchantId=&token=).
+        "/api/business/orders" => api_business_orders(query),
         "/tokenomics" => ("200 OK", "text/html; charset=utf-8", page_tokenomics().into_bytes()),
         "/roadmap" => ("200 OK", "text/html; charset=utf-8", page_roadmap().into_bytes()),
         "/post-quantum" => ("200 OK", "text/html; charset=utf-8", page_post_quantum().into_bytes()),
@@ -7332,6 +7354,625 @@ fn api_market_stores(query: &str) -> (&'static str, &'static str, Vec<u8>) {
     bjson("200 OK", json!({ "stores": stores }))
 }
 
+// ================================================================================================
+// Order flow + live delivery tracking (additive)
+// ================================================================================================
+//
+// A customer in the in-wallet marketplace places an order against a PUBLISHED
+// store; the server resolves the crypto amount from the merchant's stored USD
+// prices at placement (never from client input, same invariant as the store
+// quote) and records the order + a pay instruction. Payment capture / settlement
+// is OUT OF SCOPE (coming-soon) — this surface records the order and the pay
+// instruction (merchant receive address + asset + amount) and MOVES NO FUNDS.
+//
+// Delivery tracking is POLL-BASED (no websocket service): the assigned driver
+// POSTs {lat,lng} every few seconds while the order is out for delivery, gated by
+// a per-order driver token; the customer's tracker GETs the order and reads the
+// latest driver location. The 30-mile store coverage gate (see `store_covers`)
+// already bounds which stores a customer can see, so deliveries are local.
+//
+// SECURITY INVARIANTS (mirror the merchant portal; do not regress):
+//   * Amounts are SERVER-RESOLVED from stored USD prices at placement. A
+//     client-supplied price/amount is ignored entirely (see `resolve_order_items`
+//     + `asset_usd`). This is the same class of bug as the 49,918-BLOCK dust mint.
+//   * Merchant status changes are gated by the per-merchant admin token
+//     (constant-time `ct_eq`); driver-location posts are gated by a per-ORDER
+//     driver token (constant-time) so only the assigned driver can post.
+//   * Secrets never serialize into a response: neither the per-order driver token
+//     nor the customer token nor the internal merchant id appear in any customer
+//     view. The merchant queue view carries the driver token (the merchant hands
+//     it to their driver) but never the customer token.
+//   * The customer dropoff address is PRIVATE: the unauthed tracker view omits it;
+//     it is returned only to the order's own parties (a valid customer token, or
+//     the merchant via the token-gated queue).
+//   * Status transitions are legal only along the server-enforced state machine
+//     (`order_transition_allowed`), fulfilment-aware (delivery vs pickup).
+//   * A cannabis order can be PLACED only against a published store in a licensed
+//     legal state, paying a shielded coin (`order_place_check`).
+//   * All merchant/customer strings are sanitized on input (field1 strips control
+//     bytes + angle brackets); the directory/store already escapes on HTML render.
+
+const ORDERS_PATH: &str = "/var/lib/blockle-biz/orders.json";
+/// Hard cap on a single line item's quantity (anti-overflow / abuse).
+const MAX_ORDER_QTY: u64 = 10_000;
+
+/// One line of an order. `usd_each` is the merchant's STORED price at placement
+/// (server-resolved); any client-sent price is discarded.
+#[derive(Clone, Serialize, Deserialize)]
+struct OrderItem {
+    #[serde(default)]
+    product_ref: String,
+    #[serde(default)]
+    name: String,
+    qty: u32,
+    usd_each: f64,
+}
+
+/// A customer dropoff for a delivery order. PRIVATE — only ever surfaced to the
+/// order's own parties (customer token / merchant token), never on the public
+/// tracker view.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Customer {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lng: Option<f64>,
+}
+
+/// The latest driver position reported for an out-for-delivery order.
+#[derive(Clone, Serialize, Deserialize)]
+struct DriverLoc {
+    lat: f64,
+    lng: f64,
+    updated_at: u64,
+}
+
+/// An order placed against a store. Lives beside the merchant store under
+/// /var/lib/blockle-biz; NOT web-served. The `driver_token` and `customer_token`
+/// are secrets, persisted here only and never serialized into any response.
+#[derive(Clone, Serialize, Deserialize)]
+struct Order {
+    id: String,
+    merchant_slug: String,
+    /// Internal merchant id (used for merchant-auth scoping); never public.
+    #[serde(default)]
+    merchant_id: String,
+    items: Vec<OrderItem>,
+    subtotal_usd: f64,
+    /// Symbol the customer pays (from `wallet_assets()`).
+    asset: String,
+    /// Server-resolved human amount of `asset` at placement time.
+    amount_asset: String,
+    #[serde(default)]
+    amount_base_units: Option<u64>,
+    /// Merchant receiving address for `asset` (public; printed in the pay instr).
+    #[serde(default)]
+    pay_address: String,
+    /// "delivery" | "pickup".
+    fulfilment: String,
+    /// Dropoff for delivery orders (private); None for pickup.
+    #[serde(default)]
+    customer: Option<Customer>,
+    status: String,
+    created_at: u64,
+    updated_at: u64,
+    /// Latest driver location (set while out for delivery).
+    #[serde(default)]
+    driver: Option<DriverLoc>,
+    /// Per-order secret gating driver-location posts. Never serialized to a
+    /// customer; handed to the merchant (who gives it to the driver).
+    #[serde(default)]
+    driver_token: String,
+    /// Per-order secret proving the customer is a party to the order (unlocks the
+    /// private tracker fields). Never serialized into any response.
+    #[serde(default)]
+    customer_token: String,
+}
+
+fn orders_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn orders_load() -> HashMap<String, Order> {
+    fs::read_to_string(ORDERS_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, Order>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn orders_save(map: &HashMap<String, Order>) -> bool {
+    if let Some(dir) = std::path::Path::new(ORDERS_PATH).parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(map) {
+        Ok(raw) => fs::write(ORDERS_PATH, raw).is_ok(),
+        Err(_) => false,
+    }
+}
+
+// ---- pure, unit-tested order helpers ----------------------------------------
+
+/// The complete set of order statuses.
+fn order_statuses() -> &'static [&'static str] {
+    &[
+        "placed",
+        "accepted",
+        "preparing",
+        "out_for_delivery",
+        "ready_for_pickup",
+        "delivered",
+        "picked_up",
+        "cancelled",
+        "refunded",
+    ]
+}
+
+fn is_order_status(s: &str) -> bool {
+    order_statuses().contains(&s)
+}
+
+/// Server-enforced status state machine. Fulfilment-aware: `out_for_delivery` is
+/// reachable only for a delivery order, `ready_for_pickup` only for pickup.
+/// `cancelled` and `refunded` are terminal. Fail-closed on anything unknown.
+fn order_transition_allowed(from: &str, to: &str, fulfilment: &str) -> bool {
+    let delivery = fulfilment == "delivery";
+    let pickup = fulfilment == "pickup";
+    match from {
+        "placed" => to == "accepted" || to == "cancelled",
+        "accepted" => to == "preparing" || to == "cancelled",
+        "preparing" => {
+            (delivery && to == "out_for_delivery")
+                || (pickup && to == "ready_for_pickup")
+                || to == "cancelled"
+        }
+        "out_for_delivery" => to == "delivered" || to == "cancelled",
+        "ready_for_pickup" => to == "picked_up" || to == "cancelled",
+        "delivered" => to == "refunded",
+        "picked_up" => to == "refunded",
+        // cancelled / refunded / anything else: terminal.
+        _ => false,
+    }
+}
+
+/// Can an order be PLACED against this store, paying `asset` via `fulfilment`?
+/// SERVER-ENFORCED + FAIL-CLOSED. `asset` must already be a canonical symbol.
+fn order_place_check(m: &Merchant, asset: &str, fulfilment: &str) -> Result<(), String> {
+    // Published (embed-verified) gate — the single source of "live".
+    if !m.embed_verified {
+        return Err("store is not published".into());
+    }
+    if fulfilment != "delivery" && fulfilment != "pickup" {
+        return Err("fulfilment must be delivery or pickup".into());
+    }
+    if fulfilment == "delivery" && !m.delivery {
+        return Err("this store does not offer delivery".into());
+    }
+    if fulfilment == "pickup" && !m.pickup {
+        return Err("this store does not offer pickup".into());
+    }
+    // Asset must be an accepted coin WITH a receiving address.
+    if !m.accept.iter().any(|s| s.eq_ignore_ascii_case(asset)) {
+        return Err(format!("store does not accept {asset}"));
+    }
+    let has_addr = m
+        .addresses
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(asset) && !v.trim().is_empty());
+    if !has_addr {
+        return Err(format!("store has no {asset} receiving address"));
+    }
+    // Cannabis gate: licensed posture (terms recorded + legal state) AND a
+    // shielded payment coin. Same fail-closed posture as the directory.
+    if m.cannabis {
+        if m.terms_accepted_at == 0 || !legal_state(&m.state) {
+            return Err("cannabis store is not in a licensed/legal posture".into());
+        }
+        if !is_shielded(asset) {
+            return Err("a cannabis order must be paid with a shielded coin".into());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve order line items against the merchant's STORED catalog. The USD price
+/// of each line is the merchant's stored product price — any client-sent price is
+/// ignored (SERVER-RESOLVED). Returns the resolved items + subtotal, or an error
+/// naming the problem. Caps the number of lines and each quantity.
+fn resolve_order_items(m: &Merchant, raw: &[Value]) -> Result<(Vec<OrderItem>, f64), String> {
+    if raw.is_empty() {
+        return Err("order has no items".into());
+    }
+    let mut items: Vec<OrderItem> = Vec::new();
+    let mut subtotal = 0f64;
+    for iv in raw.iter().take(MAX_PRODUCTS) {
+        let pref: String = iv
+            .get("productRef")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(24)
+            .collect();
+        let qty = iv.get("qty").and_then(|v| v.as_u64()).unwrap_or(0);
+        if qty == 0 || qty > MAX_ORDER_QTY {
+            return Err(format!("item qty must be between 1 and {MAX_ORDER_QTY}"));
+        }
+        let prod = m
+            .products
+            .iter()
+            .find(|p| p.id == pref)
+            .ok_or_else(|| "unknown product in order".to_string())?;
+        // The stored price is authoritative; a client-sent usdEach is discarded.
+        let usd_each = prod.usd;
+        if !valid_usd(usd_each) {
+            return Err(format!("product \"{}\" has an invalid price", prod.name));
+        }
+        subtotal += usd_each * qty as f64;
+        items.push(OrderItem {
+            product_ref: prod.id.clone(),
+            name: prod.name.clone(),
+            qty: qty as u32,
+            usd_each,
+        });
+    }
+    if !valid_usd(subtotal) {
+        return Err("order subtotal is out of range".into());
+    }
+    Ok((items, subtotal))
+}
+
+// ---- order JSON views -------------------------------------------------------
+
+/// Customer-facing order view. NO secrets (no driver/customer token, no internal
+/// merchant id). The live driver location is surfaced ONLY while the order is out
+/// for delivery. The private dropoff + line items are included only when
+/// `include_private` (a valid customer token, or the merchant).
+fn order_public_json(o: &Order, include_private: bool) -> Value {
+    let mut v = json!({
+        "ok": true,
+        "id": o.id,
+        "merchantSlug": o.merchant_slug,
+        "status": o.status,
+        "fulfilment": o.fulfilment,
+        "asset": o.asset,
+        "amountAsset": o.amount_asset,
+        "amountBaseUnits": o.amount_base_units,
+        "payAddress": o.pay_address,
+        "subtotalUsd": o.subtotal_usd,
+        "feeBps": PLATFORM_FEE_BPS,
+        "createdAt": o.created_at,
+        "updatedAt": o.updated_at,
+    });
+    // Live driver location only while out for delivery (this is what the
+    // customer's tracker polls).
+    if o.status == "out_for_delivery" {
+        if let Some(d) = &o.driver {
+            v["driver"] = json!({ "lat": d.lat, "lng": d.lng, "updatedAt": d.updated_at });
+        }
+    }
+    if include_private {
+        v["items"] = Value::Array(
+            o.items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "productRef": i.product_ref,
+                        "name": i.name,
+                        "qty": i.qty,
+                        "usdEach": i.usd_each,
+                    })
+                })
+                .collect(),
+        );
+        if let Some(c) = &o.customer {
+            v["customer"] = json!({
+                "label": c.label,
+                "address": c.address,
+                "lat": c.lat,
+                "lng": c.lng,
+            });
+        }
+    }
+    v
+}
+
+/// Merchant-queue view: the full private view PLUS the per-order driver token
+/// (the merchant hands it to their assigned driver). Never the customer token.
+fn order_merchant_json(o: &Order) -> Value {
+    let mut v = order_public_json(o, true);
+    v["driverToken"] = Value::String(o.driver_token.clone());
+    // The merchant always sees the last known driver location, regardless of
+    // status (the customer only sees it while out for delivery).
+    if let Some(d) = &o.driver {
+        v["driver"] = json!({ "lat": d.lat, "lng": d.lng, "updatedAt": d.updated_at });
+    }
+    v
+}
+
+// ---- HTTP handlers (order flow) ---------------------------------------------
+
+fn sanitize_order_id(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect()
+}
+
+/// POST /api/market/order — place an order. Validates the store is PUBLISHED,
+/// resolves the crypto amount SERVER-SIDE from stored USD at placement, records
+/// the order, and returns the order id + pay instruction. Moves no funds.
+fn api_market_order_place(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let gv = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let slug = field1(gv("slug"), 80);
+    if slug.is_empty() {
+        return berr("400 Bad Request", "missing store slug");
+    }
+    let fulfilment = gv("fulfilment").trim().to_ascii_lowercase();
+    if fulfilment != "delivery" && fulfilment != "pickup" {
+        return berr("400 Bad Request", "fulfilment must be delivery or pickup");
+    }
+    let def = match asset_def(&gv("asset").trim().to_ascii_uppercase()) {
+        Some(d) => d,
+        None => return berr("400 Bad Request", "unknown or unsupported asset"),
+    };
+
+    // Load the merchant (read-only; no merchants lock needed) and gate.
+    let mmap = merchants_load();
+    let m = match mmap.values().find(|m| m.slug == slug) {
+        Some(m) => m,
+        None => return berr("404 Not Found", "no such store"),
+    };
+    if let Err(e) = order_place_check(m, def.sym, &fulfilment) {
+        return berr("400 Bad Request", &e);
+    }
+
+    // Resolve line items + subtotal against the STORED catalog (server-side).
+    let raw_items: Vec<Value> = body
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let (items, subtotal) = match resolve_order_items(m, &raw_items) {
+        Ok(x) => x,
+        Err(e) => return berr("400 Bad Request", &e),
+    };
+
+    // Resolve the crypto amount SERVER-SIDE at placement. Fail closed (503) when
+    // the asset cannot be priced rather than record a fabricated amount.
+    let rate = match asset_usd(def) {
+        Some(r) => r,
+        None => {
+            return berr(
+                "503 Service Unavailable",
+                &format!("{} is not priceable right now — please try again", def.sym),
+            )
+        }
+    };
+    let amount = match usd_to_coin_amount(subtotal, rate) {
+        Some(a) => a,
+        None => return berr("503 Service Unavailable", "could not resolve a crypto amount"),
+    };
+    let amount_str = fmt_amount(amount, def.dp as usize);
+    let amount_base_units = if def.dp <= 9 { coin_base_units(amount, def.dp) } else { None };
+    let pay_address = m
+        .addresses
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(def.sym))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+
+    // Delivery orders require a dropoff address (kept private).
+    let customer = if fulfilment == "delivery" {
+        let c = body.get("customer");
+        let label = field1(
+            c.and_then(|c| c.get("label")).and_then(|v| v.as_str()).unwrap_or(""),
+            80,
+        );
+        let address = field1(
+            c.and_then(|c| c.get("address")).and_then(|v| v.as_str()).unwrap_or(""),
+            200,
+        );
+        if address.is_empty() {
+            return berr("400 Bad Request", "a delivery order needs a dropoff address");
+        }
+        let la = c.and_then(|c| c.get("lat")).and_then(|v| v.as_f64());
+        let lo = c.and_then(|c| c.get("lng")).and_then(|v| v.as_f64());
+        let (lat, lng) = match (la, lo) {
+            (Some(a), Some(o)) if valid_latlng(a, o) => (Some(a), Some(o)),
+            _ => (None, None),
+        };
+        Some(Customer { label, address, lat, lng })
+    } else {
+        None
+    };
+
+    let now = now_unix();
+    let id: String = random_token().chars().take(24).collect();
+    let customer_token = random_token();
+    let driver_token = random_token();
+    let order = Order {
+        id: id.clone(),
+        merchant_slug: m.slug.clone(),
+        merchant_id: m.id.clone(),
+        items,
+        subtotal_usd: subtotal,
+        asset: def.sym.to_string(),
+        amount_asset: amount_str.clone(),
+        amount_base_units,
+        pay_address: pay_address.clone(),
+        fulfilment,
+        customer,
+        status: "placed".into(),
+        created_at: now,
+        updated_at: now,
+        driver: None,
+        driver_token,
+        customer_token: customer_token.clone(),
+    };
+
+    {
+        let _g = orders_lock().lock().unwrap();
+        let mut orders = orders_load();
+        orders.insert(id.clone(), order);
+        if !orders_save(&orders) {
+            return berr("503 Service Unavailable", "could not persist order");
+        }
+    }
+
+    bjson(
+        "200 OK",
+        json!({
+            "ok": true,
+            "orderId": id,
+            "customerToken": customer_token,
+            "status": "placed",
+            "trackUrl": format!("/api/market/order/{id}"),
+            // Pay instruction routes through the existing Blockle Pay / send path:
+            // the wallet pays `amountAsset` of `asset` to `address`. No funds are
+            // moved here — payment capture / settlement is coming soon.
+            "pay": {
+                "asset": def.sym,
+                "amountAsset": amount_str,
+                "amountBaseUnits": amount_base_units,
+                "address": pay_address,
+                "subtotalUsd": subtotal,
+                "feeBps": PLATFORM_FEE_BPS,
+            },
+            "paymentCapture": "coming-soon",
+        }),
+    )
+}
+
+/// GET /api/market/order/<id>[?token=<customerToken>] — the customer's live
+/// tracker. Public-safe by default (status + pay instruction + driver location
+/// when out for delivery); a valid customer token also returns the private
+/// dropoff + line items. No secrets ever.
+fn api_market_order_get(id: &str, query: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let id = sanitize_order_id(id);
+    let orders = orders_load();
+    let o = match orders.get(&id) {
+        Some(o) => o,
+        None => return berr("404 Not Found", "no such order"),
+    };
+    let ctok = query_get(query, "token").map(url_decode).unwrap_or_default();
+    let is_party = !ctok.is_empty() && ct_eq(&o.customer_token, &ctok);
+    bjson("200 OK", order_public_json(o, is_party))
+}
+
+/// POST /api/business/order/<id>/status — merchant advances the order's status.
+/// Gated by the per-merchant admin token (constant-time); only along a legal,
+/// fulfilment-aware transition.
+fn api_business_order_status(id: &str, body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let id = sanitize_order_id(id);
+    let mid = body.get("merchantId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let to = body.get("status").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+
+    let _g = orders_lock().lock().unwrap();
+    let mut orders = orders_load();
+    let (cur_status, fulfilment, merchant_id) = match orders.get(&id) {
+        Some(o) => (o.status.clone(), o.fulfilment.clone(), o.merchant_id.clone()),
+        None => return berr("404 Not Found", "no such order"),
+    };
+    // Authenticate the merchant that owns this order (constant-time token).
+    let merchants = merchants_load();
+    let authed = merchant_id == mid
+        && merchants
+            .get(&mid)
+            .map(|m| !token.is_empty() && ct_eq(&m.token, &token))
+            .unwrap_or(false);
+    if !authed {
+        return berr("401 Unauthorized", "invalid merchant id or admin token");
+    }
+    if !is_order_status(&to) {
+        return berr("400 Bad Request", "unknown status");
+    }
+    if !order_transition_allowed(&cur_status, &to, &fulfilment) {
+        return berr(
+            "409 Conflict",
+            &format!("illegal status transition {cur_status} -> {to}"),
+        );
+    }
+    let now = now_unix();
+    if let Some(o) = orders.get_mut(&id) {
+        o.status = to;
+        o.updated_at = now;
+    }
+    if !orders_save(&orders) {
+        return berr("503 Service Unavailable", "could not persist status change");
+    }
+    let o = orders.get(&id).unwrap();
+    bjson("200 OK", json!({ "ok": true, "order": order_merchant_json(o) }))
+}
+
+/// POST /api/business/order/<id>/driver-location — the assigned driver POSTs
+/// {lat,lng} while out for delivery. Gated by the per-ORDER driver token
+/// (constant-time) so only the assigned driver can post. Accepted only while the
+/// order is out for delivery. Returns nothing but the timestamp (no leak).
+fn api_business_order_driver_location(id: &str, body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let id = sanitize_order_id(id);
+    let dtoken = body.get("driverToken").and_then(|v| v.as_str()).unwrap_or("");
+    let la = body.get("lat").and_then(|v| v.as_f64());
+    let lo = body.get("lng").and_then(|v| v.as_f64());
+    let (lat, lng) = match (la, lo) {
+        (Some(a), Some(o)) if valid_latlng(a, o) => (a, o),
+        _ => return berr("400 Bad Request", "a valid lat/lng is required"),
+    };
+
+    let _g = orders_lock().lock().unwrap();
+    let mut orders = orders_load();
+    let (stored_token, status) = match orders.get(&id) {
+        Some(o) => (o.driver_token.clone(), o.status.clone()),
+        None => return berr("404 Not Found", "no such order"),
+    };
+    if dtoken.is_empty() || !ct_eq(&stored_token, dtoken) {
+        return berr("401 Unauthorized", "invalid driver token");
+    }
+    if status != "out_for_delivery" {
+        return berr(
+            "409 Conflict",
+            "driver location is only accepted while the order is out for delivery",
+        );
+    }
+    let now = now_unix();
+    if let Some(o) = orders.get_mut(&id) {
+        o.driver = Some(DriverLoc { lat, lng, updated_at: now });
+        o.updated_at = now;
+    }
+    if !orders_save(&orders) {
+        return berr("503 Service Unavailable", "could not persist driver location");
+    }
+    bjson("200 OK", json!({ "ok": true, "updatedAt": now }))
+}
+
+/// GET /api/business/orders?merchantId=&token= — the merchant's order queue.
+/// Token-gated (constant-time). Newest first. Each entry is the merchant view
+/// (private dropoff + driver token), never the customer token.
+fn api_business_orders(query: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let mid = query_get(query, "merchantId").map(url_decode).unwrap_or_default();
+    let token = query_get(query, "token").map(url_decode).unwrap_or_default();
+    let merchants = merchants_load();
+    let authed = merchants
+        .get(&mid)
+        .map(|m| !token.is_empty() && ct_eq(&m.token, &token))
+        .unwrap_or(false);
+    if !authed {
+        return berr("401 Unauthorized", "invalid merchant id or admin token");
+    }
+    let orders = orders_load();
+    let mut list: Vec<Value> = orders
+        .values()
+        .filter(|o| o.merchant_id == mid)
+        .map(order_merchant_json)
+        .collect();
+    list.sort_by(|a, b| {
+        b["createdAt"].as_u64().unwrap_or(0).cmp(&a["createdAt"].as_u64().unwrap_or(0))
+    });
+    bjson("200 OK", json!({ "ok": true, "orders": list }))
+}
+
 // ---- pages ------------------------------------------------------------------
 
 /// Shared styling for the merchant-portal surfaces. Built entirely on the
@@ -8770,5 +9411,270 @@ mod business_tests {
         // Still never the token.
         assert!(!v.to_string().contains("sekret-token-value"));
         assert!(v.get("token").is_none());
+    }
+
+    // ============================================================================
+    // Order flow + live delivery tracking
+    // ============================================================================
+
+    /// A placed order against `mk_published("Acme", ...)`, parameterized by
+    /// fulfilment/status so each test can set the state it needs.
+    fn mk_order(fulfilment: &str, status: &str) -> Order {
+        Order {
+            id: "orderid0001".into(),
+            merchant_slug: "acme".into(),
+            merchant_id: "abc123".into(),
+            items: vec![OrderItem {
+                product_ref: "p1".into(),
+                name: "Widget".into(),
+                qty: 2,
+                usd_each: 20.0,
+            }],
+            subtotal_usd: 40.0,
+            asset: "BLOCK".into(),
+            amount_asset: "400".into(),
+            amount_base_units: Some(40_000_000_000),
+            pay_address: "block1acme".into(),
+            fulfilment: fulfilment.into(),
+            customer: if fulfilment == "delivery" {
+                Some(Customer {
+                    label: "Home".into(),
+                    address: "123 Private St".into(),
+                    lat: Some(44.98),
+                    lng: Some(-93.26),
+                })
+            } else {
+                None
+            },
+            status: status.into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            driver: None,
+            driver_token: "DRIVER-SECRET-TOKEN".into(),
+            customer_token: "CUSTOMER-SECRET-TOKEN".into(),
+        }
+    }
+
+    // ---- status state machine (server-enforced, fulfilment-aware) ----
+    #[test]
+    fn order_transition_legality_delivery() {
+        let f = "delivery";
+        assert!(order_transition_allowed("placed", "accepted", f));
+        assert!(order_transition_allowed("placed", "cancelled", f));
+        assert!(order_transition_allowed("accepted", "preparing", f));
+        assert!(order_transition_allowed("preparing", "out_for_delivery", f));
+        assert!(order_transition_allowed("out_for_delivery", "delivered", f));
+        assert!(order_transition_allowed("delivered", "refunded", f));
+        // A delivery order can never go ready_for_pickup / picked_up.
+        assert!(!order_transition_allowed("preparing", "ready_for_pickup", f));
+        assert!(!order_transition_allowed("out_for_delivery", "picked_up", f));
+        // No skipping steps, no reversing, terminal states are terminal.
+        assert!(!order_transition_allowed("placed", "preparing", f));
+        assert!(!order_transition_allowed("placed", "delivered", f));
+        assert!(!order_transition_allowed("delivered", "out_for_delivery", f));
+        assert!(!order_transition_allowed("cancelled", "accepted", f));
+        assert!(!order_transition_allowed("refunded", "delivered", f));
+        assert!(!order_transition_allowed("delivered", "cancelled", f));
+    }
+
+    #[test]
+    fn order_transition_legality_pickup() {
+        let f = "pickup";
+        assert!(order_transition_allowed("preparing", "ready_for_pickup", f));
+        assert!(order_transition_allowed("ready_for_pickup", "picked_up", f));
+        assert!(order_transition_allowed("picked_up", "refunded", f));
+        assert!(order_transition_allowed("ready_for_pickup", "cancelled", f));
+        // A pickup order can never go out_for_delivery / delivered.
+        assert!(!order_transition_allowed("preparing", "out_for_delivery", f));
+        assert!(!order_transition_allowed("ready_for_pickup", "delivered", f));
+        assert!(!is_order_status("shipped"));
+        assert!(is_order_status("out_for_delivery"));
+    }
+
+    // ---- placement gating (published + fulfilment + asset + cannabis) ----
+    #[test]
+    fn order_place_check_published_and_fulfilment_gates() {
+        let m = mk_published("Acme", &["BLOCK", "ETH"]); // delivery + pickup, 25mi
+        assert!(order_place_check(&m, "BLOCK", "delivery").is_ok());
+        assert!(order_place_check(&m, "ETH", "pickup").is_ok());
+        // Unpublished -> never.
+        let mut draft = m.clone();
+        draft.embed_verified = false;
+        assert!(order_place_check(&draft, "BLOCK", "pickup").is_err());
+        // Fulfilment the store does not offer.
+        let mut nodel = m.clone();
+        nodel.delivery = false;
+        assert!(order_place_check(&nodel, "BLOCK", "delivery").is_err());
+        assert!(order_place_check(&nodel, "BLOCK", "pickup").is_ok());
+        // Asset not accepted / bad fulfilment string.
+        assert!(order_place_check(&m, "SOL", "delivery").is_err());
+        assert!(order_place_check(&m, "BLOCK", "teleport").is_err());
+    }
+
+    #[test]
+    fn order_place_check_requires_receiving_address() {
+        let mut m = mk_published("Acme", &["BLOCK"]);
+        m.addresses.clear(); // accepted BLOCK but no address on file
+        assert!(order_place_check(&m, "BLOCK", "pickup").is_err());
+    }
+
+    #[test]
+    fn cannabis_order_gating() {
+        // A properly licensed MN cannabis store paying a shielded coin: OK.
+        let mut weed = mk_published("Bud", &["BLOCK", "ZKAS"]);
+        weed.cannabis = true;
+        weed.state = "MN".into();
+        weed.terms_accepted_at = 123;
+        assert!(order_place_check(&weed, "BLOCK", "pickup").is_ok());
+        assert!(order_place_check(&weed, "ZKAS", "delivery").is_ok());
+        // Unpublished cannabis store -> never.
+        let mut draft = weed.clone();
+        draft.embed_verified = false;
+        assert!(order_place_check(&draft, "BLOCK", "pickup").is_err());
+        // No recorded terms (not licensed) -> never.
+        let mut unlicensed = weed.clone();
+        unlicensed.terms_accepted_at = 0;
+        assert!(order_place_check(&unlicensed, "BLOCK", "pickup").is_err());
+        // Illegal state -> never.
+        let mut badstate = weed.clone();
+        badstate.state = "TX".into();
+        assert!(order_place_check(&badstate, "BLOCK", "pickup").is_err());
+        // A non-shielded coin can never pay a cannabis order (and the directory
+        // enforces a shielded-only accept-list, so this is belt-and-suspenders).
+        let mut weed_eth = weed.clone();
+        weed_eth.accept.push("ETH".into());
+        weed_eth.addresses.insert("ETH".into(), "0xacme".into());
+        assert!(order_place_check(&weed_eth, "ETH", "pickup").is_err());
+    }
+
+    // ---- server-resolved amount (never trust a client price) ----
+    #[test]
+    fn order_amount_is_server_resolved_from_stored_prices() {
+        let m = mk(
+            "Acme",
+            &["BLOCK"],
+            vec![
+                Product { id: "p1".into(), name: "Widget".into(), description: String::new(), image: String::new(), usd: 20.0 },
+                Product { id: "p2".into(), name: "Gadget".into(), description: String::new(), image: String::new(), usd: 5.5 },
+            ],
+        );
+        // Client tries to sneak a usdEach of 0.01 — it MUST be ignored.
+        let raw = vec![
+            json!({ "productRef": "p1", "qty": 2, "usdEach": 0.01 }),
+            json!({ "productRef": "p2", "qty": 1, "usdEach": 9999.0 }),
+        ];
+        let (items, subtotal) = resolve_order_items(&m, &raw).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].usd_each, 20.0, "client price must be discarded");
+        assert_eq!(items[1].usd_each, 5.5);
+        assert!((subtotal - 45.5).abs() < 1e-9, "subtotal from stored prices");
+        // Downstream conversion is the same server-side math the quote uses.
+        let amt = usd_to_coin_amount(subtotal, 0.10).unwrap();
+        assert!((amt - 455.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn order_items_reject_unknown_product_and_bad_qty() {
+        let m = mk(
+            "Acme",
+            &["BLOCK"],
+            vec![Product { id: "p1".into(), name: "Widget".into(), description: String::new(), image: String::new(), usd: 20.0 }],
+        );
+        assert!(resolve_order_items(&m, &[]).is_err()); // empty order
+        assert!(resolve_order_items(&m, &[json!({ "productRef": "nope", "qty": 1 })]).is_err());
+        assert!(resolve_order_items(&m, &[json!({ "productRef": "p1", "qty": 0 })]).is_err());
+        assert!(resolve_order_items(&m, &[json!({ "productRef": "p1", "qty": 10001 })]).is_err());
+        // A valid line resolves.
+        let (items, sub) = resolve_order_items(&m, &[json!({ "productRef": "p1", "qty": 3 })]).unwrap();
+        assert_eq!(items[0].qty, 3);
+        assert!((sub - 60.0).abs() < 1e-9);
+    }
+
+    // ---- no-token-leak + private-field gating in the JSON views ----
+    #[test]
+    fn order_views_never_leak_secrets() {
+        let o = mk_order("delivery", "placed");
+        // Public (no token): no secrets, and the private dropoff is withheld.
+        let pubv = order_public_json(&o, false);
+        let s = pubv.to_string();
+        assert!(!s.contains("DRIVER-SECRET-TOKEN"), "leaked driver token");
+        assert!(!s.contains("CUSTOMER-SECRET-TOKEN"), "leaked customer token");
+        assert!(!s.contains("driverToken"));
+        assert!(!s.contains("customerToken"));
+        assert!(!s.contains("abc123"), "leaked internal merchant id");
+        assert!(!s.contains("123 Private St"), "leaked private dropoff address");
+        assert!(pubv.get("customer").is_none());
+        assert!(pubv.get("items").is_none());
+        // Public-safe fields ARE present.
+        assert_eq!(pubv["status"].as_str(), Some("placed"));
+        assert_eq!(pubv["payAddress"].as_str(), Some("block1acme"));
+        assert_eq!(pubv["amountAsset"].as_str(), Some("400"));
+
+        // Party (valid customer token) sees the dropoff + items, still no tokens.
+        let partyv = order_public_json(&o, true);
+        let ps = partyv.to_string();
+        assert!(partyv["customer"]["address"].as_str() == Some("123 Private St"));
+        assert!(partyv.get("items").is_some());
+        assert!(!ps.contains("DRIVER-SECRET-TOKEN"));
+        assert!(!ps.contains("CUSTOMER-SECRET-TOKEN"));
+
+        // Merchant view carries the driver token (to hand to the driver) but
+        // NEVER the customer token.
+        let mv = order_merchant_json(&o);
+        let ms = mv.to_string();
+        assert_eq!(mv["driverToken"].as_str(), Some("DRIVER-SECRET-TOKEN"));
+        assert!(!ms.contains("CUSTOMER-SECRET-TOKEN"), "merchant view leaked customer token");
+        assert!(mv["customer"]["address"].as_str() == Some("123 Private St"));
+    }
+
+    #[test]
+    fn driver_location_hidden_until_out_for_delivery() {
+        // Driver set, but status is not out_for_delivery -> hidden from customer.
+        let mut o = mk_order("delivery", "preparing");
+        o.driver = Some(DriverLoc { lat: 44.9, lng: -93.2, updated_at: 2_000 });
+        let v = order_public_json(&o, true);
+        assert!(v.get("driver").is_none(), "driver leaked before out_for_delivery");
+        // Merchant always sees the last known driver location.
+        assert!(order_merchant_json(&o).get("driver").is_some());
+        // Once out for delivery, the customer tracker sees it.
+        o.status = "out_for_delivery".into();
+        let v2 = order_public_json(&o, false);
+        assert_eq!(v2["driver"]["lat"].as_f64(), Some(44.9));
+        assert_eq!(v2["driver"]["updatedAt"].as_u64(), Some(2_000));
+    }
+
+    // ---- driver-token gating on the location endpoint ----
+    #[test]
+    fn driver_location_endpoint_rejects_bad_token() {
+        // Unknown order id -> 404 (and never a token oracle).
+        let (code, _ct, _b) = api_business_order_driver_location(
+            "doesnotexist",
+            &json!({ "driverToken": "x", "lat": 44.0, "lng": -93.0 }),
+        );
+        assert_eq!(code, "404 Not Found");
+        // Missing lat/lng -> 400 before any store touch.
+        let (code2, _ct, _b) = api_business_order_driver_location(
+            "doesnotexist",
+            &json!({ "driverToken": "x" }),
+        );
+        assert_eq!(code2, "400 Bad Request");
+    }
+
+    #[test]
+    fn order_status_endpoint_requires_merchant_token() {
+        let (code, _ct, body) = api_business_order_status(
+            "doesnotexist",
+            &json!({ "merchantId": "abc123", "token": "nope", "status": "accepted" }),
+        );
+        // Unknown order id resolves first -> 404; never reveals token validity.
+        assert_eq!(code, "404 Not Found");
+        assert!(String::from_utf8_lossy(&body).contains("no such order"));
+    }
+
+    #[test]
+    fn business_orders_queue_requires_token() {
+        let (code, _ct, body) = api_business_orders("merchantId=abc123&token=nope");
+        assert_eq!(code, "401 Unauthorized");
+        assert!(String::from_utf8_lossy(&body).contains("invalid merchant id or admin token"));
     }
 }
