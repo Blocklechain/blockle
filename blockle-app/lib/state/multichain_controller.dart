@@ -69,8 +69,6 @@ const List<String> kDisplayChains = [
   'stellar',
   'tezos',
   'cardano',
-  'kaspa',
-  'zkas',
 ];
 
 /// The EVM networks — all share one secp256k1 address (m/44'/60') + the same
