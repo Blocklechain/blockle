@@ -47,6 +47,25 @@ dailyCapBaseUnits / gasCostBaseUnits) · `ESCROW_TREASURY` (JSON per-chain) ·
 relayer hot key, hex; never logged) · `ESCROW_MAINNET_ENABLED` /
 `ESCROW_LEGAL_REVIEW` · `ESCROW_DB_PATH` · `ESCROW_PORT` (8950, loopback).
 
+### BLOCK leg (`chains/block.ts`)
+
+BLOCK is single-key ML-DSA — **no HD derivation**, so the relayer has ONE shared
+hot address for every swap/side. Deposits are disambiguated by an **address-scan**
+(match an incoming tx paying >= the amount owed, since the swap was created, not
+already attributed to another side), not by a unique address. Signing goes
+through the in-repo SDK (`sdk/`, which wraps the audited `blockle-wasm` ML-DSA
+engine); build it first (`cd blockle-wasm && wasm-pack build --target nodejs
+--out-dir pkg-node && cd ../sdk && npm install && npm run build`).
+
+The leg is LIVE only when **both** are set (else `block` is left out, fail-closed):
+- `ESCROW_NODE_BLOCK` — node aux-http base, e.g. `http://127.0.0.1:8445`
+- `ESCROW_HOTKEY_BLOCK` — the ML-DSA hot key pair (signing needs the public key
+  too; it is **not** derivable from the secret). One of:
+  `{"secret":"<hex>","public":"<hex>"}` · `"<secretHex>:<publicHex>"` ·
+  `<secretHex>` plus `ESCROW_PUBKEY_BLOCK=<publicHex>`. Never logged.
+- `ESCROW_SITE_BLOCK` (optional) — blockle-biz base for `/api/submit`; defaults to
+  the node URL.
+
 ## Run / test
 
 ```bash
