@@ -6415,6 +6415,18 @@ fn fmt_amount(x: f64, dp: usize) -> String {
 // ---- JSON views (admin + public quote) --------------------------------------
 
 /// Admin view of a merchant — everything EXCEPT the token.
+/// Public, non-secret verification id for a merchant's embeds. Derived one-way
+/// from the admin token via double-SHA256 (24 hex), so it is stable and bound to
+/// the merchant but CANNOT be reversed to the admin token. Embed snippets carry
+/// it in `data-blockle-verify` so a future embed-verification scanner can confirm
+/// the badge sits on the merchant's own domain, without ever exposing the secret.
+fn merchant_verify_id(token: &str) -> String {
+    hex::encode(crate::btc::dsha256(token.as_bytes()))
+        .chars()
+        .take(24)
+        .collect()
+}
+
 fn merchant_admin_json(m: &Merchant) -> Value {
     json!({
         "id": m.id,
@@ -6431,6 +6443,8 @@ fn merchant_admin_json(m: &Merchant) -> Value {
         "termsAcceptedAt": m.terms_accepted_at,
         "feeBps": PLATFORM_FEE_BPS,
         "created": m.created,
+        // Non-secret embed verification id (NOT the admin token).
+        "verifyId": merchant_verify_id(&m.token),
         "storeUrl": format!("/business/store/{}", m.slug),
         "products": m.products.iter().map(|p| json!({
             "id": p.id, "name": p.name, "description": p.description,
@@ -6783,6 +6797,19 @@ const BIZ_PORTAL_CSS: &str = r#"<style>
 .biz-radio input{accent-color:var(--accent)}
 .biz-terms{display:flex;gap:.5rem;align-items:flex-start;font-size:.84rem;color:var(--ink2)}
 .biz-terms input{margin-top:.2rem;accent-color:var(--accent)}
+.biz-embed{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem;margin:1rem 0}
+.biz-embed .ecard{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1.1rem 1.2rem;display:flex;flex-direction:column;gap:.6rem}
+.biz-embed .ecard h4{margin:0;font-size:.98rem;display:flex;align-items:center;gap:.5rem}
+.biz-embed .ecard .edesc{color:var(--muted);font-size:.8rem;margin:0}
+.biz-code{font-family:var(--mono);font-size:.76rem;background:var(--bg2);border:1px solid var(--border2);border-radius:var(--r-sm);padding:.6rem .7rem;white-space:pre-wrap;word-break:break-all;color:var(--ink);max-height:160px;overflow:auto}
+.biz-prev{border:1px dashed var(--border2);border-radius:var(--r-sm);padding:.7rem;background:var(--bg2);display:flex;align-items:center;justify-content:center;min-height:52px}
+.biz-qr{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.biz-qr .qrbox{background:#fff;padding:10px;border-radius:var(--r-sm);line-height:0;border:1px solid var(--border2)}
+.biz-qr .qrbox img,.biz-qr .qrbox svg{display:block;width:132px;height:132px}
+.biz-howto{margin:.2rem 0 0;padding-left:1.1rem;color:var(--ink2);font-size:.82rem;display:grid;gap:.3rem}
+.biz-howto li{margin:0}
+.biz-store-badge{display:inline-flex;align-items:center;gap:8px;background:#3987e5;color:#fff;font:600 14px/1 system-ui,-apple-system,'Segoe UI',sans-serif;text-decoration:none;padding:11px 18px;border-radius:10px}
+.biz-dlrow{display:flex;gap:.5rem;flex-wrap:wrap}
 </style>"#;
 
 /// Public store page for one merchant — server-rendered, every merchant string
@@ -7233,6 +7260,7 @@ fn page_business_admin() -> String {
 
 <div id="ad-app" hidden></div>
 <script type="application/json" id="biz-cfg">{cfg}</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script>{js}</script>"#,
         css = BIZ_PORTAL_CSS,
         cfg = biz_config_blob(),
@@ -7297,7 +7325,8 @@ const ADMIN_JS: &str = r#"
       '<h2>Products</h2><div class="biz-prodlist" id="prodlist"></div>'+
       '<div class="biz-row"><button class="btn" id="add-prod" type="button">+ Add product</button></div>'+
       '<div class="biz-row" style="margin-top:1.4rem"><button class="btn primary" id="save" type="button">Save store</button>'+
-      '<span class="biz-ok" id="save-ok"></span><span class="biz-err" id="save-err"></span></div>';
+      '<span class="biz-ok" id="save-ok"></span><span class="biz-err" id="save-err"></span></div>'+
+      '<div id="promote"></div>';
     el('ad-app').innerHTML=h;
 
     var coinsBox=el('f-coins');
@@ -7330,6 +7359,128 @@ const ADMIN_JS: &str = r#"
     el('add-prod').addEventListener('click',function(){ var d=document.createElement('div'); d.innerHTML=prodRow(null); list.appendChild(d.firstChild); });
     list.addEventListener('click',function(e){ if(e.target&&e.target.classList.contains('p-del')){ var row=e.target.closest('.biz-editrow'); if(row) row.remove(); } });
     el('save').addEventListener('click',doSave);
+    renderPromote();
+  }
+
+  // ---- "Promote your store" embed picker ------------------------------------
+  // Ready-made placements for non-technical merchants. Every snippet carries the
+  // merchant's NON-SECRET verify id (data-blockle-verify) — never the admin
+  // token — so a future embed scanner can confirm it is on their own domain.
+  var IOS_URL='https://apps.apple.com/us/app/blockle-wallet/id6831456576';
+  var ANDROID_URL='https://github.com/blocklechain/blockle/releases/latest/download/BlockleWallet-android.apk';
+  function copyBtn(label){ return '<button class="btn sm cp" type="button">'+label+'</button>'; }
+  function wireCopies(root){
+    root.querySelectorAll('.cp').forEach(function(b){
+      b.addEventListener('click',function(){
+        var card=b.closest('.ecard'); var src=card&&card.querySelector('[data-copy]');
+        var txt=src?src.getAttribute('data-copy'):'';
+        try{ navigator.clipboard.writeText(txt); }catch(e){
+          try{ var ta=document.createElement('textarea'); ta.value=txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); }catch(_){}
+        }
+        var t=b.textContent; b.textContent='Copied'; setTimeout(function(){ b.textContent=t; },1400);
+      });
+    });
+  }
+  function download(name,mime,data,isDataUrl){
+    var a=document.createElement('a');
+    a.href=isDataUrl?data:('data:'+mime+';charset=utf-8,'+encodeURIComponent(data));
+    a.download=name; document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  }
+  function renderPromote(){
+    var box=el('promote'); if(!box) return;
+    var slug=M.slug||'';
+    var url=location.origin+(M.storeUrl||('/business/store/'+slug));
+    var vid=esc(M.verifyId||'');
+    var nameEsc=esc(M.name||'my store');
+    // 1. Styled "Shop in Blockle" button/badge (inline styles → works anywhere).
+    var badge='<a href="'+esc(url)+'" data-blockle-verify="'+vid+'" '+
+      'style="display:inline-flex;align-items:center;gap:8px;background:#3987e5;color:#fff;'+
+      'font:600 14px/1 system-ui,-apple-system,Segoe UI,sans-serif;text-decoration:none;'+
+      'padding:11px 18px;border-radius:10px">⚡ Shop with crypto in Blockle</a>';
+    // 2. Plain-text link.
+    var plain='Shop with crypto → '+url;
+    // 3. Link-in-bio.
+    var bio=url;
+    // 6. Email-signature one-liner.
+    var sig='<a href="'+esc(url)+'" data-blockle-verify="'+vid+'" style="color:#3987e5;text-decoration:none;font-weight:600">⚡ Pay me in crypto — shop at '+nameEsc+'</a>';
+    // 7. App-download badge pair.
+    var apps='<a href="'+IOS_URL+'" style="display:inline-block;background:#000;color:#fff;font:600 13px/1 system-ui,sans-serif;text-decoration:none;padding:10px 16px;border-radius:9px;margin:0 8px 8px 0"> Get the Blockle Wallet — App Store</a>'+
+      '<a href="'+ANDROID_URL+'" style="display:inline-block;background:#0b8a3f;color:#fff;font:600 13px/1 system-ui,sans-serif;text-decoration:none;padding:10px 16px;border-radius:9px;margin:0 8px 8px 0">▶ Android APK — sideload</a>';
+
+    var h='<h2>Promote your store</h2>'+
+      '<p class="biz-lede">Ready-made placements — no code skills needed. Copy a block and paste it where it says. Each carries your store’s verification id (<span class="mono">'+vid+'</span>), not your admin token.</p>'+
+      '<div class="biz-embed">'+
+
+      // 1
+      '<div class="ecard"><h4>🛒 “Shop in Blockle” button</h4>'+
+      '<p class="edesc">A styled button for your website. Inline styles, so it looks right on any site.</p>'+
+      '<div class="biz-prev">'+badge+'</div>'+
+      '<div class="biz-code" data-copy="'+esc(badge)+'">'+esc(badge)+'</div>'+
+      '<div class="biz-row">'+copyBtn('Copy HTML')+'</div></div>'+
+
+      // 2
+      '<div class="ecard"><h4>🔗 Plain text link</h4>'+
+      '<p class="edesc">For a site footer, menu, or anywhere plain text goes.</p>'+
+      '<div class="biz-code" data-copy="'+esc(plain)+'">'+esc(plain)+'</div>'+
+      '<div class="biz-row">'+copyBtn('Copy text')+'</div></div>'+
+
+      // 3
+      '<div class="ecard"><h4>📱 QR code</h4>'+
+      '<p class="edesc">For signage, packaging, flyers and business cards. Download PNG or SVG.</p>'+
+      '<div class="biz-qr"><div class="qrbox" id="qrbox"></div>'+
+      '<div class="biz-dlrow"><button class="btn sm" id="qr-png" type="button">Download PNG</button>'+
+      '<button class="btn sm" id="qr-svg" type="button">Download SVG</button></div></div></div>'+
+
+      // 4
+      '<div class="ecard"><h4>🌐 Link in bio</h4>'+
+      '<p class="edesc">Drop this into your Instagram, TikTok or Linktree bio.</p>'+
+      '<div class="biz-code" data-copy="'+esc(bio)+'">'+esc(bio)+'</div>'+
+      '<div class="biz-row">'+copyBtn('Copy link')+'</div></div>'+
+
+      // 6
+      '<div class="ecard"><h4>✉️ Email signature</h4>'+
+      '<p class="edesc">A compact badge for order-confirmation emails and staff signatures.</p>'+
+      '<div class="biz-prev">'+sig+'</div>'+
+      '<div class="biz-code" data-copy="'+esc(sig)+'">'+esc(sig)+'</div>'+
+      '<div class="biz-row">'+copyBtn('Copy HTML')+'</div></div>'+
+
+      // 7
+      '<div class="ecard"><h4>⬇️ Get-the-wallet badges</h4>'+
+      '<p class="edesc">So your customers can install the Blockle wallet to pay you.</p>'+
+      '<div class="biz-prev" style="display:block">'+apps+'</div>'+
+      '<div class="biz-code" data-copy="'+esc(apps)+'">'+esc(apps)+'</div>'+
+      '<div class="biz-row">'+copyBtn('Copy HTML')+'</div></div>'+
+
+      '</div>'+
+
+      // 5. No-code platform how-tos.
+      '<h3 style="margin-top:1.2rem">Where to paste it — no-code platforms</h3>'+
+      '<div class="biz-grid">'+
+      '<div class="biz-panel"><h3>Shopify</h3><ol class="biz-howto"><li>Online Store → Themes → Customize.</li><li>Add a <b>Custom Liquid</b> section (or edit a page in the rich-text editor’s <b>&lt;/&gt;</b> HTML mode).</li><li>Paste the “Shop in Blockle” button HTML and save.</li></ol></div>'+
+      '<div class="biz-panel"><h3>WordPress</h3><ol class="biz-howto"><li>Edit a page or post.</li><li>Add a <b>Custom HTML</b> block.</li><li>Paste the button HTML and update.</li></ol></div>'+
+      '<div class="biz-panel"><h3>Squarespace</h3><ol class="biz-howto"><li>Edit the page and add a block.</li><li>Choose the <b>Code</b> block (set it to HTML).</li><li>Paste the button HTML and save.</li></ol></div>'+
+      '<div class="biz-panel"><h3>Wix</h3><ol class="biz-howto"><li>Add → <b>Embed Code</b> → <b>Embed HTML</b>.</li><li>Pick <b>Code</b> and paste the button HTML.</li><li>Apply and publish.</li></ol></div>'+
+      '</div>';
+    box.innerHTML=h;
+    wireCopies(box);
+
+    // QR generation (client-side, cdnjs qrcode-generator). Falls back gracefully.
+    try{
+      if(typeof qrcode==='function'){
+        var qr=qrcode(0,'M'); qr.addData(url); qr.make();
+        var svg=qr.createSvgTag({cellSize:4,margin:1,scalable:true});
+        el('qrbox').innerHTML=svg;
+        var png=qr.createDataURL(6,2);
+        var fname='blockle-store-'+(slug||'qr');
+        el('qr-png').addEventListener('click',function(){ download(fname+'.png','image/png',png,true); });
+        el('qr-svg').addEventListener('click',function(){ download(fname+'.svg','image/svg+xml',svg,false); });
+      } else {
+        el('qrbox').innerHTML='<div style="color:#333;font:12px/1.4 sans-serif;padding:8px;text-align:center">QR generator offline — your store URL is above.</div>';
+        el('qr-png').disabled=true; el('qr-svg').disabled=true;
+      }
+    }catch(e){
+      try{ el('qrbox').textContent='QR unavailable'; el('qr-png').disabled=true; el('qr-svg').disabled=true; }catch(_){}
+    }
   }
   function doSave(){
     var ok=el('save-ok'), err=el('save-err'); ok.textContent=''; err.textContent='';
