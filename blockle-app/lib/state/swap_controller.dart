@@ -1,4 +1,5 @@
-// swap_controller.dart — app wiring for the cross-chain atomic-swap suite.
+// swap_controller.dart — app wiring for the cross-chain swap suite
+// (custodial / relayer-settled, NOT a trustless on-chain atomic swap).
 // Constructs the SwapOrchestrator from the live ChainRegistry + a crash-safe
 // on-disk store + a sealed secret store, drives refunds on resume (the key
 // safety behaviour: a locked swap past its timelock is reclaimed even after an

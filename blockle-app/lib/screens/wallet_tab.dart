@@ -361,7 +361,7 @@ class _WalletTabState extends State<WalletTab> {
           BkTile(
             icon: Icons.sync_alt_rounded,
             title: 'Cross-chain swap',
-            subtitle: 'Atomic swaps between chains (preview)',
+            subtitle: 'Custodial, relayer-settled swaps between chains (preview)',
             onTap: () => Navigator.push(context,
                 MaterialPageRoute<void>(builder: (_) => const SwapCrossChainScreen())),
           ),

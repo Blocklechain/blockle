@@ -95,8 +95,10 @@ void main() {
         ChangeNotifierProvider<BotsController>(
           create: (ctx) => BotsController(ctx.read<MultichainController>()),
         ),
-        // Cross-chain atomic-swap suite (preview; fail-closed until the relay +
-        // HTLC contracts are deployed). Drives refunds of any expired locks.
+        // Cross-chain swap suite (preview; fail-closed). Custodial /
+        // relayer-settled: a Blockle relayer escrows both deposits and pays
+        // both sides out — NOT a trustless on-chain atomic swap. Drives
+        // refunds of any expired/unfilled orders on resume.
         ChangeNotifierProvider<SwapController>(
           create: (ctx) => SwapController(ctx.read<MultichainController>())..init(),
         ),
