@@ -873,7 +873,10 @@ fn route(
             // ---- Order flow (additive) ----
             // Place an order (public): server resolves the crypto amount from the
             // store's stored USD prices; records the order + pay instruction.
-            "/api/market/order" => api_market_order_place(&body),
+            "/api/market/order" => api_market_order_place(&body, peer_ip),
+            // Merchant's order queue — token in the POST BODY (never a query
+            // string, so it is not written to access logs).
+            "/api/business/orders" => api_business_orders(&body),
             // Merchant advances an order's status (per-merchant admin token).
             p if p.starts_with("/api/business/order/") && p.ends_with("/status") => {
                 let id = &p["/api/business/order/".len()..p.len() - "/status".len()];
@@ -1131,9 +1134,9 @@ fn route(
             let id = &p["/api/market/order/".len()..];
             api_market_order_get(id, query)
         }
-        // Merchant's order queue (token-gated via ?merchantId=&token=).
-        "/api/business/orders" => api_business_orders(query),
-        "/tokenomics" => ("200 OK", "text/html; charset=utf-8", page_tokenomics().into_bytes()),
+        // NOTE: the merchant order queue moved to POST /api/business/orders
+        // (token in the body, not the query string) — see the POST block above.
+        "/tokenomics" =>("200 OK", "text/html; charset=utf-8", page_tokenomics().into_bytes()),
         "/roadmap" => ("200 OK", "text/html; charset=utf-8", page_roadmap().into_bytes()),
         "/post-quantum" => ("200 OK", "text/html; charset=utf-8", page_post_quantum().into_bytes()),
         "/security" => ("200 OK", "text/html; charset=utf-8", page_security().into_bytes()),
@@ -6217,6 +6220,9 @@ fn haversine_mi(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
 /// Does a published store cover a query point? Requires a valid location, a
 /// positive radius, and that the store delivers OR offers pickup; the point
 /// must then fall inside the radius. Fail-closed on anything missing.
+/// (Legacy single-location gate; the live directory uses `location_covers` on
+/// each location. Retained as the migration reference + covered by tests.)
+#[allow(dead_code)]
 fn store_covers(m: &Merchant, qlat: f64, qlng: f64) -> bool {
     let (Some(la), Some(lo)) = (m.lat, m.lng) else { return false };
     if !valid_latlng(la, lo) || !valid_latlng(qlat, qlng) {
@@ -6238,6 +6244,10 @@ fn store_covers(m: &Merchant, qlat: f64, qlng: f64) -> bool {
 ///     licensed compliance state (terms recorded), regardless of category filter;
 ///   * `category`/`crypto` filters applied when supplied;
 ///   * `coord` (lat/lng) -> only stores whose coverage includes the point.
+/// (Legacy single-location gate; the live directory now uses
+/// `store_matches_merchant` + per-location `location_matches`. Retained as the
+/// migration reference + covered by tests.)
+#[allow(dead_code)]
 fn store_matches(
     m: &Merchant,
     category: &str,
@@ -6280,9 +6290,117 @@ fn store_matches(
     true
 }
 
+/// Does a specific LOCATION cover a query point? Same fail-closed rules as
+/// `store_covers`, but reading the location's own coordinates/radius/fulfilment.
+fn location_covers(loc: &Location, qlat: f64, qlng: f64) -> bool {
+    let (Some(la), Some(lo)) = (loc.lat, loc.lng) else { return false };
+    if !valid_latlng(la, lo) || !valid_latlng(qlat, qlng) {
+        return false;
+    }
+    if !loc.delivery_radius_mi.is_finite() || loc.delivery_radius_mi <= 0.0 {
+        return false;
+    }
+    if !(loc.delivery || loc.pickup) {
+        return false;
+    }
+    haversine_mi(la, lo, qlat, qlng) <= loc.delivery_radius_mi
+}
+
+/// Merchant-level directory gate (published + category + crypto). The cannabis
+/// base posture (terms recorded) is checked here; the per-LOCATION state gate and
+/// coverage are applied by `location_matches`. SERVER-ENFORCED + FAIL-CLOSED.
+fn store_matches_merchant(m: &Merchant, category: &str, crypto: &str) -> bool {
+    if !m.embed_verified {
+        return false;
+    }
+    if !category.trim().is_empty() && !merchant_category(m).eq_ignore_ascii_case(category.trim()) {
+        return false;
+    }
+    // Cannabis base posture: a store with no recorded terms (not licensed) is
+    // never shown, regardless of location.
+    if m.cannabis && (m.terms_accepted_at == 0 || !legal_state(&m.state)) {
+        return false;
+    }
+    if !crypto.trim().is_empty() {
+        let want = crypto.trim().to_ascii_uppercase();
+        if !m.accept.iter().any(|s| s.eq_ignore_ascii_case(&want)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Per-LOCATION directory gate, applied once the merchant-level gate passes.
+/// FAIL-CLOSED:
+///   * cannabis -> the LOCATION's state must be legal AND equal the supplied
+///     `state` filter (which must itself be legal + non-empty). This is the
+///     per-location legal-state gate: a cannabis chain is listed in a location
+///     only for a matching legal state.
+///   * `coord` (lat/lng) -> only when the location's coverage includes the point.
+fn location_matches(m: &Merchant, loc: &Location, state: &str, coord: Option<(f64, f64)>) -> bool {
+    if m.cannabis {
+        let locst = loc.state.trim().to_ascii_uppercase();
+        if locst.is_empty() || !legal_state(&locst) {
+            return false;
+        }
+        let st = state.trim().to_ascii_uppercase();
+        if st.is_empty() || !legal_state(&st) || st != locst {
+            return false;
+        }
+    }
+    if let Some((la, lo)) = coord {
+        if !location_covers(loc, la, lo) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Public directory view of a store LOCATION — NO secrets (no token, no verify
+/// id, no contact email, no crypto receiving addresses). One row per published
+/// location: carries `locationId` + `locationLabel`, and the location's own
+/// coordinates / radius / fulfilment / state. When the merchant has more than one
+/// location the row's `name` is "<storeName> — <locationLabel>".
+fn market_store_json_loc(m: &Merchant, loc: &Location, multi: bool) -> Value {
+    let shielded: Vec<&str> = m
+        .accept
+        .iter()
+        .filter(|s| is_shielded(s))
+        .map(|s| s.as_str())
+        .collect();
+    let location = match (loc.lat, loc.lng) {
+        (Some(la), Some(lo)) if valid_latlng(la, lo) => json!({ "lat": la, "lng": lo }),
+        _ => Value::Null,
+    };
+    let name = if multi && !loc.label.trim().is_empty() {
+        format!("{} — {}", m.name, loc.label)
+    } else {
+        m.name.clone()
+    };
+    json!({
+        "slug": m.slug,
+        "locationId": loc.id,
+        "locationLabel": loc.label,
+        "name": name,
+        "category": merchant_category(m),
+        "acceptedAssets": m.accept,
+        "shieldedAssets": shielded,
+        "location": location,
+        "deliveryRadiusMi": loc.delivery_radius_mi,
+        "delivery": loc.delivery,
+        "pickup": loc.pickup,
+        "storeUrl": format!("/business/store/{}", m.slug),
+        "address": loc.address,
+        "city": loc.city,
+        "state": loc.state,
+        "hours": loc.hours,
+    })
+}
+
 /// Public directory view of a store — NO secrets (no token, no verify id, no
 /// contact email). Addresses are omitted too; customers read those from the
-/// store page itself.
+/// store page itself. (Legacy single-row view, retained for callers/tests.)
+#[allow(dead_code)]
 fn market_store_json(m: &Merchant) -> Value {
     let shielded: Vec<&str> = m
         .accept
@@ -6311,6 +6429,51 @@ fn market_store_json(m: &Merchant) -> Value {
         "city": m.city,
         "state": state,
     })
+}
+
+/// Max distinct storefront/service locations a merchant may list. A sane cap so
+/// the directory (one row per published location) stays bounded.
+const MAX_LOCATIONS: usize = 25;
+
+/// One storefront / service location for a merchant. A merchant may run several
+/// (e.g. "Downtown", "Uptown"), each with its own coordinates, coverage radius
+/// and fulfilment options. ADDITIVE: every field is `#[serde(default)]` so a
+/// merchant record written before multi-location (no `locations[]`) still loads,
+/// and a single legacy location is derived on the fly (see `merchant_locations`).
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Location {
+    /// Stable, merchant-unique id (alphanumeric). Assigned on save when missing.
+    #[serde(default)]
+    id: String,
+    /// Human label, e.g. "Downtown" (display only).
+    #[serde(default)]
+    label: String,
+    /// Street address (display only; public storefront info, not a crypto key).
+    #[serde(default)]
+    address: String,
+    /// Human city label (display only).
+    #[serde(default)]
+    city: String,
+    /// 2-letter US state. For a cannabis merchant this is forced to the fixed
+    /// compliance `state` at save (a cannabis chain is only licensed in its one
+    /// recorded state); for a non-cannabis merchant it is display + coverage.
+    #[serde(default)]
+    state: String,
+    /// Coverage centre (admin-supplied; no server-side geocoding).
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lng: Option<f64>,
+    /// Delivery / pickup coverage radius in miles (0 = no coverage match).
+    #[serde(default)]
+    delivery_radius_mi: f64,
+    #[serde(default)]
+    delivery: bool,
+    #[serde(default)]
+    pickup: bool,
+    /// Optional free-text hours (display only).
+    #[serde(default)]
+    hours: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -6401,6 +6564,40 @@ struct Merchant {
     delivery: bool,
     #[serde(default)]
     pickup: bool,
+
+    /// Multiple storefront / service locations (additive). When empty, the
+    /// legacy single-location fields above are treated as one default location
+    /// (see `merchant_locations`). When non-empty, this is authoritative and the
+    /// legacy fields are kept coherent (derived from `locations[0]` + the OR of
+    /// delivery/pickup) so legacy consumers keep working.
+    #[serde(default)]
+    locations: Vec<Location>,
+}
+
+/// Effective, trusted locations for a merchant. If the merchant has explicit
+/// `locations`, those are used verbatim. Otherwise a SINGLE default location is
+/// derived from the legacy single-location fields (migration), so existing
+/// records (and stores saved by an old client) keep their directory behaviour.
+/// For a cannabis merchant the derived location's state is the fixed compliance
+/// `state`; for a non-cannabis merchant it is the self-declared `store_state`.
+fn merchant_locations(m: &Merchant) -> Vec<Location> {
+    if !m.locations.is_empty() {
+        return m.locations.clone();
+    }
+    let state = if m.cannabis { m.state.clone() } else { m.store_state.clone() };
+    vec![Location {
+        id: "default".to_string(),
+        label: String::new(),
+        address: String::new(),
+        city: m.city.clone(),
+        state,
+        lat: m.lat,
+        lng: m.lng,
+        delivery_radius_mi: m.delivery_radius_mi,
+        delivery: m.delivery,
+        pickup: m.pickup,
+        hours: String::new(),
+    }]
 }
 
 /// Serialize read-modify-write of the merchant store, so a concurrent signup
@@ -6691,6 +6888,22 @@ fn merchant_admin_json(m: &Merchant) -> Value {
         "deliveryRadiusMi": m.delivery_radius_mi,
         "delivery": m.delivery,
         "pickup": m.pickup,
+        // Multi-location: always returns at least one location (the stored list,
+        // or a single derived default migrated from the legacy fields) so the
+        // admin console can render + edit it.
+        "locations": merchant_locations(m).iter().map(|l| json!({
+            "id": l.id,
+            "label": l.label,
+            "address": l.address,
+            "city": l.city,
+            "state": l.state,
+            "lat": l.lat,
+            "lng": l.lng,
+            "deliveryRadiusMi": l.delivery_radius_mi,
+            "delivery": l.delivery,
+            "pickup": l.pickup,
+            "hours": l.hours,
+        })).collect::<Vec<_>>(),
         "storeUrl": format!("/business/store/{}", m.slug),
         "products": m.products.iter().map(|p| json!({
             "id": p.id, "name": p.name, "description": p.description,
@@ -6860,6 +7073,7 @@ fn api_business_signup(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
         delivery_radius_mi: 0.0,
         delivery: false,
         pickup: false,
+        locations: Vec::new(),
     };
     map.insert(id.clone(), m);
     if !merchants_save(&map) {
@@ -6891,6 +7105,87 @@ fn api_business_admin_load(body: &Value) -> (&'static str, &'static str, Vec<u8>
         Some(m) => bjson("200 OK", json!({ "ok": true, "merchant": merchant_admin_json(m) })),
         None => berr("401 Unauthorized", "invalid merchant id or admin token"),
     }
+}
+
+/// Parse + sanitize a merchant-supplied `locations` array. Each row is
+/// sanitized (control bytes / angle brackets stripped), coordinates validated,
+/// radius clamped. A cannabis merchant's location state is FORCED to its fixed
+/// compliance state (a cannabis chain is licensed only in its one recorded
+/// state). Fully-empty rows are dropped; ids are assigned/deduped; the list is
+/// capped at `MAX_LOCATIONS`.
+fn parse_locations(body: &Value, cannabis: bool, compliance_state: &str) -> Vec<Location> {
+    let mut out: Vec<Location> = Vec::new();
+    let arr = match body.get("locations").and_then(|v| v.as_array()) {
+        Some(a) => a,
+        None => return out,
+    };
+    for lv in arr {
+        if out.len() >= MAX_LOCATIONS {
+            break;
+        }
+        let gs = |k: &str| lv.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let label = field1(gs("label"), 60);
+        let address = field1(gs("address"), 200);
+        let city = field1(gs("city"), 80);
+        let state = if cannabis {
+            compliance_state.to_ascii_uppercase()
+        } else {
+            field1(gs("state"), 2).to_ascii_uppercase()
+        };
+        let (lat, lng) = {
+            let la = lv.get("lat").and_then(|v| v.as_f64());
+            let lo = lv.get("lng").and_then(|v| v.as_f64());
+            match (la, lo) {
+                (Some(a), Some(o)) if valid_latlng(a, o) => (Some(a), Some(o)),
+                _ => (None, None),
+            }
+        };
+        let delivery = lv.get("delivery").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pickup = lv.get("pickup").and_then(|v| v.as_bool()).unwrap_or(false);
+        let delivery_radius_mi = lv
+            .get("deliveryRadiusMi")
+            .and_then(|v| v.as_f64())
+            .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 12_000.0)
+            .unwrap_or(0.0);
+        let hours = field1(gs("hours"), 120);
+        // Drop a fully-empty row (nothing to list).
+        if label.is_empty()
+            && address.is_empty()
+            && city.is_empty()
+            && lat.is_none()
+            && delivery_radius_mi == 0.0
+            && !delivery
+            && !pickup
+            && hours.is_empty()
+        {
+            continue;
+        }
+        // Stable, merchant-unique id: keep a provided alnum id, else generate.
+        let mut id: String = gs("id").chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
+        if id.is_empty() || out.iter().any(|l| l.id == id) {
+            loop {
+                let cand: String = random_token().chars().take(10).collect();
+                if !out.iter().any(|l| l.id == cand) {
+                    id = cand;
+                    break;
+                }
+            }
+        }
+        out.push(Location {
+            id,
+            label,
+            address,
+            city,
+            state,
+            lat,
+            lng,
+            delivery_radius_mi,
+            delivery,
+            pickup,
+            hours,
+        });
+    }
+    out
 }
 
 /// Authed save of a merchant's profile + products. All content is server-side
@@ -6988,6 +7283,16 @@ fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>
         }
     }
 
+    // Multi-location (additive). A new client sends a `locations` array; an old
+    // client omits the key entirely (then we keep the legacy single-location
+    // behaviour and leave any stored `locations` untouched).
+    let has_locations = body.get("locations").is_some();
+    let parsed_locations = if has_locations {
+        parse_locations(body, cannabis, &state)
+    } else {
+        Vec::new()
+    };
+
     if let Some(m) = map.get_mut(&id) {
         // Changing the declared website invalidates any prior embed verification:
         // a store must re-verify on its new domain before it can appear live.
@@ -7003,13 +7308,38 @@ fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>
         m.products = products;
         m.website = website;
         m.category = category;
-        m.city = city;
-        m.store_state = store_state;
-        m.lat = lat;
-        m.lng = lng;
-        m.delivery_radius_mi = delivery_radius_mi;
-        m.delivery = delivery;
-        m.pickup = pickup;
+        if has_locations {
+            m.locations = parsed_locations;
+            // Keep the legacy single-location fields coherent with the list so
+            // legacy consumers (store page, `store_covers`, merchant-level order
+            // gate) keep working: location[0] for coords/city/state, and the OR
+            // of delivery/pickup across all locations.
+            if let Some(first) = m.locations.first().cloned() {
+                m.city = first.city;
+                m.store_state = if cannabis { String::new() } else { first.state };
+                m.lat = first.lat;
+                m.lng = first.lng;
+                m.delivery_radius_mi = first.delivery_radius_mi;
+                m.delivery = m.locations.iter().any(|l| l.delivery);
+                m.pickup = m.locations.iter().any(|l| l.pickup);
+            } else {
+                m.city = String::new();
+                m.store_state = String::new();
+                m.lat = None;
+                m.lng = None;
+                m.delivery_radius_mi = 0.0;
+                m.delivery = false;
+                m.pickup = false;
+            }
+        } else {
+            m.city = city;
+            m.store_state = store_state;
+            m.lat = lat;
+            m.lng = lng;
+            m.delivery_radius_mi = delivery_radius_mi;
+            m.delivery = delivery;
+            m.pickup = pickup;
+        }
     }
     if !merchants_save(&map) {
         return berr("503 Service Unavailable", "could not persist changes");
@@ -7342,14 +7672,30 @@ fn api_market_stores(query: &str) -> (&'static str, &'static str, Vec<u8>) {
     };
 
     let map = merchants_load();
-    let mut stores: Vec<Value> = map
-        .values()
-        .filter(|m| store_matches(m, &category, &state, &crypto, coord))
-        .map(market_store_json)
-        .collect();
-    // Deterministic order (by slug) so the listing is stable across requests.
+    // ONE row per published LOCATION. A merchant passes the merchant-level gate
+    // (published + category + crypto + cannabis base posture); each of its
+    // locations then passes the per-location gate (cannabis legal-state +
+    // coverage) independently.
+    let mut stores: Vec<Value> = Vec::new();
+    for m in map.values() {
+        if !store_matches_merchant(m, &category, &crypto) {
+            continue;
+        }
+        let locs = merchant_locations(m);
+        let multi = locs.len() > 1;
+        for loc in &locs {
+            if location_matches(m, loc, &state, coord) {
+                stores.push(market_store_json_loc(m, loc, multi));
+            }
+        }
+    }
+    // Deterministic order (by slug, then locationId) so the listing is stable.
     stores.sort_by(|a, b| {
-        a["slug"].as_str().unwrap_or("").cmp(b["slug"].as_str().unwrap_or(""))
+        let sa = a["slug"].as_str().unwrap_or("");
+        let sb = b["slug"].as_str().unwrap_or("");
+        sa.cmp(sb).then_with(|| {
+            a["locationId"].as_str().unwrap_or("").cmp(b["locationId"].as_str().unwrap_or(""))
+        })
     });
     bjson("200 OK", json!({ "stores": stores }))
 }
@@ -7395,6 +7741,36 @@ fn api_market_stores(query: &str) -> (&'static str, &'static str, Vec<u8>) {
 const ORDERS_PATH: &str = "/var/lib/blockle-biz/orders.json";
 /// Hard cap on a single line item's quantity (anti-overflow / abuse).
 const MAX_ORDER_QTY: u64 = 10_000;
+/// Global cap on persisted orders so a flood (even against a known slug) cannot
+/// grow orders.json without bound. At the cap, placement fails closed (503).
+const MAX_ORDERS: usize = 50_000;
+/// Per-source-IP order-placement rate limit (sliding window).
+const ORDER_RATE_WINDOW_SECS: u64 = 60;
+const ORDER_RATE_MAX: u64 = 15;
+
+/// Per-source-IP-hash sliding-window counters for order placement. Keyed by the
+/// same non-reversible salted hash used for telemetry, so no raw IP is held.
+static ORDER_RATE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+
+/// Sliding-window per-IP-hash rate limit for order placement. True when within
+/// budget. Mirrors `telemetry_rate_ok`.
+fn order_rate_ok(ip_hash: &str) -> bool {
+    let now = now_unix();
+    let map = ORDER_RATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if guard.len() > 10_000 {
+        guard.retain(|_, (start, _)| now.saturating_sub(*start) < ORDER_RATE_WINDOW_SECS);
+    }
+    let entry = guard.entry(ip_hash.to_string()).or_insert((now, 0));
+    if now.saturating_sub(entry.0) >= ORDER_RATE_WINDOW_SECS {
+        *entry = (now, 0);
+    }
+    if entry.1 >= ORDER_RATE_MAX {
+        return false;
+    }
+    entry.1 += 1;
+    true
+}
 
 /// One line of an order. `usd_each` is the merchant's STORED price at placement
 /// (server-resolved); any client-sent price is discarded.
@@ -7441,6 +7817,12 @@ struct Order {
     /// Internal merchant id (used for merchant-auth scoping); never public.
     #[serde(default)]
     merchant_id: String,
+    /// Which store LOCATION this order is for (so a merchant can tell its
+    /// branches apart in the queue). `location_label` is a display copy.
+    #[serde(default)]
+    location_id: String,
+    #[serde(default)]
+    location_label: String,
     items: Vec<OrderItem>,
     subtotal_usd: f64,
     /// Symbol the customer pays (from `wallet_assets()`).
@@ -7579,6 +7961,22 @@ fn order_place_check(m: &Merchant, asset: &str, fulfilment: &str) -> Result<(), 
     Ok(())
 }
 
+/// Per-LOCATION order gate: the chosen location must offer the fulfilment, and
+/// for a cannabis merchant the location's state must be a legal adult-use state
+/// (per-location licensure gate). FAIL-CLOSED.
+fn order_location_check(loc: &Location, fulfilment: &str, cannabis: bool) -> Result<(), String> {
+    if fulfilment == "delivery" && !loc.delivery {
+        return Err("this location does not offer delivery".into());
+    }
+    if fulfilment == "pickup" && !loc.pickup {
+        return Err("this location does not offer pickup".into());
+    }
+    if cannabis && !legal_state(&loc.state) {
+        return Err("this location is not in a legal cannabis state".into());
+    }
+    Ok(())
+}
+
 /// Resolve order line items against the merchant's STORED catalog. The USD price
 /// of each line is the merchant's stored product price — any client-sent price is
 /// ignored (SERVER-RESOLVED). Returns the resolved items + subtotal, or an error
@@ -7637,6 +8035,8 @@ fn order_public_json(o: &Order, include_private: bool) -> Value {
         "ok": true,
         "id": o.id,
         "merchantSlug": o.merchant_slug,
+        "locationId": o.location_id,
+        "locationLabel": o.location_label,
         "status": o.status,
         "fulfilment": o.fulfilment,
         "asset": o.asset,
@@ -7703,7 +8103,15 @@ fn sanitize_order_id(raw: &str) -> String {
 /// POST /api/market/order — place an order. Validates the store is PUBLISHED,
 /// resolves the crypto amount SERVER-SIDE from stored USD at placement, records
 /// the order, and returns the order id + pay instruction. Moves no funds.
-fn api_market_order_place(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+fn api_market_order_place(
+    body: &Value,
+    peer_ip: Option<std::net::IpAddr>,
+) -> (&'static str, &'static str, Vec<u8>) {
+    // Per-IP rate limit — a known slug cannot be used to flood orders.json.
+    if !order_rate_ok(&source_ip_hash(peer_ip)) {
+        return berr("429 Too Many Requests", "too many orders — please slow down and try again");
+    }
+
     let gv = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
     let slug = field1(gv("slug"), 80);
     if slug.is_empty() {
@@ -7725,6 +8133,25 @@ fn api_market_order_place(body: &Value) -> (&'static str, &'static str, Vec<u8>)
         None => return berr("404 Not Found", "no such store"),
     };
     if let Err(e) = order_place_check(m, def.sym, &fulfilment) {
+        return berr("400 Bad Request", &e);
+    }
+
+    // Resolve which LOCATION this order is for. A requested `locationId` must
+    // belong to a location of this store; with exactly one location (the common
+    // case, incl. migrated single-location records) it defaults to that one.
+    let locs = merchant_locations(m);
+    let req_loc = field1(gv("locationId"), 24);
+    let loc = if !req_loc.is_empty() {
+        match locs.iter().find(|l| l.id == req_loc) {
+            Some(l) => l.clone(),
+            None => return berr("400 Bad Request", "unknown location for this store"),
+        }
+    } else if locs.len() == 1 {
+        locs[0].clone()
+    } else {
+        return berr("400 Bad Request", "this store has multiple locations — choose one");
+    };
+    if let Err(e) = order_location_check(&loc, &fulfilment, m.cannabis) {
         return berr("400 Bad Request", &e);
     }
 
@@ -7796,6 +8223,8 @@ fn api_market_order_place(body: &Value) -> (&'static str, &'static str, Vec<u8>)
         id: id.clone(),
         merchant_slug: m.slug.clone(),
         merchant_id: m.id.clone(),
+        location_id: loc.id.clone(),
+        location_label: loc.label.clone(),
         items,
         subtotal_usd: subtotal,
         asset: def.sym.to_string(),
@@ -7815,6 +8244,10 @@ fn api_market_order_place(body: &Value) -> (&'static str, &'static str, Vec<u8>)
     {
         let _g = orders_lock().lock().unwrap();
         let mut orders = orders_load();
+        // Global capacity guard: never let the store grow without bound.
+        if orders.len() >= MAX_ORDERS {
+            return berr("503 Service Unavailable", "order store is at capacity — please try again later");
+        }
         orders.insert(id.clone(), order);
         if !orders_save(&orders) {
             return berr("503 Service Unavailable", "could not persist order");
@@ -7947,12 +8380,14 @@ fn api_business_order_driver_location(id: &str, body: &Value) -> (&'static str, 
     bjson("200 OK", json!({ "ok": true, "updatedAt": now }))
 }
 
-/// GET /api/business/orders?merchantId=&token= — the merchant's order queue.
-/// Token-gated (constant-time). Newest first. Each entry is the merchant view
-/// (private dropoff + driver token), never the customer token.
-fn api_business_orders(query: &str) -> (&'static str, &'static str, Vec<u8>) {
-    let mid = query_get(query, "merchantId").map(url_decode).unwrap_or_default();
-    let token = query_get(query, "token").map(url_decode).unwrap_or_default();
+/// POST /api/business/orders {merchantId, token} — the merchant's order queue.
+/// Token-gated (constant-time). The admin token is taken from the POST BODY, not
+/// a GET query string, so it is never written to access logs. Newest first. Each
+/// entry is the merchant view (private dropoff + driver token), never the
+/// customer token.
+fn api_business_orders(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let mid = body.get("merchantId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let merchants = merchants_load();
     let authed = merchants
         .get(&mid)
@@ -8204,12 +8639,43 @@ fn render_store_html(m: &Merchant, quote: &Value) -> String {
         String::new()
     };
 
+    // Locations block — shown when the merchant runs more than one location.
+    let locs = merchant_locations(m);
+    let locations_block = if locs.len() > 1 {
+        let mut rows = String::new();
+        for loc in &locs {
+            let label = if loc.label.trim().is_empty() { String::from("Location") } else { esc_html(&loc.label) };
+            let mut meta: Vec<String> = Vec::new();
+            if !loc.address.trim().is_empty() { meta.push(esc_html(&loc.address)); }
+            let cityst = match (loc.city.trim().is_empty(), loc.state.trim().is_empty()) {
+                (false, false) => format!("{}, {}", esc_html(&loc.city), esc_html(&loc.state)),
+                (false, true) => esc_html(&loc.city),
+                (true, false) => esc_html(&loc.state),
+                _ => String::new(),
+            };
+            if !cityst.is_empty() { meta.push(cityst); }
+            let mut fulfil: Vec<&str> = Vec::new();
+            if loc.delivery { fulfil.push("Delivery"); }
+            if loc.pickup { fulfil.push("Pickup"); }
+            if !fulfil.is_empty() { meta.push(fulfil.join(" · ")); }
+            if !loc.hours.trim().is_empty() { meta.push(esc_html(&loc.hours)); }
+            rows.push_str(&format!(
+                "<div class=\"biz-panel\" style=\"padding:.8rem 1rem\"><b>{label}</b><div class=\"sub\" style=\"font-size:.82rem;margin-top:.2rem\">{}</div></div>",
+                meta.join(" — ")
+            ));
+        }
+        format!("<h3 style=\"margin:1.2rem 0 .4rem\">Locations</h3><div class=\"biz-grid\">{rows}</div>")
+    } else {
+        String::new()
+    };
+
     format!(
         r#"{css}
 <div class="biz-hdr"><h1 style="margin:0">{name}</h1><span class="mode">{mode_label}</span></div>
 {about}
 {cannabis_note}
 <div class="biz-row" style="margin:-.4rem 0 .6rem">{chips}</div>
+{locations_block}
 <p class="sub" style="margin-top:.2rem">Prices are shown in USD and converted to a live crypto amount at checkout — the amount you pay is resolved by the server, never asserted by your browser. You sign and send the payment yourself; Blockle never holds your funds.</p>
 <div class="biz-grid">{cards}</div>
 
@@ -8563,6 +9029,26 @@ const ADMIN_JS: &str = r#"
       '<div class="biz-field" style="grid-column:1/-1"><label>Image URL <span class="hint">(http/https, optional)</span></label><input class="biz-input p-img" maxlength="2048" placeholder="https://…" value="'+esc(p.image)+'"></div>'+
       '</div><div><button class="btn sm p-del" type="button" aria-label="Remove product">Remove</button></div></div>';
   }
+  // One editable location row. `can` = cannabis (state is locked to compliance state).
+  function locRow(l, can, compState){
+    l=l||{label:'',address:'',city:'',state:'',lat:null,lng:null,deliveryRadiusMi:0,delivery:false,pickup:false,hours:''};
+    var st = can ? (compState||'') : (l.state||'');
+    return '<div class="biz-editrow biz-locrow"><div class="fields">'+
+      '<input type="hidden" class="l-id" value="'+esc(l.id||'')+'">'+
+      '<div class="biz-field"><label>Label <span class="hint">(e.g. Downtown)</span></label><input class="biz-input l-label" maxlength="60" value="'+esc(l.label||'')+'"></div>'+
+      '<div class="biz-field"><label>City</label><input class="biz-input l-city" maxlength="80" value="'+esc(l.city||'')+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><label>Address <span class="hint">(shown on your listing)</span></label><input class="biz-input l-address" maxlength="200" value="'+esc(l.address||'')+'"></div>'+
+      '<div class="biz-field"><label>State</label><input class="biz-input l-state" maxlength="2" placeholder="MN" value="'+esc(st)+'"'+(can?' disabled':'')+'></div>'+
+      '<div class="biz-field"><label>Coverage radius (mi)</label><input class="biz-input l-radius" type="number" min="0" step="1" placeholder="0" value="'+esc(l.deliveryRadiusMi||0)+'"></div>'+
+      '<div class="biz-field"><label>Latitude</label><input class="biz-input l-lat" type="number" step="any" placeholder="44.98" value="'+esc(l.lat==null?'':l.lat)+'"></div>'+
+      '<div class="biz-field"><label>Longitude</label><input class="biz-input l-lng" type="number" step="any" placeholder="-93.26" value="'+esc(l.lng==null?'':l.lng)+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><label>Hours <span class="hint">(optional)</span></label><input class="biz-input l-hours" maxlength="120" value="'+esc(l.hours||'')+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><div class="biz-row">'+
+        '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" class="l-delivery"'+(l.delivery?' checked':'')+'> Delivery</label>'+
+        '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" class="l-pickup"'+(l.pickup?' checked':'')+'> Pickup</label>'+
+      '</div></div>'+
+      '</div><div><button class="btn sm l-del" type="button" aria-label="Remove location">Remove</button></div></div>';
+  }
   function renderApp(){
     var can=!!M.cannabis;
     var accepted=M.accept||[];
@@ -8588,21 +9074,10 @@ const ADMIN_JS: &str = r#"
           : '<select class="biz-sel" id="f-cat">'+catOptions(M.category)+'</select>')+'</div>'+
       '<div class="biz-field"><label>Website <span class="hint">(http/https — where you paste a Promote embed to verify)</span></label>'+
         '<input class="biz-input" id="f-website" maxlength="2048" placeholder="http://yourstore.example" value="'+esc(M.website||'')+'"></div>'+
-      '<div class="biz-row">'+
-        '<div class="biz-field" style="flex:2 1 220px"><label>City</label><input class="biz-input" id="f-city" maxlength="80" value="'+esc(M.city||'')+'"></div>'+
-        '<div class="biz-field" style="flex:1 1 90px"><label>State</label><input class="biz-input" id="f-state" maxlength="2" placeholder="'+(can?esc(M.state||''):'MN')+'" value="'+esc(can?(M.state||''):(M.storeState||''))+'"'+(can?' disabled':'')+'></div>'+
-      '</div>'+
-      '<div class="biz-field"><label>Service area <span class="hint">(for local discovery — optional)</span></label>'+
-        '<div class="biz-row">'+
-          '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" id="f-delivery"'+(M.delivery?' checked':'')+'> Delivery</label>'+
-          '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" id="f-pickup"'+(M.pickup?' checked':'')+'> Pickup</label>'+
-        '</div></div>'+
-      '<div class="biz-row">'+
-        '<div class="biz-field" style="flex:1 1 120px"><label>Latitude</label><input class="biz-input" id="f-lat" type="number" step="any" placeholder="44.98" value="'+esc(M.lat==null?'':M.lat)+'"></div>'+
-        '<div class="biz-field" style="flex:1 1 120px"><label>Longitude</label><input class="biz-input" id="f-lng" type="number" step="any" placeholder="-93.26" value="'+esc(M.lng==null?'':M.lng)+'"></div>'+
-        '<div class="biz-field" style="flex:1 1 120px"><label>Coverage radius (mi)</label><input class="biz-input" id="f-radius" type="number" min="0" step="1" placeholder="0" value="'+esc(M.deliveryRadiusMi||0)+'"></div>'+
-      '</div>'+
-      '<p class="hint" style="margin:0">Enter your coordinates to be matched by customers browsing nearby (we do not look up your address for you).</p>'+
+      '<h3 style="margin:.6rem 0 0">Locations</h3>'+
+      '<p class="hint" style="margin:0 0 .4rem">Add each storefront or service area. The in-wallet marketplace shows one listing per location, matched by coordinates + coverage radius. We do not look up your address for you — enter your coordinates.'+(can?(' Cannabis locations are all in your licensed state ('+esc(M.state||'')+').'):'')+'</p>'+
+      '<div id="loc-list"></div>'+
+      '<div class="biz-row"><button class="btn" id="add-loc" type="button">+ Add location</button></div>'+
       '</form>'+
       '<h2>Products</h2><div class="biz-prodlist" id="prodlist"></div>'+
       '<div class="biz-row"><button class="btn" id="add-prod" type="button">+ Add product</button></div>'+
@@ -8641,6 +9116,21 @@ const ADMIN_JS: &str = r#"
     if(!(M.products||[]).length){ var d=document.createElement('div'); d.innerHTML=prodRow(null); list.appendChild(d.firstChild); }
     el('add-prod').addEventListener('click',function(){ var d=document.createElement('div'); d.innerHTML=prodRow(null); list.appendChild(d.firstChild); });
     list.addEventListener('click',function(e){ if(e.target&&e.target.classList.contains('p-del')){ var row=e.target.closest('.biz-editrow'); if(row) row.remove(); } });
+
+    // Locations list (multi-location). The admin JSON always includes at least
+    // one location (the stored list, or a single derived default).
+    var locBox=el('loc-list');
+    function addLoc(l){ var d=document.createElement('div'); d.innerHTML=locRow(l,can,M.state); locBox.appendChild(d.firstChild); }
+    (M.locations&&M.locations.length?M.locations:[null]).forEach(function(l){ addLoc(l); });
+    el('add-loc').addEventListener('click',function(){ addLoc(null); });
+    locBox.addEventListener('click',function(e){
+      if(e.target&&e.target.classList.contains('l-del')){
+        var row=e.target.closest('.biz-locrow'); if(!row) return;
+        if(locBox.querySelectorAll('.biz-locrow').length>1){ row.remove(); }
+        else { alert('A store needs at least one location.'); }
+      }
+    });
+
     el('save').addEventListener('click',doSave);
     renderPromote();
     renderGoLive();
@@ -8824,7 +9314,25 @@ const ADMIN_JS: &str = r#"
         usd:parseFloat(row.querySelector('.p-usd').value)
       });
     });
-    function numOrNull(id){ var e=el(id); if(!e||e.value.trim()==='') return null; var n=parseFloat(e.value); return isFinite(n)?n:null; }
+    function numv(e){ if(!e||e.value.trim()==='') return null; var n=parseFloat(e.value); return isFinite(n)?n:null; }
+    // Collect each location row.
+    var locations=[];
+    document.querySelectorAll('#loc-list .biz-locrow').forEach(function(row){
+      var stEl=row.querySelector('.l-state');
+      locations.push({
+        id:(row.querySelector('.l-id')?row.querySelector('.l-id').value:''),
+        label:row.querySelector('.l-label').value.trim(),
+        address:row.querySelector('.l-address').value.trim(),
+        city:row.querySelector('.l-city').value.trim(),
+        state:(stEl&&!stEl.disabled)?stEl.value.trim():'',
+        lat:numv(row.querySelector('.l-lat')),
+        lng:numv(row.querySelector('.l-lng')),
+        deliveryRadiusMi:(numv(row.querySelector('.l-radius'))||0),
+        delivery:!!row.querySelector('.l-delivery').checked,
+        pickup:!!row.querySelector('.l-pickup').checked,
+        hours:row.querySelector('.l-hours').value.trim()
+      });
+    });
     var payload={
       merchantId:CRED.merchantId, token:CRED.token,
       name:el('f-name').value, description:el('f-desc').value,
@@ -8833,12 +9341,8 @@ const ADMIN_JS: &str = r#"
       // marketplace listing fields
       website:(el('f-website')?el('f-website').value.trim():''),
       category:(el('f-cat')&&el('f-cat').value)?el('f-cat').value:'general',
-      city:(el('f-city')?el('f-city').value.trim():''),
-      storeState:(el('f-state')&&!el('f-state').disabled)?el('f-state').value.trim():'',
-      lat:numOrNull('f-lat'), lng:numOrNull('f-lng'),
-      deliveryRadiusMi:(numOrNull('f-radius')||0),
-      delivery:!!(el('f-delivery')&&el('f-delivery').checked),
-      pickup:!!(el('f-pickup')&&el('f-pickup').checked)
+      // multi-location (server derives the legacy single-location fields from these)
+      locations:locations
     };
     post('/api/business/admin/save',payload).then(function(res){
       if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Save failed.'; return; }
@@ -8886,6 +9390,7 @@ mod business_tests {
             delivery_radius_mi: 0.0,
             delivery: false,
             pickup: false,
+            locations: Vec::new(),
         }
     }
 
@@ -9424,6 +9929,8 @@ mod business_tests {
             id: "orderid0001".into(),
             merchant_slug: "acme".into(),
             merchant_id: "abc123".into(),
+            location_id: "default".into(),
+            location_label: String::new(),
             items: vec![OrderItem {
                 product_ref: "p1".into(),
                 name: "Widget".into(),
@@ -9673,8 +10180,233 @@ mod business_tests {
 
     #[test]
     fn business_orders_queue_requires_token() {
-        let (code, _ct, body) = api_business_orders("merchantId=abc123&token=nope");
+        // The queue now reads the token from the POST BODY (never a query string).
+        let (code, _ct, body) = api_business_orders(&json!({"merchantId":"abc123","token":"nope"}));
         assert_eq!(code, "401 Unauthorized");
         assert!(String::from_utf8_lossy(&body).contains("invalid merchant id or admin token"));
+        // An empty body (no creds) is also rejected — proving there is no query
+        // string path that could leak a token into access logs.
+        let (code2, _ct, _b) = api_business_orders(&json!({}));
+        assert_eq!(code2, "401 Unauthorized");
+    }
+
+    // ============================================================================
+    // Multi-location (directory rows, per-location coverage + cannabis gate,
+    // single-location migration, order location validation) + order hardening
+    // ============================================================================
+
+    /// A published multi-location general store: Minneapolis (25mi, both) +
+    /// Duluth (pickup only, 10mi).
+    fn mk_multi() -> Merchant {
+        let mut m = mk_published("Acme", &["BLOCK", "ETH"]);
+        m.locations = vec![
+            Location {
+                id: "mpls".into(),
+                label: "Downtown".into(),
+                address: "1 Nicollet Mall".into(),
+                city: "Minneapolis".into(),
+                state: "MN".into(),
+                lat: Some(44.9778),
+                lng: Some(-93.2650),
+                delivery_radius_mi: 25.0,
+                delivery: true,
+                pickup: true,
+                hours: "9-9".into(),
+            },
+            Location {
+                id: "duluth".into(),
+                label: "Duluth".into(),
+                address: "2 Superior St".into(),
+                city: "Duluth".into(),
+                state: "MN".into(),
+                lat: Some(46.7867),
+                lng: Some(-92.1005),
+                delivery_radius_mi: 10.0,
+                delivery: false,
+                pickup: true,
+                hours: String::new(),
+            },
+        ];
+        m
+    }
+
+    #[test]
+    fn migration_derives_single_location_from_legacy_fields() {
+        // A record with NO locations[] (legacy) yields exactly one derived
+        // location from the single-location fields.
+        let m = mk_published("Acme", &["BLOCK"]);
+        assert!(m.locations.is_empty());
+        let locs = merchant_locations(&m);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].id, "default");
+        assert_eq!(locs[0].lat, Some(44.9778));
+        assert_eq!(locs[0].state, "MN");
+        assert_eq!(locs[0].delivery_radius_mi, 25.0);
+        assert!(locs[0].delivery && locs[0].pickup);
+        // A cannabis legacy record derives the compliance state.
+        let mut weed = mk_published("Bud", &["BLOCK"]);
+        weed.cannabis = true;
+        weed.state = "MN".into();
+        weed.store_state = String::new();
+        assert_eq!(merchant_locations(&weed)[0].state, "MN");
+    }
+
+    #[test]
+    fn multi_location_directory_one_row_per_published_location() {
+        let m = mk_multi();
+        let mut stores: Vec<Value> = Vec::new();
+        assert!(store_matches_merchant(&m, "", ""));
+        let locs = merchant_locations(&m);
+        let multi = locs.len() > 1;
+        for loc in &locs {
+            if location_matches(&m, loc, "", None) {
+                stores.push(market_store_json_loc(&m, loc, multi));
+            }
+        }
+        // Two locations, two rows — each with a locationId + locationLabel.
+        assert_eq!(stores.len(), 2);
+        let ids: Vec<&str> = stores.iter().map(|s| s["locationId"].as_str().unwrap()).collect();
+        assert!(ids.contains(&"mpls") && ids.contains(&"duluth"));
+        // The row name is "<store> — <label>" when >1 location.
+        let mpls = stores.iter().find(|s| s["locationId"] == "mpls").unwrap();
+        assert_eq!(mpls["name"].as_str(), Some("Acme — Downtown"));
+        assert_eq!(mpls["locationLabel"].as_str(), Some("Downtown"));
+        // Per-location coverage/fulfilment carried from the location, not the merchant.
+        let duluth = stores.iter().find(|s| s["locationId"] == "duluth").unwrap();
+        assert_eq!(duluth["deliveryRadiusMi"].as_f64(), Some(10.0));
+        assert_eq!(duluth["delivery"].as_bool(), Some(false));
+        assert_eq!(duluth["pickup"].as_bool(), Some(true));
+        // No secrets in a per-location row.
+        for s in &stores {
+            let t = s.to_string();
+            assert!(!t.contains("sekret-token-value") && !t.contains("\"token\""));
+            assert!(!t.contains("addresses") && !t.contains("owner@example.com"));
+        }
+    }
+
+    #[test]
+    fn multi_location_coverage_is_per_location() {
+        let m = mk_multi();
+        let locs = merchant_locations(&m);
+        let mpls = locs.iter().find(|l| l.id == "mpls").unwrap();
+        let duluth = locs.iter().find(|l| l.id == "duluth").unwrap();
+        // A point ~9 mi from Minneapolis is covered by mpls, not by Duluth.
+        let pt = (44.9537, -93.0900);
+        assert!(location_matches(&m, mpls, "", Some(pt)));
+        assert!(!location_matches(&m, duluth, "", Some(pt)));
+        // Right next to Duluth: covered by Duluth only.
+        let near_duluth = (46.7867, -92.1005);
+        assert!(location_matches(&m, duluth, "", Some(near_duluth)));
+        assert!(!location_matches(&m, mpls, "", Some(near_duluth)));
+    }
+
+    #[test]
+    fn multi_location_cannabis_state_gate_is_per_location() {
+        // A published cannabis chain licensed in MN, with an MN and a (would-be)
+        // CA branch. Only the branch whose state matches the (legal) filter shows.
+        let mut weed = mk_published("Bud", &["BLOCK", "ZKAS"]);
+        weed.cannabis = true;
+        weed.state = "MN".into();
+        weed.terms_accepted_at = 123;
+        weed.locations = vec![
+            Location { id: "a".into(), label: "MN".into(), state: "MN".into(),
+                lat: Some(44.98), lng: Some(-93.26), delivery_radius_mi: 20.0,
+                delivery: true, pickup: true, ..Default::default() },
+            Location { id: "b".into(), label: "CA".into(), state: "CA".into(),
+                lat: Some(34.05), lng: Some(-118.24), delivery_radius_mi: 20.0,
+                delivery: true, pickup: true, ..Default::default() },
+        ];
+        assert!(store_matches_merchant(&weed, "", ""));
+        // No state filter -> no cannabis location is returned (fail-closed).
+        assert!(!location_matches(&weed, &weed.locations[0], "", None));
+        // state=MN returns only the MN branch.
+        assert!(location_matches(&weed, &weed.locations[0], "MN", None));
+        assert!(!location_matches(&weed, &weed.locations[1], "MN", None));
+        // state=CA returns only the CA branch (each location gated on its own state).
+        assert!(location_matches(&weed, &weed.locations[1], "CA", None));
+        assert!(!location_matches(&weed, &weed.locations[0], "CA", None));
+        // A non-legal state filter returns nothing.
+        assert!(!location_matches(&weed, &weed.locations[0], "TX", None));
+        // Base posture: no recorded terms -> merchant-level gate fails entirely.
+        let mut unlicensed = weed.clone();
+        unlicensed.terms_accepted_at = 0;
+        assert!(!store_matches_merchant(&unlicensed, "", ""));
+    }
+
+    #[test]
+    fn order_location_resolution_and_validation() {
+        // Pickup is fine at Duluth; delivery is not (Duluth is pickup-only).
+        let m = mk_multi();
+        let locs = merchant_locations(&m);
+        let duluth = locs.iter().find(|l| l.id == "duluth").unwrap();
+        assert!(order_location_check(duluth, "pickup", false).is_ok());
+        assert!(order_location_check(duluth, "delivery", false).is_err());
+        let mpls = locs.iter().find(|l| l.id == "mpls").unwrap();
+        assert!(order_location_check(mpls, "delivery", false).is_ok());
+        // Cannabis per-location state gate: a location not in a legal state is refused.
+        let bad = Location { id: "x".into(), state: "TX".into(), pickup: true, ..Default::default() };
+        assert!(order_location_check(&bad, "pickup", true).is_err());
+        let good = Location { id: "y".into(), state: "MN".into(), pickup: true, ..Default::default() };
+        assert!(order_location_check(&good, "pickup", true).is_ok());
+    }
+
+    #[test]
+    fn parse_locations_sanitizes_rejects_bad_radius_and_forces_cannabis_state() {
+        // Angle brackets stripped, out-of-range radius rejected to 0 (same
+        // fail-safe as the legacy save), in-range radius kept, cannabis state
+        // forced, empty rows dropped, ids assigned/deduped.
+        let body = json!({ "locations": [
+            { "label": "<b>Main</b>", "state": "mn", "lat": 44.98, "lng": -93.26,
+              "deliveryRadiusMi": 999999.0, "delivery": true, "pickup": false, "hours": "9-5" },
+            { "label": "", "address": "", "city": "", "deliveryRadiusMi": 0.0 }, // empty -> dropped
+            { "label": "Branch", "state": "ZZ", "deliveryRadiusMi": 15.0, "pickup": true }
+        ]});
+        // Non-cannabis: states respected (uppercased), one empty row dropped.
+        let locs = parse_locations(&body, false, "");
+        assert_eq!(locs.len(), 2);
+        assert_eq!(locs[0].label, "bMain/b");
+        assert_eq!(locs[0].state, "MN");
+        assert_eq!(locs[0].delivery_radius_mi, 0.0); // out-of-range -> rejected to 0
+        assert_eq!(locs[1].delivery_radius_mi, 15.0); // in range -> kept
+        assert!(!locs[0].id.is_empty());
+        assert_ne!(locs[0].id, locs[1].id); // unique ids
+        // Cannabis: every location state is FORCED to the compliance state.
+        let clocs = parse_locations(&body, true, "MN");
+        assert!(clocs.iter().all(|l| l.state == "MN"));
+    }
+
+    #[test]
+    fn order_rate_limit_eventually_blocks() {
+        // A unique key so the test is independent of other calls. Within budget
+        // for ORDER_RATE_MAX events, then blocked.
+        let key = format!("test-order-rate-{}", now_unix());
+        for _ in 0..ORDER_RATE_MAX {
+            assert!(order_rate_ok(&key));
+        }
+        assert!(!order_rate_ok(&key), "rate limit should block past the budget");
+    }
+
+    #[test]
+    fn order_view_carries_location_fields() {
+        let mut o = mk_order("pickup", "placed");
+        o.location_id = "duluth".into();
+        o.location_label = "Duluth".into();
+        let v = order_public_json(&o, false);
+        assert_eq!(v["locationId"].as_str(), Some("duluth"));
+        assert_eq!(v["locationLabel"].as_str(), Some("Duluth"));
+        // Merchant view also carries it (so a branch can be told apart).
+        let mv = order_merchant_json(&o);
+        assert_eq!(mv["locationId"].as_str(), Some("duluth"));
+    }
+
+    #[test]
+    fn admin_json_exposes_locations_without_secrets() {
+        let m = mk_multi();
+        let v = merchant_admin_json(&m);
+        let locs = v["locations"].as_array().unwrap();
+        assert_eq!(locs.len(), 2);
+        assert!(locs.iter().any(|l| l["id"] == "mpls" && l["label"] == "Downtown"));
+        // Still never the token.
+        assert!(!v.to_string().contains("sekret-token-value"));
     }
 }
