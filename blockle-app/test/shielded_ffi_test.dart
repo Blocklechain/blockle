@@ -89,5 +89,37 @@ void main() {
           dk: a.dk, memo: out.memo, commitment: out.note.commitment);
       expect(note?.value, 500);
     }, skip: skip);
+
+    test('buildTransfer assembles a submittable tx + recoverable change', () {
+      final ffi = ShieldedFfi.instance;
+
+      // Sender owns a 1000-unit note (its commitment is the only tree leaf).
+      final sender = ffi.keygenFromRoot(List<int>.filled(32, 3));
+      final owned = ffi.encryptNoteTo(sender.address, 1000);
+      final spend = ffi.tryDecrypt(
+          dk: sender.dk, memo: owned.memo, commitment: owned.note.commitment)!;
+      final leavesHex = spend.commitment; // one 32-byte leaf
+
+      // Recipient.
+      final recip = ffi.keygenFromRoot(List<int>.filled(32, 4));
+
+      // Pay 600, fee 100 → change 300.
+      final built = ffi.buildTransfer(
+        note: spend,
+        recipient: recip.address,
+        payValue: 600,
+        fee: 100,
+        leavesHex: leavesHex,
+      );
+      expect(built.txHex, isNotEmpty);
+      expect(built.txid, isNotEmpty);
+      expect(built.change.value, 300);
+
+      // The recipient recovers the 600 payment from the on-chain memo (pulled
+      // from the raw tx would need decoding; here we assert the pay commitment
+      // is well-formed and distinct from the change).
+      expect(built.payCommitment, isNotEmpty);
+      expect(built.payCommitment, isNot(built.change.commitment));
+    }, skip: skip);
   });
 }

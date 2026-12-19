@@ -48,6 +48,11 @@ typedef _ProveSpendC = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
 typedef _ProveSpendDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, int, Pointer<Utf8>, Pointer<Utf8>);
 
+typedef _BuildTransferC = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
+    Pointer<Utf8>, Uint64, Pointer<Utf8>, Uint64, Uint64, Pointer<Utf8>);
+typedef _BuildTransferDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
+    Pointer<Utf8>, int, Pointer<Utf8>, int, int, Pointer<Utf8>);
+
 /// A shielded keypair. `address` is the public `zblockpk…` string; `ek` is its
 /// hex; `dk` is the spend-critical decryption key the wallet MUST persist
 /// encrypted and never transmit.
@@ -97,6 +102,24 @@ class ShieldedSpendProof {
   final String proof;
 }
 
+/// A fully-assembled, ready-to-submit shielded transfer. Submit [txHex] via the
+/// node's `submitrawtransaction`; persist [change] (the sender's new note).
+class BuiltShieldedTransfer {
+  const BuiltShieldedTransfer({
+    required this.txHex,
+    required this.txid,
+    required this.payCommitment,
+    required this.change,
+  });
+  final String txHex;
+  final String txid;
+  final String payCommitment;
+
+  /// The sender's change note to persist. `change.value == 0` means the payment
+  /// consumed the whole note (no spendable change).
+  final ShieldedNote change;
+}
+
 /// Thrown when the native engine returns `{"ok":false,"error":…}`.
 class ShieldedFfiException implements Exception {
   ShieldedFfiException(this.message);
@@ -120,7 +143,9 @@ class ShieldedFfi {
         _tryDecrypt = lib.lookupFunction<_TryDecryptC, _TryDecryptDart>(
             'blockle_shielded_try_decrypt'),
         _proveSpend = lib.lookupFunction<_ProveSpendC, _ProveSpendDart>(
-            'blockle_shielded_prove_spend');
+            'blockle_shielded_prove_spend'),
+        _buildTransfer = lib.lookupFunction<_BuildTransferC, _BuildTransferDart>(
+            'blockle_shielded_build_transfer');
 
   final _FreeDart _free;
   final _KeygenDart _keygen;
@@ -129,6 +154,7 @@ class ShieldedFfi {
   final _EncryptDart _encrypt;
   final _TryDecryptDart _tryDecrypt;
   final _ProveSpendDart _proveSpend;
+  final _BuildTransferDart _buildTransfer;
 
   // ---- lifecycle ----------------------------------------------------------
 
@@ -310,6 +336,45 @@ class ShieldedFfi {
       malloc.free(ccm);
       malloc.free(clv);
       malloc.free(csh);
+    }
+  }
+
+  /// Assemble a complete hidden-amount shielded transfer: spend [note] into a
+  /// [payValue] payment to [recipient] (a `zblockpk…` address) plus change back
+  /// to the sender, paying public [fee]. [leavesHex] is the current note tree
+  /// (concatenated 32-byte commitments). Returns the raw tx to submit and the
+  /// change note to persist. Throws [ShieldedFfiException] if the note can't
+  /// cover amount+fee or isn't in the tree.
+  ///
+  /// NOTE: STARK proving is CPU-heavy — call on a background isolate.
+  BuiltShieldedTransfer buildTransfer({
+    required ShieldedNote note,
+    required String recipient,
+    required int payValue,
+    required int fee,
+    required String leavesHex,
+  }) {
+    final cnf = note.nullifier.toNativeUtf8();
+    final cbl = note.blinding.toNativeUtf8();
+    final ccm = note.commitment.toNativeUtf8();
+    final crc = recipient.toNativeUtf8();
+    final clv = leavesHex.toNativeUtf8();
+    try {
+      final m = _consume(_buildTransfer(
+          cnf, cbl, ccm, note.value, crc, payValue, fee, clv));
+      final change = m['change'] as Map<String, dynamic>;
+      return BuiltShieldedTransfer(
+        txHex: m['txHex'] as String,
+        txid: m['txid'] as String,
+        payCommitment: m['payCommitment'] as String,
+        change: _noteFrom(change),
+      );
+    } finally {
+      malloc.free(cnf);
+      malloc.free(cbl);
+      malloc.free(ccm);
+      malloc.free(crc);
+      malloc.free(clv);
     }
   }
 }

@@ -41,6 +41,10 @@ pub enum ShieldedError {
     NoteNotFound,
     /// STARK spend proving failed (carries the prover's message).
     Prove(String),
+    /// The note's value does not cover the payment amount plus the fee.
+    Insufficient,
+    /// The assembled transaction could not be serialized.
+    Encode,
 }
 
 impl core::fmt::Display for ShieldedError {
@@ -53,6 +57,8 @@ impl core::fmt::Display for ShieldedError {
             ShieldedError::Tree => f.write_str("could not build the note tree"),
             ShieldedError::NoteNotFound => f.write_str("note not found in the current tree (unconfirmed or stale feed)"),
             ShieldedError::Prove(e) => write!(f, "spend proving failed: {e}"),
+            ShieldedError::Insufficient => f.write_str("note value does not cover amount + fee"),
+            ShieldedError::Encode => f.write_str("could not serialize the transaction"),
         }
     }
 }
@@ -252,6 +258,119 @@ pub fn prove_note_spend(
     Ok(SpendProof { anchor: tree.root(), nullifier: note.nullifier, value: note.value, proof })
 }
 
+/// Create a fresh, randomly-keyed note of `value` base units (byte-identical to
+/// the node's `new_note`). The SENDER keeps this for a change note; the caller
+/// persists its secrets. Uses the OS RNG.
+fn new_note(value: u64) -> NoteSecret {
+    let nullifier = [zk::random_felt(), zk::random_felt()];
+    let blinding = zk::random_felt();
+    let commitment = zk::commitment(nullifier, value, blinding);
+    note_secret(nullifier, blinding, commitment, value)
+}
+
+/// Convert a stored [`NoteSecret`] into the prover's [`zk::NoteOpening`]
+/// (byte-identical to the node's `note_opening`).
+fn opening(note: &NoteSecret) -> Result<zk::NoteOpening, ShieldedError> {
+    Ok(zk::NoteOpening {
+        nullifier: zk::bytes_to_felts(&note.nullifier).map_err(|_| ShieldedError::BadLength)?,
+        value: note.value,
+        blinding: BaseElement::new(u128::from_le_bytes(note.blinding)),
+    })
+}
+
+/// A fully-assembled, ready-to-submit shielded transfer.
+#[derive(Debug, Clone)]
+pub struct BuiltTransfer {
+    /// The raw transaction: `hex(bincode(tx))`. Submit it verbatim via
+    /// `submitrawtransaction [tx_hex]` or `/api/submit {"raw": tx_hex}`.
+    pub tx_hex: String,
+    /// The transaction id.
+    pub txid: [u8; 32],
+    /// The sender's change note — persist its secrets; it is spendable later.
+    /// `value == 0` when the payment consumed the whole note (no real change).
+    pub change_note: NoteSecret,
+    /// The payment note's commitment (the recipient scans the on-chain memo).
+    pub pay_commitment: [u8; 32],
+}
+
+/// Assemble a complete **hidden-amount** shielded transfer that spends `spend`
+/// into a payment note (encrypted to `recipient_ek`, worth `pay_value`) and a
+/// change note back to the sender, paying a public `fee`. `leaves` is the
+/// current note-commitment tree (from a synced feed). Returns the raw tx plus
+/// the change note to persist.
+///
+/// This does the ENTIRE consensus-critical assembly natively — including the
+/// sighash over the exact `Transaction` layout and the STARK `prove_transfer` —
+/// so the result is byte-identical to the node's `zsend` and the Dart side only
+/// has to submit `tx_hex` and store `change_note`. Value conservation
+/// (`spend = pay + change + fee`) is enforced by the proof.
+///
+/// NOTE: proving is CPU-heavy — run it off the UI thread/isolate.
+pub fn build_transfer(
+    spend: &NoteSecret,
+    recipient_ek: &[u8],
+    pay_value: u64,
+    fee: u64,
+    leaves: &[[u8; 32]],
+) -> Result<BuiltTransfer, ShieldedError> {
+    let change_value = spend
+        .value
+        .checked_sub(pay_value)
+        .and_then(|v| v.checked_sub(fee))
+        .ok_or(ShieldedError::Insufficient)?;
+
+    let tree = zk::NoteTree::from_leaves(leaves).map_err(|_| ShieldedError::Tree)?;
+    let index = leaves
+        .iter()
+        .position(|l| *l == spend.commitment)
+        .ok_or(ShieldedError::NoteNotFound)?;
+    let branch = tree.branch(index).map_err(|_| ShieldedError::Tree)?;
+
+    // Payment note (encrypted to the recipient) + change note (sender keeps).
+    let (memo, pay_note) = encrypt_note_to(recipient_ek, pay_value)?;
+    let change_note = new_note(change_value);
+
+    let old = opening(spend)?;
+    let pay = opening(&pay_note)?;
+    let change = opening(&change_note)?;
+
+    let mut tx = blockle_core::Transaction {
+        version: 1,
+        inputs: vec![],
+        outputs: vec![],
+        coinbase_data: vec![],
+        shielded: Some(blockle_core::ShieldedBundle {
+            spends: vec![],
+            outputs: vec![],
+            transfers: vec![blockle_core::ShieldedTransfer {
+                anchor: tree.root(),
+                nullifier: spend.nullifier,
+                commitment1: pay_note.commitment,
+                commitment2: change_note.commitment,
+                fee,
+                memo,
+                proof: vec![],
+            }],
+        }),
+        contract: None,
+    };
+    // The sighash is taken over the tx with an EMPTY proof (the proof binds the
+    // sighash via its transcript instead), exactly as the node does.
+    let sighash = zk::bytes_to_felts_reduced(&tx.sighash());
+    let proof = zk::prove_transfer(&old, &pay, &change, fee, branch, index, sighash)
+        .map_err(|e| ShieldedError::Prove(e.to_string()))?;
+    tx.shielded.as_mut().unwrap().transfers[0].proof = proof;
+
+    let txid = tx.txid();
+    let raw = bincode::serialize(&tx).map_err(|_| ShieldedError::Encode)?;
+    Ok(BuiltTransfer {
+        tx_hex: hex::encode(raw),
+        txid,
+        change_note,
+        pay_commitment: pay_note.commitment,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +384,62 @@ mod tests {
         assert_eq!(decode_address("btc1qxyz"), Err(ShieldedError::BadAddress));
         // right prefix, wrong length
         assert_eq!(decode_address("zblockpkdeadbeef"), Err(ShieldedError::BadLength));
+    }
+
+    #[test]
+    fn build_transfer_is_consensus_valid_and_recipient_recovers_payment() {
+        // Sender owns a 1000-unit note (its commitment is the only tree leaf).
+        let (sender_ek, _sender_dk) = keygen_from_root(b"sender seed").unwrap();
+        let (sender_memo, spend) = encrypt_note_to(&sender_ek, 1000).unwrap();
+        let _ = sender_memo; // the sender already holds `spend`
+        let leaves = vec![spend.commitment];
+
+        // Recipient's shielded key.
+        let (recip_ek, recip_dk) = keygen_from_root(b"recipient seed").unwrap();
+
+        // Pay 600, fee 100 → change 300.
+        let built = build_transfer(&spend, &recip_ek, 600, 100, &leaves).unwrap();
+        assert_eq!(built.change_note.value, 300);
+        assert!(!built.tx_hex.is_empty());
+
+        // Decode the raw tx exactly as a node would, and pull out the transfer.
+        let raw = hex::decode(&built.tx_hex).unwrap();
+        let tx: blockle_core::Transaction = bincode::deserialize(&raw).unwrap();
+        let t = &tx.shielded.as_ref().unwrap().transfers[0];
+
+        // The STARK proof verifies against the public inputs — i.e. consensus
+        // would accept it. The sighash is recomputed from the decoded tx (the
+        // proof is excluded from the sighash), so this is the node's exact check.
+        let sighash = zk::bytes_to_felts_reduced(&tx.sighash());
+        let ok = zk::verify_transfer(
+            &t.proof,
+            zk::bytes_to_felts(&t.anchor).unwrap(),
+            zk::bytes_to_felts(&t.nullifier).unwrap(),
+            zk::bytes_to_felts(&t.commitment1).unwrap(),
+            zk::bytes_to_felts(&t.commitment2).unwrap(),
+            t.fee,
+            sighash,
+        );
+        assert!(ok, "mobile-built transfer must verify under consensus rules");
+
+        // The recipient scans the on-chain memo and recovers the 600 payment.
+        let got = try_decrypt_memo(&recip_dk, &t.memo, &t.commitment1)
+            .expect("recipient recovers the payment note");
+        assert_eq!(got.value, 600);
+        assert_eq!(got.commitment, built.pay_commitment);
+
+        // Tamper check: a one-bit flip in the sighash must fail verification.
+        let mut bad = tx.sighash();
+        bad[0] ^= 1;
+        assert!(!zk::verify_transfer(
+            &t.proof,
+            zk::bytes_to_felts(&t.anchor).unwrap(),
+            zk::bytes_to_felts(&t.nullifier).unwrap(),
+            zk::bytes_to_felts(&t.commitment1).unwrap(),
+            zk::bytes_to_felts(&t.commitment2).unwrap(),
+            t.fee,
+            zk::bytes_to_felts_reduced(&bad),
+        ));
     }
 
     #[test]
