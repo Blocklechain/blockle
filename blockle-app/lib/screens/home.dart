@@ -15,6 +15,7 @@ import 'settings.dart';
 import 'wallet/wallet_screen.dart';
 import 'blockshot_screen.dart';
 import 'for_business_screen.dart';
+import 'shielded_block_screen.dart';
 import 'alien_chat_screen.dart';
 
 /// A single navigation destination, the one source of truth for both the
@@ -57,6 +58,7 @@ class HomeScreen extends StatelessWidget {
     LiquidityScreen(), // 8  (Blockle Liquidity — swap BLOCK vs the treasury pools)
     SwapCrossChainScreen(), // 9  (Cross-chain swap — relayer, any coin across chains)
     ForBusinessScreen(), // 10 (For Business — merchant org team-admin)
+    ShieldedBlockScreen(), // 11 (Shielded BLOCK — private ML-KEM+STARK transfers)
   ];
 
   static const _dests = <_Dest>[
@@ -82,6 +84,8 @@ class HomeScreen extends StatelessWidget {
         'Trade any coin across chains'),
     _Dest(Icons.storefront_outlined, Icons.storefront, 'For Business',
         'Your business team, invites and roles'),
+    _Dest(Icons.shield_outlined, Icons.shield, 'Shielded',
+        'Private, post-quantum BLOCK transfers'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
@@ -94,7 +98,7 @@ class HomeScreen extends StatelessWidget {
   /// was 7 or 8 had to move with them; getting that wrong is how a menu entry
   /// silently opens the wrong page, or an out-of-range index crashes the app.
   static const _groups = <_Group>[
-    _Group('Your money', [0, 5, 8, 9]),
+    _Group('Your money', [0, 5, 8, 9, 11]),
     _Group('Trade & build', [2, 6, 7]),
     _Group('Explore', [3, 1]),
     _Group('Business', [10]),

@@ -1,0 +1,330 @@
+// shielded_block_screen.dart — the shielded-BLOCK ("z" / zblockpk…) surface.
+//
+// Shielded BLOCK is on-device, non-custodial, post-quantum (ML-KEM-768 + STARK)
+// private value transfer. This screen shows:
+//   • the receiving address (derived from the wallet seed — recoverable);
+//   • the shielded balance (scanned from the node's /shielded/sync feed);
+//   • send, which is GATED to Developer mode until the on-device devnet
+//     roundtrip has validated it against a live node (never ship fund-moving
+//     shielded crypto unverified).
+//
+// All crypto runs through MultichainController.shieldedBlockService() →
+// ShieldedBlockService → the native engine; this screen is a thin client.
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+
+import '../state/dev_settings.dart';
+import '../state/multichain_controller.dart';
+import '../ui/components.dart';
+import '../ui/tokens.dart';
+
+String _fmtBlock(int baseUnits) {
+  final whole = baseUnits ~/ 100000000;
+  final frac = baseUnits % 100000000;
+  if (frac == 0) return '$whole';
+  final s = frac.toString().padLeft(8, '0').replaceFirst(RegExp(r'0+$'), '');
+  return '$whole.$s';
+}
+
+class ShieldedBlockScreen extends StatefulWidget {
+  const ShieldedBlockScreen({super.key});
+  @override
+  State<ShieldedBlockScreen> createState() => _ShieldedBlockScreenState();
+}
+
+class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
+  bool _loading = true;
+  String? _error;
+  String? _address;
+  int? _balance;
+  int _noteCount = 0;
+
+  MultichainController get _ctl => context.read<MultichainController>();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final addr = _ctl.shieldedBlockAddress();
+    if (addr == null) {
+      setState(() {
+        _loading = false;
+        _address = null;
+        _error = 'Shielded BLOCK is unavailable on this wallet '
+            '(unlock a seed-phrase wallet; single-key imports can’t derive it).';
+      });
+      return;
+    }
+    _address = addr;
+    // Scan the feed for balance. The feed is empty until the node ships the
+    // /shielded/sync endpoint, and unreachable offline — both are soft states,
+    // not errors: the address above is still valid for receiving.
+    try {
+      final svc = _ctl.shieldedBlockService();
+      final feed = await svc!.fetchFeed();
+      final bal = await svc.scan(feed);
+      if (!mounted) return;
+      setState(() {
+        _balance = bal.total;
+        _noteCount = bal.notes.length;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _balance = null; // feed not reachable yet
+        _loading = false;
+      });
+    }
+  }
+
+  void _copy() {
+    if (_address == null) return;
+    Clipboard.setData(ClipboardData(text: _address!));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Shielded address copied')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final devMode = context.watch<DevSettings>().devMode;
+    return BkScaffold(
+      title: 'Shielded BLOCK',
+      subtitle: 'Private, post-quantum value transfer',
+      onRefresh: _load,
+      child: _loading
+          ? const Padding(
+              padding: EdgeInsets.only(top: 48),
+              child: Center(child: CircularProgressIndicator()))
+          : _address == null
+              ? BkEmptyState(
+                  iconName: 'shield',
+                  headline: 'Shielded BLOCK unavailable',
+                  body: _error ?? '')
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _balanceCard(),
+                    BkSpace.gapLg,
+                    _receiveCard(),
+                    BkSpace.gapLg,
+                    _sendSection(devMode),
+                  ],
+                ),
+    );
+  }
+
+  Widget _balanceCard() {
+    final b = _balance;
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Shielded balance', style: TextStyle(fontSize: 13)),
+          BkSpace.gapXs,
+          Text(
+            b == null ? '—' : '${_fmtBlock(b)} BLOCK',
+            style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w700),
+          ),
+          BkSpace.gapXs,
+          Text(
+            b == null
+                ? 'Balance feed not reachable yet (the node’s shielded sync '
+                    'endpoint may not be live). Your address below still works.'
+                : '$_noteCount shielded note${_noteCount == 1 ? '' : 's'}',
+            style: const TextStyle(fontSize: 12, color: Colors.grey),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _receiveCard() {
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const BkSectionHeader(title: 'Receive'),
+          const Text(
+            'Share this shielded address to receive private BLOCK. It is derived '
+            'from your seed phrase, so it is recoverable on any device.',
+            style: TextStyle(fontSize: 13),
+          ),
+          BkSpace.gapMd,
+          SelectableText(
+            _address!,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          ),
+          BkSpace.gapMd,
+          BkButton.secondary(
+            label: 'Copy address',
+            iconName: 'copy',
+            onPressed: _copy,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sendSection(bool devMode) {
+    if (!devMode) {
+      return const BkNotice(
+        tone: BkTone.info,
+        iconName: 'shield',
+        message:
+            'Shielded send is being validated on testnet before it opens for '
+            'real funds. Enable Developer mode to try it on a test network.',
+      );
+    }
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const BkSectionHeader(title: 'Send (testnet)'),
+          const BkNotice(
+            tone: BkTone.warn,
+            iconName: 'flask',
+            message:
+                'Developer/testnet send. Shielded send stays gated for real '
+                'funds until the on-device roundtrip is validated against a live '
+                'node.',
+          ),
+          BkSpace.gapMd,
+          BkButton.primary(
+            label: 'New shielded send',
+            iconName: 'send',
+            onPressed: () => _openSendSheet(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openSendSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _SendSheet(controller: _ctl, onSent: _load),
+    );
+  }
+}
+
+/// A minimal shielded-send form (Developer/testnet only). Proving runs on the
+/// main isolate for now — acceptable for a dev-gated path; the on-device perf
+/// pass (isolate offload) is part of the pre-mainnet work.
+class _SendSheet extends StatefulWidget {
+  const _SendSheet({required this.controller, required this.onSent});
+  final MultichainController controller;
+  final VoidCallback onSent;
+  @override
+  State<_SendSheet> createState() => _SendSheetState();
+}
+
+class _SendSheetState extends State<_SendSheet> {
+  final _to = TextEditingController();
+  final _amount = TextEditingController();
+  final _fee = TextEditingController(text: '0.001');
+  bool _busy = false;
+  String? _error;
+  String? _txid;
+
+  int? _toBaseUnits(String s) {
+    final v = double.tryParse(s.trim());
+    if (v == null || v < 0) return null;
+    return (v * 100000000).round();
+  }
+
+  Future<void> _submit() async {
+    final to = _to.text.trim();
+    final amount = _toBaseUnits(_amount.text);
+    final fee = _toBaseUnits(_fee.text);
+    if (!to.startsWith('zblockpk') || amount == null || fee == null) {
+      setState(() => _error = 'Enter a zblockpk… address and valid amounts.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final svc = widget.controller.shieldedBlockService();
+      if (svc == null) throw Exception('shielded BLOCK unavailable');
+      final built =
+          await svc.send(recipient: to, amount: amount, fee: fee);
+      if (!mounted) return;
+      setState(() {
+        _txid = built.txid;
+        _busy = false;
+      });
+      widget.onSent();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+        _busy = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 16,
+        right: 16,
+        top: 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const BkSectionHeader(title: 'Shielded send (testnet)'),
+          if (_txid != null) ...[
+            BkNotice(
+                tone: BkTone.good,
+                iconName: 'check',
+                message: 'Submitted. txid: $_txid'),
+            BkSpace.gapMd,
+            BkButton.primary(
+                label: 'Done', onPressed: () => Navigator.pop(context)),
+          ] else ...[
+            BkField(
+                label: 'To (zblockpk… address)',
+                controller: _to,
+                mono: true),
+            BkSpace.gapMd,
+            BkField(
+                label: 'Amount (BLOCK)',
+                controller: _amount,
+                keyboardType: TextInputType.number),
+            BkSpace.gapMd,
+            BkField(
+                label: 'Fee (BLOCK)',
+                controller: _fee,
+                keyboardType: TextInputType.number),
+            if (_error != null) ...[
+              BkSpace.gapMd,
+              BkNotice(tone: BkTone.bad, iconName: 'warn', message: _error!),
+            ],
+            BkSpace.gapLg,
+            BkButton.primary(
+              label: _busy ? 'Proving…' : 'Send privately',
+              loading: _busy,
+              onPressed: _busy ? null : _submit,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
