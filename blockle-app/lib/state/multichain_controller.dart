@@ -38,6 +38,7 @@ import '../multichain/venues.dart' show VenueRegistry;
 import '../services/agent_service.dart';
 import '../services/block_signer_bridge.dart';
 import '../services/moonpay.dart';
+import '../services/tenon.dart';
 import '../services/transports.dart';
 import '../state/app_state.dart';
 
@@ -234,6 +235,34 @@ class MultichainController extends ChangeNotifier {
   /// bearer as "not signed in", which is the right answer at that point.
   String? get moonpayBearer => _agent?.acctToken;
 
+  // --- Tenon (Webot) Pay + Bridge --------------------------------------------
+  // The live /config snapshot for Tenon. FAIL-CLOSED: null (and every parse)
+  // leaves `const TenonConfig()` → disabled, so no Tenon surface shows until the
+  // server returns enabled:true with real credentials behind the proxy. See
+  // services/tenon.dart for the full rationale and the server contract.
+  TenonConfig? _tenonRemote;
+
+  /// The effective Tenon config. The live /config snapshot once hydrated,
+  /// otherwise the disabled fallback (nothing shown).
+  TenonConfig get tenonConfig => _tenonRemote ?? const TenonConfig();
+
+  /// The accounts bearer for the AUTHED Tenon proxies (pay/bridge) — the same
+  /// session token as MoonPay. Null when no account is linked.
+  String? get tenonBearer => _agent?.acctToken;
+
+  /// Load the live Tenon /config in the background. Fail-closed: any failure
+  /// leaves Tenon disabled. Notifies on success so gated entries appear/hide
+  /// once the real flags arrive.
+  Future<void> hydrateTenonFromServer() async {
+    try {
+      final cfg = await TenonConfig.fromServer();
+      _tenonRemote = cfg;
+      notifyListeners();
+    } catch (_) {
+      // keep disabled
+    }
+  }
+
   /// Load the live MoonPay /config (pk_live_ key + commerce key + feature flags)
   /// and cache it as the source of truth. Fire-and-forget at startup; failures
   /// leave the sandbox fallback in place. Notifies listeners on success so any
@@ -317,6 +346,9 @@ class MultichainController extends ChangeNotifier {
     // in the background — the single highest-leverage change so buy/sell/swap/
     // commerce point at production instead of the sandbox default.
     hydrateMoonpayFromServer();
+    // Pull the live Tenon /config too (disabled until the partnership lands;
+    // flipping enabled:true server-side turns Pay + Bridge on with no app ship).
+    hydrateTenonFromServer();
   }
 
   void _buildRegistryAndAccounts() {
@@ -700,6 +732,12 @@ class MultichainController extends ChangeNotifier {
       return null;
     }
   }
+
+  /// The wallet's shielded-BLOCK (`zblockpk…`) receiving address, or null if
+  /// unavailable (locked, a single-key import with no HD seed, or the native
+  /// engine didn't ship on this platform). Deterministic from the mnemonic, so
+  /// shielded BLOCK is recoverable from the seed phrase alone (non-custodial).
+  String? shieldedBlockAddress() => accounts.shieldedBlockAddress();
 
   /// Speed up ZKas sync for the CURRENT wallet by scanning only from the earliest
   /// date it could hold shielded funds. The date is mapped conservatively (biased
