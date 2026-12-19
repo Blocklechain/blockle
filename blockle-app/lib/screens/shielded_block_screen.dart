@@ -98,6 +98,7 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
     return BkScaffold(
       title: 'Shielded BLOCK',
       subtitle: 'Private, post-quantum value transfer',
+      scrollable: true,
       onRefresh: _load,
       child: _loading
           ? const Padding(
