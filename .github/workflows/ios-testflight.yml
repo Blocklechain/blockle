@@ -74,6 +74,21 @@ jobs:
           test -d ZkasMobile.xcframework/ios-arm64 || { echo "::error::xcframework missing after unzip"; exit 1; }
           echo "ZkasMobile.xcframework ready"
 
+      # Native shielded-BLOCK engine (blockle-shielded-ffi: ML-KEM-768 + STARK).
+      # Unlike zkas (external repo → prebuilt release asset), this crate is IN
+      # THIS REPO, so CI builds the dynamic xcframework directly from source. Its
+      # podspec (ios/shielded_ffi) vendors BlockleShielded.xcframework, so it
+      # must exist before pod install (which runs inside `flutter build ios`).
+      - name: Build shielded-BLOCK native engine (xcframework)
+        working-directory: blockle-app/ios/shielded_ffi
+        run: |
+          set -eo pipefail
+          export PATH="$PATH:$HOME/.cargo/bin"
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          ./build-shielded-xcframework.sh
+          test -d BlockleShielded.xcframework/ios-arm64 || { echo "::error::shielded xcframework missing after build"; exit 1; }
+          echo "BlockleShielded.xcframework ready"
+
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'

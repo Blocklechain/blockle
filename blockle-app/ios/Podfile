@@ -35,6 +35,8 @@ target 'Runner' do
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   # Native ZKas shielded engine (Orchard/Halo2) — on-device, non-custodial.
   pod 'zkas_mobile_ffi', :path => 'zkas_mobile_ffi'
+  # Native shielded-BLOCK engine (ML-KEM-768 + STARK) — on-device, non-custodial.
+  pod 'blockle_shielded_ffi', :path => 'shielded_ffi'
   target 'RunnerTests' do
     inherit! :search_paths
   end
