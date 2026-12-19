@@ -260,11 +260,13 @@ class _SendScreenState extends State<SendScreen> {
       _amtError = null;
       _cancelled = false;
     });
-    if (!_isShieldedAddr) {
+    final toShielded = _isShieldedAddr;
+    final toPublic = !toShielded && to.startsWith('block1');
+    if (!toShielded && !toPublic) {
       BkHaptics.failure();
       setState(() => _toError =
-          'Private sends need a shielded address — it starts with "zblockpk…" '
-          'and is longer than a normal address.');
+          'Enter a shielded address ("zblockpk…") for a fully private send, or a '
+          '"block1…" address to withdraw from the shielded pool.');
       return;
     }
     if (amt == null || amt <= 0) {
@@ -295,9 +297,13 @@ class _SendScreenState extends State<SendScreen> {
         'symbol': 'BLOCK',
         'decimals': 8,
       },
-      title: 'Review private send',
-      previewHeader: 'Send BLOCK privately',
-      resolvedAddress: '${to.substring(0, _zaddrPrefix.length + 10)}…',
+      title: toPublic ? 'Review withdrawal' : 'Review private send',
+      previewHeader: toPublic
+          ? 'Withdraw BLOCK to a public address'
+          : 'Send BLOCK privately',
+      resolvedAddress: toPublic
+          ? shortSendAddr(to)
+          : '${to.substring(0, _zaddrPrefix.length + 10)}…',
     );
     if (!mounted) return;
     if (!approved) {
@@ -315,6 +321,23 @@ class _SendScreenState extends State<SendScreen> {
       if (svc == null) {
         throw Exception('shielded BLOCK is unavailable — unlock a seed-phrase '
             'wallet (single-key imports can’t derive it)');
+      }
+      if (toPublic) {
+        // UNSHIELD (z→t): withdraw to a public address from the shielded balance.
+        final txid = await svc.unshieldTo(
+          recipient: to,
+          amount: int.parse(amountBase),
+          fee: feeBase,
+        );
+        if (!mounted) return;
+        await app.addPending(txid, 'Withdraw from shielded');
+        BkHaptics.success();
+        setState(() {
+          _busy = false;
+          _ok = txid;
+          _shieldPending = false;
+        });
+        return;
       }
       final res = await svc.sendPrivate(
         recipient: to,
@@ -478,12 +501,16 @@ class _SendScreenState extends State<SendScreen> {
         ),
         if (_shielded && _to.text.trim().isNotEmpty && !_isShieldedAddr) ...[
           BkSpace.gapSm,
-          const BkNotice(
+          BkNotice(
             tone: BkTone.warn,
             icon: Icons.error_outline_rounded,
-            message:
-                'That is not a valid shielded address. A shielded address starts '
-                'with "zblockpk" and carries a 1184-byte ML-KEM-768 key.',
+            message: _to.text.trim().startsWith('block1')
+                ? 'This is a public (block1…) address, so this WITHDRAWS from the '
+                    'shielded pool: the amount and this destination become public '
+                    'on-chain (only the link to your other shielded funds stays '
+                    'hidden). For a fully private send, use a "zblockpk…" address.'
+                : 'That is not a valid address. A shielded address starts with '
+                    '"zblockpk"; a public address starts with "block1".',
           ),
         ],
         if (!_shielded && _to.text.trim().length > 20) ...[

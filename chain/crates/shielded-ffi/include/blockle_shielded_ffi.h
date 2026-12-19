@@ -70,6 +70,15 @@ char *blockle_shielded_build_transfer(const char *nullifier_hex,
                                       uint64_t fee,
                                       const char *leaves_hex);
 
+char *blockle_shielded_build_unshield(const char *nullifier_hex,
+                                      const char *blinding_hex,
+                                      const char *commitment_hex,
+                                      uint64_t value,
+                                      const char *recipient,
+                                      uint64_t amount,
+                                      uint64_t fee,
+                                      const char *leaves_hex);
+
 #ifdef __cplusplus
 }
 #endif

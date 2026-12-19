@@ -371,6 +371,97 @@ pub fn build_transfer(
     })
 }
 
+/// A fully-assembled unshield (z→t) transaction.
+#[derive(Debug, Clone)]
+pub struct BuiltUnshield {
+    /// The raw transaction: `hex(bincode(tx))`. Submit via `/api/submit`.
+    pub tx_hex: String,
+    /// The transaction id.
+    pub txid: [u8; 32],
+    /// The remainder kept as a PRIVATE change note — persist its secrets; it is
+    /// spendable later. `value == 0` when the whole note left the pool.
+    pub change_note: NoteSecret,
+}
+
+/// Assemble a complete **unshield** (z→t): spend `spend` and pay `amount` base
+/// units to the transparent `recipient` (`block1…`) address, keeping any
+/// remainder as a private change note, paying a public `fee`. `leaves` is the
+/// current note-commitment tree (from a synced feed).
+///
+/// Unlike a z→z transfer this LEAVES the shielded pool, so the spent note's
+/// value and the transparent output are PUBLIC on-chain — only the link to the
+/// sender's other notes stays hidden (nullifier + STARK proof). No transparent
+/// input and no ML-DSA signature: the STARK `prove_spend` is the sole
+/// authorization. Byte-identical to the node's `unshield`.
+///
+/// NOTE: proving is CPU-heavy — run it off the UI thread/isolate.
+pub fn build_unshield(
+    spend: &NoteSecret,
+    recipient: &str,
+    amount: u64,
+    fee: u64,
+    leaves: &[[u8; 32]],
+) -> Result<BuiltUnshield, ShieldedError> {
+    let change_value = spend
+        .value
+        .checked_sub(amount)
+        .and_then(|v| v.checked_sub(fee))
+        .ok_or(ShieldedError::Insufficient)?;
+    let to = blockle_core::keys::decode_address(recipient).map_err(|_| ShieldedError::BadAddress)?;
+
+    let tree = zk::NoteTree::from_leaves(leaves).map_err(|_| ShieldedError::Tree)?;
+    let index = leaves
+        .iter()
+        .position(|l| *l == spend.commitment)
+        .ok_or(ShieldedError::NoteNotFound)?;
+    let branch = tree.branch(index).map_err(|_| ShieldedError::Tree)?;
+
+    // Any remainder stays private as a fresh self change note.
+    let change_note = new_note(change_value);
+    let mut z_outputs = vec![];
+    if change_value > 0 {
+        z_outputs.push(blockle_core::ShieldedOutput {
+            commitment: change_note.commitment,
+            value: change_value,
+        });
+    }
+
+    let mut tx = blockle_core::Transaction {
+        version: 1,
+        inputs: vec![],
+        outputs: vec![blockle_core::TxOutput { recipient: to, amount }],
+        coinbase_data: vec![],
+        shielded: Some(blockle_core::ShieldedBundle {
+            spends: vec![blockle_core::ShieldedSpend {
+                anchor: tree.root(),
+                nullifier: spend.nullifier,
+                value: spend.value,
+                proof: vec![],
+            }],
+            outputs: z_outputs,
+            transfers: vec![],
+        }),
+        contract: None,
+    };
+    // The sighash is taken with an EMPTY proof (the proof binds it via its
+    // transcript), exactly as the node does.
+    let sighash = zk::bytes_to_felts_reduced(&tx.sighash());
+    let nullifier = zk::bytes_to_felts(&spend.nullifier).map_err(|_| ShieldedError::BadLength)?;
+    let value = BaseElement::new(spend.value as u128);
+    let blinding = BaseElement::new(u128::from_le_bytes(spend.blinding));
+    let proof = zk::prove_spend(nullifier, value, blinding, branch, index, sighash)
+        .map_err(|e| ShieldedError::Prove(e.to_string()))?;
+    tx.shielded.as_mut().unwrap().spends[0].proof = proof;
+
+    let txid = tx.txid();
+    let raw = bincode::serialize(&tx).map_err(|_| ShieldedError::Encode)?;
+    Ok(BuiltUnshield {
+        tx_hex: hex::encode(raw),
+        txid,
+        change_note,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +529,57 @@ mod tests {
             zk::bytes_to_felts(&t.commitment1).unwrap(),
             zk::bytes_to_felts(&t.commitment2).unwrap(),
             t.fee,
+            zk::bytes_to_felts_reduced(&bad),
+        ));
+    }
+
+    #[test]
+    fn build_unshield_is_consensus_valid_and_conserves_value() {
+        // Own a 1000-unit note (its commitment is the only tree leaf).
+        let (ek, _dk) = keygen_from_root(b"unshield seed").unwrap();
+        let (_memo, note) = encrypt_note_to(&ek, 1000).unwrap();
+        let leaves = vec![note.commitment];
+
+        // Withdraw 600 to a transparent block1… address, fee 100 → 300 stays shielded.
+        let to = blockle_core::keys::encode_address(&[7u8; 32]);
+        let built = build_unshield(&note, &to, 600, 100, &leaves).unwrap();
+        assert_eq!(built.change_note.value, 300);
+
+        let raw = hex::decode(&built.tx_hex).unwrap();
+        let tx: blockle_core::Transaction = bincode::deserialize(&raw).unwrap();
+        let b = tx.shielded.as_ref().unwrap();
+        let s = &b.spends[0];
+
+        // Transparent output pays 600; the private change output is 300.
+        assert_eq!(tx.outputs.len(), 1);
+        assert_eq!(tx.outputs[0].amount, 600);
+        assert_eq!(b.outputs.len(), 1);
+        assert_eq!(b.outputs[0].value, 300);
+        // Value conservation: spend.value == t_out + z_out + fee.
+        assert_eq!(s.value, 600 + 300 + 100);
+
+        // The STARK spend proof verifies under consensus public inputs — the
+        // node's exact check (sighash recomputed from the decoded tx).
+        let sighash = zk::bytes_to_felts_reduced(&tx.sighash());
+        assert!(
+            zk::verify_spend(
+                &s.proof,
+                zk::bytes_to_felts(&s.anchor).unwrap(),
+                zk::bytes_to_felts(&s.nullifier).unwrap(),
+                BaseElement::new(s.value as u128),
+                sighash,
+            ),
+            "mobile-built unshield must verify under consensus rules"
+        );
+
+        // Tamper: a one-bit flip in the sighash must fail verification.
+        let mut bad = tx.sighash();
+        bad[0] ^= 1;
+        assert!(!zk::verify_spend(
+            &s.proof,
+            zk::bytes_to_felts(&s.anchor).unwrap(),
+            zk::bytes_to_felts(&s.nullifier).unwrap(),
+            BaseElement::new(s.value as u128),
             zk::bytes_to_felts_reduced(&bad),
         ));
     }

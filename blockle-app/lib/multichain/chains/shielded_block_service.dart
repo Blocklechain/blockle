@@ -272,6 +272,44 @@ class ShieldedBlockService {
     return built.txid;
   }
 
+  /// UNSHIELD (z→t): withdraw [amount] base units from the shielded balance to a
+  /// transparent [recipient] (`block1…`), paying [fee]. Returns the node's txid.
+  ///
+  /// Needs a single CONFIRMED shielded note that covers amount+fee (the protocol
+  /// spends one note; remainder returns as a private change note). Unlike a
+  /// private send there is no auto-shield — you must already hold a shielded
+  /// balance. This LEAVES the pool, so the spent note's value and the
+  /// destination are public on-chain; only the link to your other notes stays
+  /// hidden.
+  Future<String> unshieldTo({
+    required String recipient,
+    required int amount,
+    required int fee,
+    ShieldedSyncFeed? feed,
+  }) async {
+    final f = feed ?? await fetchFeed();
+    final bal = await scan(f);
+    final need = amount + fee;
+    final usable = bal.notes.where((n) => n.value >= need).toList()
+      ..sort((a, b) => a.value.compareTo(b.value));
+    if (usable.isEmpty) {
+      throw ShieldedSendException(
+          'no single shielded note covers $amount + $fee fee — you need a '
+          'confirmed shielded balance to withdraw (shield some BLOCK first)');
+    }
+    final note = usable.first;
+    final built = _ffi.buildUnshield(
+      note: note,
+      recipient: recipient,
+      amount: amount,
+      fee: fee,
+      leavesHex: f.leavesHex,
+    );
+    await submitRaw(built.txHex); // submit first; persist only on acceptance
+    await _markSpent(note.nullifier);
+    return built.txid;
+  }
+
   // ---- queued-send persistence (survives restarts; secure storage) ---------
 
   /// The private send currently waiting on its shield to confirm, or null.

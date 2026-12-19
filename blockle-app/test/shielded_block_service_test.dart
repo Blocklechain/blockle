@@ -167,5 +167,43 @@ void main() {
       // Queue cleared → a further resume is a no-op.
       expect(await svc.resumePending(feed: feed), isNull);
     }, skip: skip);
+
+    test('unshield (z→t) withdraws a shielded note to a public block1 address',
+        () async {
+      final ffi = ShieldedFfi.instance;
+      final me = ffi.keygenFromRoot(List<int>.filled(32, 21));
+
+      // One confirmed note to us worth 1000.
+      final mine = ffi.encryptNoteTo(me.address, 1000);
+      final feed = ShieldedSyncFeed(
+        height: 5,
+        anchor: 'cc',
+        leaves: [mine.note.commitment],
+        notes: [(commitment: mine.note.commitment, memo: mine.memo)],
+      );
+
+      final submitted = <String>[];
+      final svc = ShieldedBlockService(
+        keys: me,
+        store: MemoryNoteStore(),
+        fetchFeed: () async => feed,
+        submitRaw: (raw) async {
+          submitted.add(raw);
+          return 'node-txid';
+        },
+      );
+
+      // Withdraw 600 (+100 fee) to a real, valid transparent block1 address.
+      const to =
+          'block1y76d75ku575wkj7yek8746xj45gmd6p9s6gqwck6uuda58jaz8esw5scq0';
+      final txid =
+          await svc.unshieldTo(recipient: to, amount: 600, fee: 100, feed: feed);
+      expect(submitted.length, 1);
+      expect(txid, isNotEmpty);
+
+      // The spent note drops from the shielded balance.
+      final after = await svc.scan(feed);
+      expect(after.total, 0);
+    }, skip: skip);
   });
 }

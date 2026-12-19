@@ -120,6 +120,22 @@ class BuiltShieldedTransfer {
   final ShieldedNote change;
 }
 
+/// A fully-assembled, ready-to-submit UNSHIELD (z→t). Submit [txHex] via the
+/// node's `submitrawtransaction`; persist [change] (the private remainder).
+class BuiltShieldedUnshield {
+  const BuiltShieldedUnshield({
+    required this.txHex,
+    required this.txid,
+    required this.change,
+  });
+  final String txHex;
+  final String txid;
+
+  /// The private remainder kept as a new note. `change.value == 0` means the
+  /// whole note left the pool.
+  final ShieldedNote change;
+}
+
 /// Thrown when the native engine returns `{"ok":false,"error":…}`.
 class ShieldedFfiException implements Exception {
   ShieldedFfiException(this.message);
@@ -145,7 +161,9 @@ class ShieldedFfi {
         _proveSpend = lib.lookupFunction<_ProveSpendC, _ProveSpendDart>(
             'blockle_shielded_prove_spend'),
         _buildTransfer = lib.lookupFunction<_BuildTransferC, _BuildTransferDart>(
-            'blockle_shielded_build_transfer');
+            'blockle_shielded_build_transfer'),
+        _buildUnshield = lib.lookupFunction<_BuildTransferC, _BuildTransferDart>(
+            'blockle_shielded_build_unshield');
 
   final _FreeDart _free;
   final _KeygenDart _keygen;
@@ -155,6 +173,9 @@ class ShieldedFfi {
   final _TryDecryptDart _tryDecrypt;
   final _ProveSpendDart _proveSpend;
   final _BuildTransferDart _buildTransfer;
+  // Unshield (z→t) shares build_transfer's C signature (3 hex ptrs, u64, ptr,
+  // u64, u64, ptr), so it reuses the same Dart typedef.
+  final _BuildTransferDart _buildUnshield;
 
   // ---- lifecycle ----------------------------------------------------------
 
@@ -368,6 +389,40 @@ class ShieldedFfi {
         txid: m['txid'] as String,
         payCommitment: m['payCommitment'] as String,
         change: _noteFrom(change),
+      );
+    } finally {
+      malloc.free(cnf);
+      malloc.free(cbl);
+      malloc.free(ccm);
+      malloc.free(crc);
+      malloc.free(clv);
+    }
+  }
+
+  /// Build an UNSHIELD (z→t): spend [note] into [amount] base units to the
+  /// transparent [recipient] (`block1…`), keeping any remainder private, paying
+  /// [fee]. Submit [txHex]; persist the returned change note.
+  ///
+  /// NOTE: STARK proving is CPU-heavy — call on a background isolate.
+  BuiltShieldedUnshield buildUnshield({
+    required ShieldedNote note,
+    required String recipient,
+    required int amount,
+    required int fee,
+    required String leavesHex,
+  }) {
+    final cnf = note.nullifier.toNativeUtf8();
+    final cbl = note.blinding.toNativeUtf8();
+    final ccm = note.commitment.toNativeUtf8();
+    final crc = recipient.toNativeUtf8();
+    final clv = leavesHex.toNativeUtf8();
+    try {
+      final m = _consume(
+          _buildUnshield(cnf, cbl, ccm, note.value, crc, amount, fee, clv));
+      return BuiltShieldedUnshield(
+        txHex: m['txHex'] as String,
+        txid: m['txid'] as String,
+        change: _noteFrom(m['change'] as Map<String, dynamic>),
       );
     } finally {
       malloc.free(cnf);
