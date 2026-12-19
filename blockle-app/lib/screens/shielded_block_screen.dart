@@ -14,7 +14,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
-import '../state/dev_settings.dart';
 import '../state/multichain_controller.dart';
 import '../ui/components.dart';
 import '../ui/tokens.dart';
@@ -96,7 +95,6 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final devMode = context.watch<DevSettings>().devMode;
     return BkScaffold(
       title: 'Shielded BLOCK',
       subtitle: 'Private, post-quantum value transfer',
@@ -117,7 +115,7 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
                     BkSpace.gapLg,
                     _receiveCard(),
                     BkSpace.gapLg,
-                    _sendSection(devMode),
+                    _sendSection(),
                   ],
                 ),
     );
@@ -175,28 +173,19 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
     );
   }
 
-  Widget _sendSection(bool devMode) {
-    if (!devMode) {
-      return const BkNotice(
-        tone: BkTone.info,
-        iconName: 'shield',
-        message:
-            'Shielded send is being validated on testnet before it opens for '
-            'real funds. Enable Developer mode to try it on a test network.',
-      );
-    }
+  Widget _sendSection() {
     return BkCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const BkSectionHeader(title: 'Send (testnet)'),
+          const BkSectionHeader(title: 'Send'),
           const BkNotice(
             tone: BkTone.warn,
-            iconName: 'flask',
+            iconName: 'shield',
             message:
-                'Developer/testnet send. Shielded send stays gated for real '
-                'funds until the on-device roundtrip is validated against a live '
-                'node.',
+                'Shielded transfers are private and irreversible. This send path '
+                'is newly live — send a small amount first to confirm it arrives. '
+                'Your balance appears once the node’s shielded feed is live.',
           ),
           BkSpace.gapMd,
           BkButton.primary(
