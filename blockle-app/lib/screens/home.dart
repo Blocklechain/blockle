@@ -14,6 +14,7 @@ import 'browser_tab.dart';
 import 'settings.dart';
 import 'wallet/wallet_screen.dart';
 import 'blockshot_screen.dart';
+import 'for_business_screen.dart';
 import 'alien_chat_screen.dart';
 
 /// A single navigation destination, the one source of truth for both the
@@ -55,6 +56,7 @@ class HomeScreen extends StatelessWidget {
     AlienChatScreen(), // 7  (Blockle Alien chat — on-device/hosted AI)
     LiquidityScreen(), // 8  (Blockle Liquidity — swap BLOCK vs the treasury pools)
     SwapCrossChainScreen(), // 9  (Cross-chain swap — relayer, any coin across chains)
+    ForBusinessScreen(), // 10 (For Business — merchant org team-admin)
   ];
 
   static const _dests = <_Dest>[
@@ -78,6 +80,8 @@ class HomeScreen extends StatelessWidget {
         'Swap BLOCK against the treasury pools'),
     _Dest(Icons.swap_horiz_outlined, Icons.swap_horiz, 'Swap',
         'Trade any coin across chains'),
+    _Dest(Icons.storefront_outlined, Icons.storefront, 'For Business',
+        'Your business team, invites and roles'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
@@ -93,6 +97,7 @@ class HomeScreen extends StatelessWidget {
     _Group('Your money', [0, 5, 8, 9]),
     _Group('Trade & build', [2, 6, 7]),
     _Group('Explore', [3, 1]),
+    _Group('Business', [10]),
     _Group('This app', [4]),
   ];
 
