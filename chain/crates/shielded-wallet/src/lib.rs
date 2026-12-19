@@ -83,6 +83,25 @@ pub fn keygen() -> Result<(Vec<u8>, Vec<u8>), ShieldedError> {
     Ok((ek.into_bytes().to_vec(), dk.into_bytes().to_vec()))
 }
 
+/// Deterministically derive the shielded keypair from the wallet's root seed.
+///
+/// This is what a NON-CUSTODIAL wallet uses: the same mnemonic always produces
+/// the same `zblockpk…` address and the same spend-critical `dk`, so shielded
+/// funds survive a device loss — they are recoverable from the seed phrase
+/// alone, exactly like every transparent chain. (The plain [`keygen`] above is
+/// random and is kept only for ephemeral/testing use.)
+///
+/// FIPS 203 ML-KEM.KeyGen takes two independent 32-byte seeds `(d, z)`; we
+/// derive each from `root` with a distinct personalization tag via the same
+/// domain-separated blake2b the note secrets use, so the derivation is pinned
+/// and cannot collide with any other key material derived from the seed.
+pub fn keygen_from_root(root: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ShieldedError> {
+    let d = blockle_core::hash::blake2b_256_personal(b"BlklShKd", root);
+    let z = blockle_core::hash::blake2b_256_personal(b"BlklShKz", root);
+    let (ek, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+    Ok((ek.into_bytes().to_vec(), dk.into_bytes().to_vec()))
+}
+
 /// Encode an ML-KEM encapsulation key as a `zblockpk…` shielded address.
 pub fn encode_address(ek: &[u8]) -> String {
     format!("{ZADDR_PREFIX}{}", hex::encode(ek))
@@ -246,6 +265,24 @@ mod tests {
         assert_eq!(decode_address("btc1qxyz"), Err(ShieldedError::BadAddress));
         // right prefix, wrong length
         assert_eq!(decode_address("zblockpkdeadbeef"), Err(ShieldedError::BadLength));
+    }
+
+    #[test]
+    fn keygen_from_root_is_deterministic_and_recoverable() {
+        let root = b"wallet root seed material 0123456789";
+        // Same seed -> same address AND same dk (so the mnemonic recovers funds).
+        let (ek1, dk1) = keygen_from_root(root).unwrap();
+        let (ek2, dk2) = keygen_from_root(root).unwrap();
+        assert_eq!(ek1, ek2, "address must be deterministic from the seed");
+        assert_eq!(dk1, dk2, "spend key must be deterministic from the seed");
+        // A different seed -> a different key.
+        let (ek3, _) = keygen_from_root(b"a different seed").unwrap();
+        assert_ne!(ek1, ek3);
+        // The derived key is a real, usable keypair: a note sent to its address
+        // is recovered by its dk.
+        let (memo, sent) = encrypt_note_to(&ek1, 42).unwrap();
+        let got = try_decrypt_memo(&dk1, &memo, &sent.commitment).expect("recover");
+        assert_eq!(got.value, 42);
     }
 
     #[test]

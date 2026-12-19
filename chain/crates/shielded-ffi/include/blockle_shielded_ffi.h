@@ -25,6 +25,11 @@ void blockle_shielded_free(char *ptr);
  * The caller MUST persist `dk` encrypted (spend-critical secret). */
 char *blockle_shielded_keygen(void);
 
+/* Deterministically derive the shielded keypair from the wallet root seed
+ * (root_hex). Same shape as keygen; the mnemonic always reproduces the same
+ * address + dk, so shielded funds are recoverable from the seed phrase alone. */
+char *blockle_shielded_keygen_from_root(const char *root_hex);
+
 /* Encode an encapsulation key (ek_hex) as a zblockpk… address. */
 char *blockle_shielded_address(const char *ek_hex);
 

@@ -29,6 +29,9 @@ typedef _FreeDart = void Function(Pointer<Utf8>);
 typedef _KeygenC = Pointer<Utf8> Function();
 typedef _KeygenDart = Pointer<Utf8> Function();
 
+typedef _KeygenFromRootC = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _KeygenFromRootDart = Pointer<Utf8> Function(Pointer<Utf8>);
+
 typedef _AddressC = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _AddressDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
@@ -108,6 +111,8 @@ class ShieldedFfi {
       : _free = lib.lookupFunction<_FreeC, _FreeDart>('blockle_shielded_free'),
         _keygen =
             lib.lookupFunction<_KeygenC, _KeygenDart>('blockle_shielded_keygen'),
+        _keygenFromRoot = lib.lookupFunction<_KeygenFromRootC,
+            _KeygenFromRootDart>('blockle_shielded_keygen_from_root'),
         _address = lib
             .lookupFunction<_AddressC, _AddressDart>('blockle_shielded_address'),
         _encrypt = lib.lookupFunction<_EncryptC, _EncryptDart>(
@@ -119,6 +124,7 @@ class ShieldedFfi {
 
   final _FreeDart _free;
   final _KeygenDart _keygen;
+  final _KeygenFromRootDart _keygenFromRoot;
   final _AddressDart _address;
   final _EncryptDart _encrypt;
   final _TryDecryptDart _tryDecrypt;
@@ -197,6 +203,39 @@ class ShieldedFfi {
       ek: m['ek'] as String,
       dk: m['dk'] as String,
     );
+  }
+
+  /// Deterministically derive the shielded keypair from the wallet's [root]
+  /// seed. The SAME mnemonic always yields the same address and [ShieldedKeys.dk],
+  /// so shielded BLOCK is recoverable from the seed phrase alone (non-custodial).
+  /// This is what the wallet uses; [keygen] (random) is for ephemeral/testing.
+  ///
+  /// [root] is copied into native memory for the call only — never persisted or
+  /// transmitted. The wallet still persists the returned [dk] encrypted so scans
+  /// don't need the root each time.
+  ShieldedKeys keygenFromRoot(List<int> root) {
+    final hex = _toHex(root);
+    final c = hex.toNativeUtf8();
+    try {
+      final m = _consume(_keygenFromRoot(c));
+      return ShieldedKeys(
+        address: m['address'] as String,
+        ek: m['ek'] as String,
+        dk: m['dk'] as String,
+      );
+    } finally {
+      malloc.free(c);
+    }
+  }
+
+  static String _toHex(List<int> bytes) {
+    const digits = '0123456789abcdef';
+    final sb = StringBuffer();
+    for (final b in bytes) {
+      sb.write(digits[(b >> 4) & 0xf]);
+      sb.write(digits[b & 0xf]);
+    }
+    return sb.toString();
   }
 
   /// Re-derive the `zblockpk…` receiving address from an encapsulation key (hex).

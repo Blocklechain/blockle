@@ -87,6 +87,31 @@ pub extern "C" fn blockle_shielded_keygen() -> *mut c_char {
     }
 }
 
+/// Deterministically derive the shielded keypair from the wallet's root seed
+/// (`root_hex`). Same return shape as [`blockle_shielded_keygen`]:
+/// `{"ok":true,"address":"zblockpk…","ek":hex,"dk":hex}`. This is what a
+/// non-custodial wallet uses — the mnemonic always reproduces the same address
+/// and `dk`, so shielded funds are recoverable from the seed phrase alone.
+///
+/// # Safety
+/// `root_hex` must be a valid C string; the result must be freed.
+#[no_mangle]
+pub unsafe extern "C" fn blockle_shielded_keygen_from_root(
+    root_hex: *const c_char,
+) -> *mut c_char {
+    let Some(root_hex) = cstr(root_hex) else { return err_json("null root") };
+    let Ok(root) = hex::decode(root_hex) else { return err_json("bad root hex") };
+    match sw::keygen_from_root(&root) {
+        Ok((ek, dk)) => to_c(format!(
+            "{{\"ok\":true,\"address\":\"{}\",\"ek\":\"{}\",\"dk\":\"{}\"}}",
+            sw::encode_address(&ek),
+            hex::encode(&ek),
+            hex::encode(&dk)
+        )),
+        Err(e) => err_json(&e.to_string()),
+    }
+}
+
 /// Encode an encapsulation key (`ek_hex`) as a `zblockpk…` address.
 /// Returns `{"ok":true,"address":"…"}`.
 ///
