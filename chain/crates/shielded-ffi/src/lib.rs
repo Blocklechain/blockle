@@ -244,6 +244,76 @@ pub unsafe extern "C" fn blockle_shielded_prove_spend(
     }
 }
 
+/// Assemble a complete hidden-amount shielded transfer, ready to submit. Spends
+/// the note (`nullifier_hex`/`blinding_hex`/`commitment_hex`/`value`) into a
+/// payment of `pay_value` to `recipient` (a `zblockpk…` address) plus change
+/// back to the sender, paying public `fee`. `leaves_hex` is the current note
+/// tree (concatenated 32-byte commitments). Returns
+/// `{"ok":true,"txHex":hex,"txid":hex,"payCommitment":hex,"change":{...note…}}`
+/// where `change` is the sender's new note to persist. Submit `txHex` verbatim
+/// via `submitrawtransaction`.
+///
+/// Proving is CPU-heavy — call this off the UI isolate.
+///
+/// # Safety
+/// All string args must be valid C strings; the result must be freed.
+#[no_mangle]
+pub unsafe extern "C" fn blockle_shielded_build_transfer(
+    nullifier_hex: *const c_char,
+    blinding_hex: *const c_char,
+    commitment_hex: *const c_char,
+    value: u64,
+    recipient: *const c_char,
+    pay_value: u64,
+    fee: u64,
+    leaves_hex: *const c_char,
+) -> *mut c_char {
+    let (Some(nf), Some(bl), Some(cm), Some(rcpt), Some(lv)) = (
+        cstr(nullifier_hex),
+        cstr(blinding_hex),
+        cstr(commitment_hex),
+        cstr(recipient),
+        cstr(leaves_hex),
+    ) else {
+        return err_json("null arg");
+    };
+    let (Some(nullifier), Some(blinding), Some(commitment)) =
+        (hex32(nf), hex16(bl), hex32(cm))
+    else {
+        return err_json("bad fixed-width hex");
+    };
+    let recipient_ek = match sw::decode_address(rcpt) {
+        Ok(ek) => ek,
+        Err(e) => return err_json(&e.to_string()),
+    };
+    let Ok(leaf_bytes) = hex::decode(lv) else { return err_json("bad leaves hex") };
+    if leaf_bytes.len() % 32 != 0 {
+        return err_json("leaves not a multiple of 32 bytes");
+    }
+    let leaves: Vec<[u8; 32]> = leaf_bytes
+        .chunks_exact(32)
+        .map(|c| {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(c);
+            a
+        })
+        .collect();
+    let spend = sw::NoteSecret { commitment, nullifier, blinding, value };
+    match sw::build_transfer(&spend, &recipient_ek, pay_value, fee, &leaves) {
+        Ok(b) => to_c(format!(
+            "{{\"ok\":true,\"txHex\":\"{}\",\"txid\":\"{}\",\"payCommitment\":\"{}\",\"change\":{{\"commitment\":\"{}\",\"nullifier\":\"{}\",\"blinding\":\"{}\",\"value\":{}}}}}",
+            b.tx_hex,
+            hex::encode(b.txid),
+            hex::encode(b.pay_commitment),
+            hex::encode(b.change_note.commitment),
+            hex::encode(b.change_note.nullifier),
+            hex::encode(b.change_note.blinding),
+            b.change_note.value
+        )),
+        Err(e) => err_json(&e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

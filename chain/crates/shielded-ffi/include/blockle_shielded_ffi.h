@@ -55,6 +55,21 @@ char *blockle_shielded_prove_spend(const char *nullifier_hex,
                                    const char *leaves_hex,
                                    const char *sighash_hex);
 
+/* Assemble a complete hidden-amount shielded transfer, ready to submit. Spends
+ * the note (nullifier/blinding/commitment/value) into a pay_value payment to
+ * `recipient` (zblockpk…) + change to the sender, paying public `fee`.
+ * leaves_hex is the current note tree (concatenated 32-byte commitments) ->
+ * {"ok":true,"txHex":hex,"txid":hex,"payCommitment":hex,"change":{…note…}}.
+ * Submit txHex verbatim via submitrawtransaction. Proving is CPU-heavy. */
+char *blockle_shielded_build_transfer(const char *nullifier_hex,
+                                      const char *blinding_hex,
+                                      const char *commitment_hex,
+                                      uint64_t value,
+                                      const char *recipient,
+                                      uint64_t pay_value,
+                                      uint64_t fee,
+                                      const char *leaves_hex);
+
 #ifdef __cplusplus
 }
 #endif
