@@ -38,6 +38,7 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
   String? _address;
   int? _balance;
   int _noteCount = 0;
+  String? _pendingMsg; // a queued one-tap send that's still shielding
 
   MultichainController get _ctl => context.read<MultichainController>();
 
@@ -70,10 +71,25 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
       final svc = _ctl.shieldedBlockService();
       final feed = await svc!.fetchFeed();
       final bal = await svc.scan(feed);
+      // Auto-complete a queued one-tap private send if its shield has now
+      // confirmed; otherwise surface that it's still shielding.
+      String? pendingMsg;
+      try {
+        final res = await svc.resumePending(feed: feed);
+        if (res != null && !res.isSent) {
+          pendingMsg = 'Private send in progress — shielding (tx ${res.txid}). '
+              'It sends automatically once confirmed.';
+        } else if (res != null && res.isSent && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Private send completed')),
+          );
+        }
+      } catch (_) {/* a transient resume failure just leaves it queued */}
       if (!mounted) return;
       setState(() {
         _balance = bal.total;
         _noteCount = bal.notes.length;
+        _pendingMsg = pendingMsg;
         _loading = false;
       });
     } catch (_) {
@@ -112,6 +128,13 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    if (_pendingMsg != null) ...[
+                      BkNotice(
+                          tone: BkTone.info,
+                          iconName: 'shield',
+                          message: _pendingMsg!),
+                      BkSpace.gapLg,
+                    ],
                     _balanceCard(),
                     BkSpace.gapLg,
                     _receiveCard(),
@@ -224,6 +247,7 @@ class _SendSheetState extends State<_SendSheet> {
   final _amount = TextEditingController();
   final _fee = TextEditingController(text: '0.001');
   bool _busy = false;
+  bool _shielding = false;
   String? _error;
   String? _txid;
 
@@ -248,11 +272,12 @@ class _SendSheetState extends State<_SendSheet> {
     try {
       final svc = widget.controller.shieldedBlockService();
       if (svc == null) throw Exception('shielded BLOCK unavailable');
-      final built =
-          await svc.send(recipient: to, amount: amount, fee: fee);
+      final res =
+          await svc.sendPrivate(recipient: to, amount: amount, fee: fee);
       if (!mounted) return;
       setState(() {
-        _txid = built.txid;
+        _txid = res.txid;
+        _shielding = !res.isSent;
         _busy = false;
       });
       widget.onSent();
@@ -278,12 +303,16 @@ class _SendSheetState extends State<_SendSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const BkSectionHeader(title: 'Shielded send (testnet)'),
+          const BkSectionHeader(title: 'Send privately'),
           if (_txid != null) ...[
             BkNotice(
-                tone: BkTone.good,
-                iconName: 'check',
-                message: 'Submitted. txid: $_txid'),
+                tone: _shielding ? BkTone.info : BkTone.good,
+                iconName: _shielding ? 'shield' : 'check',
+                message: _shielding
+                    ? 'Shielding your BLOCK (tx $_txid). Once it confirms '
+                        '(~10 min), the private transfer sends automatically — '
+                        'reopen this screen to check progress.'
+                    : 'Sent privately. txid: $_txid'),
             BkSpace.gapMd,
             BkButton.primary(
                 label: 'Done', onPressed: () => Navigator.pop(context)),
@@ -308,7 +337,7 @@ class _SendSheetState extends State<_SendSheet> {
             ],
             BkSpace.gapLg,
             BkButton.primary(
-              label: _busy ? 'Proving…' : 'Send privately',
+              label: _busy ? 'Sending…' : 'Send privately',
               loading: _busy,
               onPressed: _busy ? null : _submit,
             ),

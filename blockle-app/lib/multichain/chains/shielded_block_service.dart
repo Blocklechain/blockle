@@ -104,12 +104,27 @@ class ShieldedSendException implements Exception {
   String toString() => 'ShieldedSendException: $message';
 }
 
+/// What a one-tap private send did: either it sent privately right away (we
+/// already held a confirmed shielded note), or it SHIELDED transparent BLOCK
+/// and the private transfer is queued to fire automatically once the shield
+/// confirms (~1 block / ~10 min on BLOCK). `txid` is the private-transfer txid
+/// when [isSent], otherwise the shield txid.
+enum PrivateSendState { sentPrivately, shielding }
+
+class PrivateSendResult {
+  const PrivateSendResult(this.state, this.txid);
+  final PrivateSendState state;
+  final String txid;
+  bool get isSent => state == PrivateSendState.sentPrivately;
+}
+
 class ShieldedBlockService {
   ShieldedBlockService({
     required this.keys,
     required this.store,
     required this.fetchFeed,
     required this.submitRaw,
+    this.shieldFunder,
     ShieldedFfi? ffi,
   }) : _ffi = ffi ?? ShieldedFfi.instance;
 
@@ -123,9 +138,21 @@ class ShieldedBlockService {
   /// Submit a raw (hex bincode) transaction; returns the node's txid.
   final Future<String> Function(String rawHex) submitRaw;
 
+  /// Build + sign + submit a transparent→shielded SHIELD tx: spends the wallet's
+  /// transparent BLOCK into one shielded note output [commitmentHex] worth
+  /// [value], paying [fee] transparently. Returns the shield txid. Null when the
+  /// wallet has no transparent BLOCK signer wired (then one-tap send can only
+  /// spend an existing shielded balance). Supplied by the controller, which owns
+  /// the BLOCK signer bridge.
+  final Future<String> Function(
+      {required String commitmentHex,
+      required int value,
+      required int fee})? shieldFunder;
+
   final ShieldedFfi _ffi;
 
   String get _spentKey => 'shielded_block_spent_nullifiers';
+  String get _pendingKey => 'shielded_block_pending_send';
 
   Future<Set<String>> _spent() async {
     final raw = await store.read(_spentKey);
@@ -160,35 +187,79 @@ class ShieldedBlockService {
     return ShieldedBalance(notes: owned, total: total);
   }
 
-  /// Send [amount] base units to [recipient] (`zblockpk…`), paying [fee].
+  /// One-tap PRIVATE SEND of [amount] base units to [recipient] (`zblockpk…`),
+  /// paying [fee]. If we already hold a confirmed shielded note that covers
+  /// amount+fee, it transfers privately immediately. Otherwise it SHIELDS that
+  /// much transparent BLOCK into a fresh self-note and QUEUES the private
+  /// transfer to fire automatically once the shield confirms (~1 block / ~10
+  /// min). Call [resumePending] after that — the screen does so on open/refresh.
   ///
-  /// v1 spends ONE note (the protocol's transfer takes a single input), so it
-  /// needs a single owned note worth ≥ amount+fee; it picks the smallest such
-  /// note to limit change fragmentation. Assembles the transfer natively,
-  /// submits it, marks the note spent, and persists the change note. Returns the
-  /// built transfer (its txid is the node's).
+  /// [fee] is the shielded-transfer fee; the shield tx pays the same amount
+  /// transparently, so the self-note is minted worth amount+fee.
   ///
-  /// NOTE: assembly includes a CPU-heavy STARK proof — the caller should run
-  /// this on a background isolate so the UI stays responsive.
-  Future<BuiltShieldedTransfer> send({
+  /// NOTE: the transfer assembly includes a CPU-heavy STARK proof — run on a
+  /// background isolate so the UI stays responsive.
+  Future<PrivateSendResult> sendPrivate({
     required String recipient,
     required int amount,
     required int fee,
     ShieldedSyncFeed? feed,
   }) async {
+    if (await pendingSend() != null) {
+      throw ShieldedSendException(
+          'a private send is already in progress — wait for it to confirm');
+    }
     final f = feed ?? await fetchFeed();
-    final bal = await scan(f);
     final need = amount + fee;
-    // Smallest single note that covers amount+fee (least change churn).
+
+    // Fast path: we already hold a confirmed note big enough → transfer now.
+    final bal = await scan(f);
     final usable = bal.notes.where((n) => n.value >= need).toList()
       ..sort((a, b) => a.value.compareTo(b.value));
-    if (usable.isEmpty) {
-      throw ShieldedSendException(
-          'no single shielded note covers $amount + $fee fee '
-          '(largest is ${bal.notes.isEmpty ? 0 : bal.notes.map((n) => n.value).reduce((a, b) => a > b ? a : b)})');
+    if (usable.isNotEmpty) {
+      final txid = await _transfer(usable.first, recipient, amount, fee, f);
+      return PrivateSendResult(PrivateSendState.sentPrivately, txid);
     }
-    final note = usable.first;
 
+    // Slow path: shield transparent BLOCK into a self-note, then queue the
+    // transfer. Needs the transparent BLOCK signer (shieldFunder).
+    final fund = shieldFunder;
+    if (fund == null) {
+      throw ShieldedSendException(
+          'no shielded balance yet, and transparent BLOCK shielding is '
+          'unavailable on this wallet');
+    }
+    final self = _ffi.encryptNoteTo(keys.address, need).note; // fresh self-note
+    final shieldTxid =
+        await fund(commitmentHex: self.commitment, value: need, fee: fee);
+    await _savePending(_PendingSend(
+      recipient: recipient,
+      amount: amount,
+      fee: fee,
+      note: self,
+      shieldTxid: shieldTxid,
+    ));
+    return PrivateSendResult(PrivateSendState.shielding, shieldTxid);
+  }
+
+  /// Complete a queued private send once its shield note has confirmed (its
+  /// commitment is now a leaf in [feed]). Returns the transfer result when it
+  /// fires, a still-shielding result while it waits, or null if nothing queued.
+  Future<PrivateSendResult?> resumePending({ShieldedSyncFeed? feed}) async {
+    final p = await pendingSend();
+    if (p == null) return null;
+    final f = feed ?? await fetchFeed();
+    if (!f.leaves.contains(p.note.commitment)) {
+      return PrivateSendResult(PrivateSendState.shielding, p.shieldTxid);
+    }
+    final txid = await _transfer(p.note, p.recipient, p.amount, p.fee, f);
+    await _clearPending();
+    return PrivateSendResult(PrivateSendState.sentPrivately, txid);
+  }
+
+  /// The z→z transfer itself: assemble natively, submit, mark the note spent.
+  Future<String> _transfer(ShieldedNote note, String recipient, int amount,
+      int fee, ShieldedSyncFeed f) async {
     final built = _ffi.buildTransfer(
       note: note,
       recipient: recipient,
@@ -196,10 +267,73 @@ class ShieldedBlockService {
       fee: fee,
       leavesHex: f.leavesHex,
     );
-
-    // Submit first; only persist state after the node accepts it.
-    await submitRaw(built.txHex);
+    await submitRaw(built.txHex); // submit first; persist only on acceptance
     await _markSpent(note.nullifier);
-    return built;
+    return built.txid;
+  }
+
+  // ---- queued-send persistence (survives restarts; secure storage) ---------
+
+  /// The private send currently waiting on its shield to confirm, or null.
+  Future<_PendingSend?> pendingSend() async {
+    final raw = await store.read(_pendingKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      return _PendingSend.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _savePending(_PendingSend p) =>
+      store.write(_pendingKey, jsonEncode(p.toJson()));
+
+  Future<void> _clearPending() => store.write(_pendingKey, '');
+}
+
+/// A private send that has shielded and is waiting for the shield to confirm
+/// before the z→z transfer fires. Persisted locally — the shield note has no
+/// on-chain memo, so losing this record would strand the shielded funds.
+class _PendingSend {
+  const _PendingSend({
+    required this.recipient,
+    required this.amount,
+    required this.fee,
+    required this.note,
+    required this.shieldTxid,
+  });
+  final String recipient;
+  final int amount;
+  final int fee;
+  final ShieldedNote note;
+  final String shieldTxid;
+
+  Map<String, dynamic> toJson() => {
+        'recipient': recipient,
+        'amount': amount,
+        'fee': fee,
+        'note': {
+          'commitment': note.commitment,
+          'nullifier': note.nullifier,
+          'blinding': note.blinding,
+          'value': note.value,
+        },
+        'shieldTxid': shieldTxid,
+      };
+
+  static _PendingSend fromJson(Map<String, dynamic> j) {
+    final n = j['note'] as Map<String, dynamic>;
+    return _PendingSend(
+      recipient: j['recipient'] as String,
+      amount: (j['amount'] as num).toInt(),
+      fee: (j['fee'] as num).toInt(),
+      note: ShieldedNote(
+        commitment: n['commitment'] as String,
+        nullifier: n['nullifier'] as String,
+        blinding: n['blinding'] as String,
+        value: (n['value'] as num).toInt(),
+      ),
+      shieldTxid: j['shieldTxid'] as String,
+    );
   }
 }

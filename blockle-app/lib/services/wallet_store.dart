@@ -202,6 +202,17 @@ class WalletStore {
         _session.secret!, _session.pub!, utxosJson, toAddress, amountBase, feeBase);
   }
 
+  /// Build + sign a SHIELD tx: transparent UTXOs -> one shielded note output
+  /// (commitment from the shielded engine). Runs the WASM signer against the
+  /// in-session ML-DSA secret; returns {raw, txid, change}.
+  Future<Map<String, dynamic>> buildShieldTransfer(String utxosJson,
+      String commitmentHex, String valueBase, String feeBase) {
+    if (!isUnlocked) throw Exception('locked');
+    _touch();
+    return _engine.buildShieldTransfer(
+        _session.secret!, _session.pub!, utxosJson, commitmentHex, valueBase, feeBase);
+  }
+
   Future<Map<String, dynamic>> buildDeploy(
       String utxosJson, String codeHex, String gasLimit, String gasPrice) {
     if (!isUnlocked) throw Exception('locked');

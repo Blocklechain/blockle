@@ -58,17 +58,17 @@ void main() {
       expect(bal.total, 1000);
       expect(bal.notes.length, 2);
 
-      // SEND 250 (+50 fee = 300): picks the SMALLEST covering note (the 300),
-      // assembles, submits once.
-      final built = await svc.send(
+      // SEND 250 (+50 fee = 300): we already hold a covering note (the 300), so
+      // one-tap sends privately immediately (no shield), submitting once.
+      final res = await svc.sendPrivate(
         recipient: recipient.address,
         amount: 250,
         fee: 50,
         feed: feed,
       );
+      expect(res.isSent, isTrue); // sent now, not shielded-and-queued
+      expect(res.txid, isNotEmpty);
       expect(submitted.length, 1);
-      expect(submitted.first, built.txHex);
-      expect(built.change.value, 0); // 300 - 250 - 50 = 0, no change
 
       // The spent note is now excluded from the balance on a re-scan.
       final after = await svc.scan(feed);
@@ -77,12 +77,14 @@ void main() {
       expect(after.notes.first.value, 700);
     }, skip: skip);
 
-    test('send fails cleanly when no single note covers amount+fee', () async {
+    test('send with no shielded balance and no shielding wired throws cleanly',
+        () async {
       final ffi = ShieldedFfi.instance;
       final me = ffi.keygenFromRoot(List<int>.filled(32, 7));
       final recipient = ffi.keygenFromRoot(List<int>.filled(32, 8));
 
-      // Two small notes (100, 100); a 150 send can't be met by one note.
+      // Two small notes (100, 100); a 150 send can't be met by one note, and no
+      // shieldFunder is wired, so one-tap send has no way to fund and must fail.
       final a = ffi.encryptNoteTo(me.address, 100);
       final b = ffi.encryptNoteTo(me.address, 100);
       final feed = ShieldedSyncFeed(
@@ -106,11 +108,64 @@ void main() {
         },
       );
 
-      expect(
-        () => svc.send(recipient: recipient.address, amount: 150, fee: 10, feed: feed),
+      await expectLater(
+        svc.sendPrivate(
+            recipient: recipient.address, amount: 150, fee: 10, feed: feed),
         throwsA(isA<ShieldedSendException>()),
       );
-      expect(submitted, isFalse, reason: 'must not submit when it cannot assemble');
+      expect(submitted, isFalse, reason: 'must not submit when it cannot fund');
+    }, skip: skip);
+
+    test('one-tap private send shields, queues, then auto-sends on confirm',
+        () async {
+      final ffi = ShieldedFfi.instance;
+      final me = ffi.keygenFromRoot(List<int>.filled(32, 11));
+      final recipient = ffi.keygenFromRoot(List<int>.filled(32, 12));
+
+      // Empty shielded pool: no notes to us yet.
+      var feed = ShieldedSyncFeed(
+          height: 1, anchor: '', leaves: const [], notes: const []);
+      final submitted = <String>[];
+      String? shieldCommitment;
+      final svc = ShieldedBlockService(
+        keys: me,
+        store: MemoryNoteStore(),
+        fetchFeed: () async => feed,
+        submitRaw: (raw) async {
+          submitted.add(raw);
+          return 'node-txid';
+        },
+        shieldFunder: ({
+          required String commitmentHex,
+          required int value,
+          required int fee,
+        }) async {
+          shieldCommitment = commitmentHex; // the self-note we're shielding into
+          return 'shield-txid';
+        },
+      );
+
+      // No shielded balance → one-tap SHIELDS and queues the transfer.
+      final r1 = await svc.sendPrivate(
+          recipient: recipient.address, amount: 200, fee: 50, feed: feed);
+      expect(r1.isSent, isFalse);
+      expect(r1.txid, 'shield-txid');
+      expect(shieldCommitment, isNotNull);
+      expect(submitted, isEmpty); // transfer hasn't fired (shield unconfirmed)
+
+      // Shield still unconfirmed → resume keeps waiting, submits nothing.
+      final still = await svc.resumePending(feed: feed);
+      expect(still!.isSent, isFalse);
+      expect(submitted, isEmpty);
+
+      // The shield confirms: its commitment enters the note tree.
+      feed = ShieldedSyncFeed(
+          height: 2, anchor: 'bb', leaves: [shieldCommitment!], notes: const []);
+      final done = await svc.resumePending(feed: feed);
+      expect(done!.isSent, isTrue); // the private transfer fired
+      expect(submitted.length, 1); // exactly one transfer submitted
+      // Queue cleared → a further resume is a no-op.
+      expect(await svc.resumePending(feed: feed), isNull);
     }, skip: skip);
   });
 }

@@ -757,6 +757,34 @@ class MultichainController extends ChangeNotifier {
         if (res is Map && res['txid'] is String) return res['txid'] as String;
         return '';
       },
+      // Transparent→shielded funding for one-tap private send: spend the
+      // wallet's transparent BLOCK into the self-note [commitmentHex], signed by
+      // the ML-DSA BLOCK key (the signature covers the shielded output). Submits
+      // and returns the shield txid. Null-safe: throws if the BLOCK signer is
+      // locked/unavailable.
+      shieldFunder: ({
+        required String commitmentHex,
+        required int value,
+        required int fee,
+      }) async {
+        final addr = _app.store.address;
+        if (addr == null || addr.isEmpty) {
+          throw Exception('BLOCK wallet is locked — cannot shield');
+        }
+        final u = await _app.chain.utxos(addr);
+        final utxos = (u?['utxos'] is List) ? u!['utxos'] as List : const [];
+        // WalletStore runs the WASM signer against the in-session ML-DSA secret;
+        // the signature covers the shielded output (build_shield_transfer).
+        final built = await _app.store.buildShieldTransfer(
+            jsonEncode(utxos), commitmentHex, value.toString(), fee.toString());
+        final raw = built['raw'];
+        if (raw is! String || raw.isEmpty) {
+          throw Exception('shield build returned no raw transaction');
+        }
+        await _app.chain.submit(raw); // broadcast the transparent shield tx
+        final txid = built['txid'];
+        return txid is String ? txid : '';
+      },
     );
   }
 
