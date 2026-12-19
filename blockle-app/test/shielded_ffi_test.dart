@@ -67,5 +67,27 @@ void main() {
       expect(proof.anchor, isNotEmpty);
       expect(proof.nullifier, found.nullifier);
     }, skip: skip);
+
+    test('keygenFromRoot is deterministic and recoverable', () {
+      final ffi = ShieldedFfi.instance;
+      final root = List<int>.generate(32, (i) => (i * 7 + 1) & 0xff);
+
+      // Same seed → same address AND same dk (mnemonic recovers funds).
+      final a = ffi.keygenFromRoot(root);
+      final b = ffi.keygenFromRoot(root);
+      expect(a.address, startsWith('zblockpk'));
+      expect(a.address, b.address);
+      expect(a.dk, b.dk);
+
+      // A different seed → a different address.
+      final c = ffi.keygenFromRoot(List<int>.filled(32, 9));
+      expect(c.address, isNot(a.address));
+
+      // The derived key is usable: a note to its address is recovered by its dk.
+      final out = ffi.encryptNoteTo(a.address, 500);
+      final note = ffi.tryDecrypt(
+          dk: a.dk, memo: out.memo, commitment: out.note.commitment);
+      expect(note?.value, 500);
+    }, skip: skip);
   });
 }
