@@ -14,6 +14,7 @@ import 'browser_tab.dart';
 import 'settings.dart';
 import 'wallet/wallet_screen.dart';
 import 'blockshot_screen.dart';
+import 'for_business_screen.dart';
 import 'alien_chat_screen.dart';
 import 'pay/pay_screen.dart';
 import 'market/marketplace_screen.dart';
@@ -60,6 +61,7 @@ class HomeScreen extends StatelessWidget {
     SwapCrossChainScreen(), // 9  (Cross-chain swap — relayer, any coin across chains)
     PayScreen(), // 10 (Blockle Pay — request a payment QR, pay one, prove ownership)
     MarketplaceScreen(), // 11 (Marketplace — shop local businesses that take crypto)
+    ForBusinessScreen(), // 12 (For Business — merchant org team-admin: orgs, invites, roles, KYB)
   ];
 
   static const _dests = <_Dest>[
@@ -87,6 +89,8 @@ class HomeScreen extends StatelessWidget {
         'Request a payment, pay a code, prove ownership'),
     _Dest(Icons.storefront_outlined, Icons.storefront, 'Market',
         'Shop local businesses that take crypto'),
+    _Dest(Icons.business_center_outlined, Icons.business_center, 'Business Team',
+        'Your business team, invites, roles and KYB'),
   ];
 
   /// The menu, grouped by what a person is trying to DO. Every destination
@@ -102,6 +106,7 @@ class HomeScreen extends StatelessWidget {
     _Group('Your money', [0, 5, 10, 8, 9]),
     _Group('Shop & build', [11, 2, 6, 7]),
     _Group('Explore', [3, 1]),
+    _Group('Business', [12]),
     _Group('This app', [4]),
   ];
 
