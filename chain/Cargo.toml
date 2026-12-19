@@ -6,6 +6,7 @@ members = [
     "crates/chain",
     "crates/vm",
     "crates/zk",
+    "crates/shielded-wallet",
     "crates/node",
 ]
 

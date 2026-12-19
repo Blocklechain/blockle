@@ -1,0 +1,16 @@
+[package]
+name = "blockle-shielded-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Chain-state-independent shielded-wallet primitives for BLOCK (post-quantum ML-KEM-768 shielded addresses, deterministic note-secret derivation, note memo encrypt / trial-decrypt) — shared byte-for-byte by the node and the mobile wallet FFI"
+
+[dependencies]
+blockle-core = { workspace = true }
+blockle-zk = { workspace = true }
+fips203 = { workspace = true }
+hex = { workspace = true }
