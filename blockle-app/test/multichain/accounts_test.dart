@@ -4,6 +4,8 @@
 // vault session. Fully offline — a fake VaultSession stands in for
 // MultichainVaultStore so no flutter_secure_storage / platform channel is hit.
 
+import 'dart:io' show Platform;
+
 import 'package:blockle_app/multichain/accounts.dart';
 import 'package:blockle_app/multichain/chains/block.dart';
 import 'package:blockle_app/multichain/chains/registry.dart';
@@ -93,6 +95,38 @@ void main() {
       final b1 = await accounts.accountFor('ethereum', index: 1);
       expect(identical(a1, b1), isFalse);
       expect(b1.path, "m/44'/60'/0'/0/1");
+    });
+
+    test('shielded-BLOCK address derives from the seed, deterministic + locked-safe',
+        () async {
+      // Needs the native engine; set BLOCKLE_SHIELDED_FFI_DYLIB to the host
+      // dylib to run (otherwise shieldedBlockAddress() returns null by design).
+      final hasEngine =
+          (Platform.environment['BLOCKLE_SHIELDED_FFI_DYLIB'] ?? '').isNotEmpty;
+
+      // Locked → always null, engine or not.
+      expect(accounts.shieldedBlockAddress(), isNull);
+
+      await accounts.unlock('pw');
+      final addr = accounts.shieldedBlockAddress();
+      if (!hasEngine) {
+        return; // engine absent: null is the contract; nothing more to assert
+      }
+      expect(addr, isNotNull);
+      expect(addr, startsWith('zblockpk'));
+
+      // Deterministic: a second wallet on the SAME mnemonic derives the same
+      // address (so the seed phrase recovers shielded funds).
+      final other = Accounts(
+        vault: FakeVault(VaultPlaintext(mnemonic: abandon)),
+        registry: ChainRegistry.create(),
+      );
+      await other.unlock('pw');
+      expect(other.shieldedBlockAddress(), addr);
+
+      // Locking wipes the root → null again.
+      accounts.lock();
+      expect(accounts.shieldedBlockAddress(), isNull);
     });
 
     test('a wrong password throws and leaves the facade locked', () async {
