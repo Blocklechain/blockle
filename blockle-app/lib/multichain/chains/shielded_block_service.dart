@@ -154,6 +154,14 @@ class ShieldedBlockService {
   String get _spentKey => 'shielded_block_spent_nullifiers';
   String get _pendingKey => 'shielded_block_pending_send';
 
+  /// Durable record of notes we SHIELDED to ourselves (t→z). A shield output
+  /// (`ShieldedOutput`) carries NO on-chain memo, so [scan] can never recover it
+  /// by trial-decryption — the secrets the wallet minted are the only handle on
+  /// it. We persist every one here (full secrets) so the balance can count it by
+  /// commitment and it stays spendable across restarts. Never pruned on spend —
+  /// the spent-nullifier set is what excludes it — so secrets are never dropped.
+  String get _selfNotesKey => 'shielded_block_self_notes';
+
   Future<Set<String>> _spent() async {
     final raw = await store.read(_spentKey);
     if (raw == null || raw.isEmpty) return <String>{};
@@ -165,13 +173,62 @@ class ShieldedBlockService {
     await store.write(_spentKey, jsonEncode(s.toList()));
   }
 
+  /// Notes we minted when shielding to ourselves (see [_selfNotesKey]).
+  Future<List<ShieldedNote>> _selfNotes() async {
+    final raw = await store.read(_selfNotesKey);
+    if (raw == null || raw.isEmpty) return <ShieldedNote>[];
+    try {
+      return (jsonDecode(raw) as List).map((e) {
+        final m = e as Map<String, dynamic>;
+        return ShieldedNote(
+          commitment: m['commitment'] as String,
+          nullifier: m['nullifier'] as String,
+          blinding: m['blinding'] as String,
+          value: (m['value'] as num).toInt(),
+        );
+      }).toList();
+    } catch (_) {
+      return <ShieldedNote>[];
+    }
+  }
+
+  /// Persist a shielded-to-self note (idempotent by commitment). Called the
+  /// instant a self-note is minted — BEFORE the shield tx is submitted — so its
+  /// spend secrets survive even if the app dies between mint and confirm.
+  Future<void> _addSelfNote(ShieldedNote n) async {
+    final list = await _selfNotes();
+    if (list.any((e) => e.commitment == n.commitment)) return;
+    list.add(n);
+    await store.write(
+      _selfNotesKey,
+      jsonEncode(list
+          .map((e) => {
+                'commitment': e.commitment,
+                'nullifier': e.nullifier,
+                'blinding': e.blinding,
+                'value': e.value,
+              })
+          .toList()),
+    );
+  }
+
   /// Scan [feed] with our dk: recover every note addressed to us whose nullifier
   /// is not already spent. Returns the spendable set + total. Pure/no side
   /// effects beyond reading the spent-set; safe to call repeatedly.
   Future<ShieldedBalance> scan(ShieldedSyncFeed feed) async {
+    // Recover any note still parked in the single-slot pending record into the
+    // durable self-note store (migration + belt-and-suspenders for funds shielded
+    // before this store existed, and for a shield whose transfer never fired).
+    final pend = await _loadPending();
+    if (pend != null) await _addSelfNote(pend.note);
+
     final spent = await _spent();
     final owned = <ShieldedNote>[];
+    final seen = <String>{};
     var total = 0;
+
+    // (a) Notes recovered by trial-decrypting on-chain memos (received payments,
+    //     transfer change, unshield change).
     for (final n in feed.notes) {
       if (n.memo.isEmpty) continue;
       final note = _ffi.tryDecrypt(
@@ -181,9 +238,23 @@ class ShieldedBlockService {
       );
       if (note == null) continue; // not ours
       if (spent.contains(note.nullifier)) continue; // already spent
+      if (!seen.add(note.commitment)) continue; // de-dup
       owned.add(note);
       total += note.value;
     }
+
+    // (b) Notes we SHIELDED to ourselves (t→z). A shield output has no on-chain
+    //     memo, so (a) can never see it — count it by matching our locally-stored
+    //     commitment against the tree's confirmed leaves.
+    final leafSet = feed.leaves.toSet();
+    for (final n in await _selfNotes()) {
+      if (!leafSet.contains(n.commitment)) continue; // shield not confirmed yet
+      if (spent.contains(n.nullifier)) continue; // already spent
+      if (!seen.add(n.commitment)) continue; // de-dup
+      owned.add(n);
+      total += n.value;
+    }
+
     return ShieldedBalance(notes: owned, total: total);
   }
 
@@ -205,12 +276,21 @@ class ShieldedBlockService {
     required int fee,
     ShieldedSyncFeed? feed,
   }) async {
-    if (await pendingSend() != null) {
-      throw ShieldedSendException(
-          'a private send is already in progress — wait for it to confirm');
-    }
     final f = feed ?? await fetchFeed();
     final need = amount + fee;
+
+    // If a prior one-tap send is still queued, try to complete it first (its
+    // shield may have confirmed since). Only refuse the new send while that
+    // shield is genuinely still unconfirmed — a stuck queue no longer blocks
+    // forever, because scan() has already migrated the note into the spendable
+    // self-note set above.
+    if (await _loadPending() != null) {
+      final r = await resumePending(feed: f);
+      if (r != null && !r.isSent) {
+        throw ShieldedSendException(
+            'a private send is already in progress — wait for it to confirm');
+      }
+    }
 
     // Fast path: we already hold a confirmed note big enough → transfer now.
     final bal = await scan(f);
@@ -230,6 +310,9 @@ class ShieldedBlockService {
           'unavailable on this wallet');
     }
     final self = _ffi.encryptNoteTo(keys.address, need).note; // fresh self-note
+    // Persist the spend secrets BEFORE submitting the shield — a shield output
+    // has no on-chain memo, so this record is the only handle on the funds.
+    await _addSelfNote(self);
     final shieldTxid =
         await fund(commitmentHex: self.commitment, value: need, fee: fee);
     await _savePending(_PendingSend(
@@ -246,7 +329,7 @@ class ShieldedBlockService {
   /// commitment is now a leaf in [feed]). Returns the transfer result when it
   /// fires, a still-shielding result while it waits, or null if nothing queued.
   Future<PrivateSendResult?> resumePending({ShieldedSyncFeed? feed}) async {
-    final p = await pendingSend();
+    final p = await _loadPending();
     if (p == null) return null;
     final f = feed ?? await fetchFeed();
     if (!f.leaves.contains(p.note.commitment)) {
@@ -313,7 +396,7 @@ class ShieldedBlockService {
   // ---- queued-send persistence (survives restarts; secure storage) ---------
 
   /// The private send currently waiting on its shield to confirm, or null.
-  Future<_PendingSend?> pendingSend() async {
+  Future<_PendingSend?> _loadPending() async {
     final raw = await store.read(_pendingKey);
     if (raw == null || raw.isEmpty) return null;
     try {
@@ -323,8 +406,10 @@ class ShieldedBlockService {
     }
   }
 
-  Future<void> _savePending(_PendingSend p) =>
-      store.write(_pendingKey, jsonEncode(p.toJson()));
+  Future<void> _savePending(_PendingSend p) async {
+    await _addSelfNote(p.note); // keep the spend secrets even if the queue is lost
+    await store.write(_pendingKey, jsonEncode(p.toJson()));
+  }
 
   Future<void> _clearPending() => store.write(_pendingKey, '');
 }

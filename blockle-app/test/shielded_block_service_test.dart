@@ -168,6 +168,54 @@ void main() {
       expect(await svc.resumePending(feed: feed), isNull);
     }, skip: skip);
 
+    test('shielded self-note (no on-chain memo) is counted in the balance',
+        () async {
+      // Regression: a SHIELD output (t→z) carries no on-chain memo, so it can
+      // never be recovered by trial-decryption. The balance must still count it
+      // by matching the locally-minted commitment against the tree leaves — else
+      // shielded funds look like they vanished (the 1.0666-shows-as-0.0666 bug).
+      final ffi = ShieldedFfi.instance;
+      final me = ffi.keygenFromRoot(List<int>.filled(32, 31));
+      final recipient = ffi.keygenFromRoot(List<int>.filled(32, 32));
+
+      var feed = ShieldedSyncFeed(
+          height: 1, anchor: '', leaves: const [], notes: const []);
+      String? shieldCommitment;
+      final svc = ShieldedBlockService(
+        keys: me,
+        store: MemoryNoteStore(),
+        fetchFeed: () async => feed,
+        submitRaw: (raw) async => 'txid',
+        shieldFunder: ({
+          required String commitmentHex,
+          required int value,
+          required int fee,
+        }) async {
+          shieldCommitment = commitmentHex;
+          return 'shield-txid';
+        },
+      );
+
+      // One-tap send with no balance → shields into a self-note (no memo).
+      final r = await svc.sendPrivate(
+          recipient: recipient.address,
+          amount: 100000000,
+          fee: 100000,
+          feed: feed);
+      expect(r.isSent, isFalse);
+
+      // Shield not yet confirmed → not a leaf → balance 0.
+      expect((await svc.scan(feed)).total, 0);
+
+      // Shield confirms: its commitment enters the tree with NO memo entry.
+      // The balance must still reflect it (amount + fee minted to the self-note).
+      feed = ShieldedSyncFeed(
+          height: 2, anchor: 'aa', leaves: [shieldCommitment!], notes: const []);
+      final bal = await svc.scan(feed);
+      expect(bal.total, 100100000);
+      expect(bal.notes.length, 1);
+    }, skip: skip);
+
     test('unshield (z→t) withdraws a shielded note to a public block1 address',
         () async {
       final ffi = ShieldedFfi.instance;

@@ -140,6 +140,8 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
                     _receiveCard(),
                     BkSpace.gapLg,
                     _sendSection(),
+                    BkSpace.gapLg,
+                    _withdrawSection(),
                   ],
                 ),
     );
@@ -227,6 +229,40 @@ class _ShieldedBlockScreenState extends State<ShieldedBlockScreen> {
       context: context,
       isScrollControlled: true,
       builder: (_) => _SendSheet(controller: _ctl, onSent: _load),
+    );
+  }
+
+  Widget _withdrawSection() {
+    return BkCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const BkSectionHeader(title: 'Convert to transparent'),
+          const BkNotice(
+            tone: BkTone.warn,
+            iconName: 'shield',
+            message:
+                'Withdraw shielded BLOCK to a public block1… address. The amount '
+                'and destination become PUBLIC on-chain — only the link to your '
+                'other private notes stays hidden. Needs a confirmed shielded '
+                'balance.',
+          ),
+          BkSpace.gapMd,
+          BkButton.secondary(
+            label: 'Convert to transparent',
+            iconName: 'send',
+            onPressed: () => _openWithdrawSheet(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openWithdrawSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _WithdrawSheet(controller: _ctl, onSent: _load),
     );
   }
 }
@@ -338,6 +374,155 @@ class _SendSheetState extends State<_SendSheet> {
             BkSpace.gapLg,
             BkButton.primary(
               label: _busy ? 'Sending…' : 'Send privately',
+              loading: _busy,
+              onPressed: _busy ? null : _submit,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Withdraw (unshield, z→t) shielded BLOCK to a public `block1…` address. The
+/// destination defaults to the wallet's own transparent BLOCK address, so the
+/// common case — "move my private BLOCK back to my public balance" — is one tap.
+class _WithdrawSheet extends StatefulWidget {
+  const _WithdrawSheet({required this.controller, required this.onSent});
+  final MultichainController controller;
+  final VoidCallback onSent;
+  @override
+  State<_WithdrawSheet> createState() => _WithdrawSheetState();
+}
+
+class _WithdrawSheetState extends State<_WithdrawSheet> {
+  final _to = TextEditingController();
+  final _amount = TextEditingController();
+  final _fee = TextEditingController(text: '0.001');
+  bool _busy = false;
+  bool _confirming = false;
+  String? _error;
+  String? _txid;
+
+  @override
+  void initState() {
+    super.initState();
+    // Prefill the destination with the wallet's own transparent BLOCK address.
+    widget.controller.addressFor('block').then((acct) {
+      if (!mounted || acct == null) return;
+      if (_to.text.trim().isEmpty) _to.text = acct.address;
+    });
+  }
+
+  int? _toBaseUnits(String s) {
+    final v = double.tryParse(s.trim());
+    if (v == null || v < 0) return null;
+    return (v * 100000000).round();
+  }
+
+  Future<void> _submit() async {
+    final to = _to.text.trim();
+    final amount = _toBaseUnits(_amount.text);
+    final fee = _toBaseUnits(_fee.text);
+    if (!to.startsWith('block1') || amount == null || amount <= 0 || fee == null) {
+      setState(() => _error = 'Enter a block1… address and valid amounts.');
+      return;
+    }
+    // First press: show the "becomes public" confirmation. Second press: send.
+    if (!_confirming) {
+      setState(() {
+        _confirming = true;
+        _error = null;
+      });
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final svc = widget.controller.shieldedBlockService();
+      if (svc == null) throw Exception('shielded BLOCK unavailable');
+      final txid =
+          await svc.unshieldTo(recipient: to, amount: amount, fee: fee);
+      if (!mounted) return;
+      setState(() {
+        _txid = txid;
+        _busy = false;
+      });
+      widget.onSent();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+        _busy = false;
+        _confirming = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 16,
+        right: 16,
+        top: 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const BkSectionHeader(title: 'Convert to transparent'),
+          if (_txid != null) ...[
+            BkNotice(
+                tone: BkTone.good,
+                iconName: 'check',
+                message: 'Withdrawal submitted. txid: $_txid\n\n'
+                    'It becomes spendable public BLOCK once it confirms (~10 min).'),
+            BkSpace.gapMd,
+            BkButton.primary(
+                label: 'Done', onPressed: () => Navigator.pop(context)),
+          ] else ...[
+            const Text(
+              'Withdraw private BLOCK to a public address. The amount and '
+              'destination will be visible on-chain.',
+              style: TextStyle(fontSize: 13),
+            ),
+            BkSpace.gapMd,
+            BkField(
+                label: 'To (block1… address)', controller: _to, mono: true),
+            BkSpace.gapMd,
+            BkField(
+                label: 'Amount (BLOCK)',
+                controller: _amount,
+                keyboardType: TextInputType.number),
+            BkSpace.gapMd,
+            BkField(
+                label: 'Fee (BLOCK)',
+                controller: _fee,
+                keyboardType: TextInputType.number),
+            if (_confirming) ...[
+              BkSpace.gapMd,
+              const BkNotice(
+                tone: BkTone.warn,
+                iconName: 'warn',
+                message:
+                    'This leaves the shielded pool: the amount and destination '
+                    'become PUBLIC on-chain and the withdrawal is irreversible. '
+                    'Press again to confirm.',
+              ),
+            ],
+            if (_error != null) ...[
+              BkSpace.gapMd,
+              BkNotice(tone: BkTone.bad, iconName: 'warn', message: _error!),
+            ],
+            BkSpace.gapLg,
+            BkButton.primary(
+              label: _busy
+                  ? 'Withdrawing…'
+                  : (_confirming ? 'Confirm withdrawal' : 'Review withdrawal'),
               loading: _busy,
               onPressed: _busy ? null : _submit,
             ),
