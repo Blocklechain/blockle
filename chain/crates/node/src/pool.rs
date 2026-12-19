@@ -1213,6 +1213,50 @@ fn explorer_get(node: &Arc<Node>, path: &str) -> (&'static str, String) {
             }
             err404("unrecognized query (height, hash, txid, or block1… address)")
         }
+
+        // Shielded light-client sync feed. A mobile wallet has no full node, so
+        // it pulls (a) every note-tree leaf (ordered commitments) + the current
+        // anchor — to build Merkle branches for spend proofs — and (b) every
+        // shielded transfer's {commitment, memo} so it can trial-decrypt the
+        // memos it can open. No secrets are exposed (memos are ciphertext; only
+        // the holder of the matching ML-KEM key can open them). The engine is
+        // blockle-shielded-wallet / blockle-shielded-ffi on the device.
+        // NOTE: returns the full set; paginate by height for a long chain.
+        "/shielded/sync" => {
+            let leaves: Vec<String> = chain.note_leaves.iter().map(hex::encode).collect();
+            let anchor = if chain.note_leaves.is_empty() {
+                String::new()
+            } else {
+                match blockle_zk::NoteTree::from_leaves(&chain.note_leaves) {
+                    Ok(tree) => hex::encode(tree.root()),
+                    Err(_) => return err404("note tree unavailable"),
+                }
+            };
+            let mut notes: Vec<Value> = Vec::new();
+            for b in &chain.blocks {
+                for tx in &b.transactions {
+                    if let Some(sb) = &tx.shielded {
+                        for t in &sb.transfers {
+                            if t.memo.is_empty() {
+                                continue;
+                            }
+                            notes.push(json!({
+                                "commitment": hex::encode(t.commitment1),
+                                "memo": hex::encode(&t.memo),
+                            }));
+                        }
+                    }
+                }
+            }
+            ok(json!({
+                "height": chain.blocks.len() as u64,
+                "anchor": anchor,
+                "leafCount": leaves.len(),
+                "leaves": leaves,
+                "notes": notes,
+            }))
+        }
+
         _ => err404("unknown endpoint"),
     }
 }
