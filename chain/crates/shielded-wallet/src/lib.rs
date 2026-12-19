@@ -34,17 +34,26 @@ pub enum ShieldedError {
     KeyGen,
     /// ML-KEM encapsulation failed.
     Encaps,
+    /// The note commitment tree could not be built from the supplied leaves.
+    Tree,
+    /// The note to spend was not found among the supplied leaves (unconfirmed,
+    /// or the leaf feed is stale).
+    NoteNotFound,
+    /// STARK spend proving failed (carries the prover's message).
+    Prove(String),
 }
 
 impl core::fmt::Display for ShieldedError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let s = match self {
-            ShieldedError::BadAddress => "invalid shielded address",
-            ShieldedError::BadLength => "wrong key length for ML-KEM-768",
-            ShieldedError::KeyGen => "shielded key generation failed",
-            ShieldedError::Encaps => "shielded encapsulation failed",
-        };
-        f.write_str(s)
+        match self {
+            ShieldedError::BadAddress => f.write_str("invalid shielded address"),
+            ShieldedError::BadLength => f.write_str("wrong key length for ML-KEM-768"),
+            ShieldedError::KeyGen => f.write_str("shielded key generation failed"),
+            ShieldedError::Encaps => f.write_str("shielded encapsulation failed"),
+            ShieldedError::Tree => f.write_str("could not build the note tree"),
+            ShieldedError::NoteNotFound => f.write_str("note not found in the current tree (unconfirmed or stale feed)"),
+            ShieldedError::Prove(e) => write!(f, "spend proving failed: {e}"),
+        }
     }
 }
 impl std::error::Error for ShieldedError {}
@@ -182,6 +191,48 @@ pub fn try_decrypt_memo(dk_bytes: &[u8], memo: &[u8], commitment: &[u8; 32]) -> 
     Some(note_secret(nullifier, blinding, *commitment, value))
 }
 
+/// The witness + STARK proof authorizing the spend of one shielded note — the
+/// data a caller assembles into a `ShieldedSpend` in a transaction. (The caller
+/// adds the transparent/shielded outputs, submits, and the chain verifies with
+/// `blockle_zk::verify_spend`.)
+#[derive(Debug, Clone)]
+pub struct SpendProof {
+    /// The note-tree root (anchor) the proof was built against.
+    pub anchor: [u8; 32],
+    /// The spent note's nullifier (published, prevents double-spend).
+    pub nullifier: [u8; 32],
+    /// The spent note's value (public in protocol v1).
+    pub value: u64,
+    /// The STARK proof bytes.
+    pub proof: Vec<u8>,
+}
+
+/// Build a STARK spend proof for `note`, proving it is a member of the note
+/// commitment tree formed by `leaves` and authorizing the transaction whose
+/// sighash is `sighash` (32 bytes). The caller supplies the current `leaves`
+/// from a synced feed — the phone holds no full node — and binds the proof to
+/// the transaction it is building via `sighash`. This is the on-device proving
+/// step of a shielded spend.
+pub fn prove_note_spend(
+    note: &NoteSecret,
+    leaves: &[[u8; 32]],
+    sighash: &[u8; 32],
+) -> Result<SpendProof, ShieldedError> {
+    let tree = zk::NoteTree::from_leaves(leaves).map_err(|_| ShieldedError::Tree)?;
+    let index = leaves
+        .iter()
+        .position(|l| *l == note.commitment)
+        .ok_or(ShieldedError::NoteNotFound)?;
+    let branch = tree.branch(index).map_err(|_| ShieldedError::Tree)?;
+    let nullifier = zk::bytes_to_felts(&note.nullifier).map_err(|_| ShieldedError::BadLength)?;
+    let value = BaseElement::new(note.value as u128);
+    let blinding = BaseElement::new(u128::from_le_bytes(note.blinding));
+    let sighash_felts = zk::bytes_to_felts_reduced(sighash);
+    let proof = zk::prove_spend(nullifier, value, blinding, branch, index, sighash_felts)
+        .map_err(|e| ShieldedError::Prove(e.to_string()))?;
+    Ok(SpendProof { anchor: tree.root(), nullifier: note.nullifier, value: note.value, proof })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +278,41 @@ mod tests {
         assert_eq!(try_decrypt_memo(&dk, &memo, &bad), None);
         // A truncated memo is rejected outright.
         assert_eq!(try_decrypt_memo(&dk, &memo[..MEMO_LEN - 1], &sent.commitment), None);
+    }
+
+    #[test]
+    fn spend_proof_builds_and_verifies() {
+        // Receive a note, then prove a spend of it and verify the proof the way
+        // the chain would (blockle_zk::verify_spend) — the full on-device path.
+        let (ek, _dk) = keygen().unwrap();
+        let (_memo, note) = encrypt_note_to(&ek, 1_000).unwrap();
+        // A tree with a decoy leaf + our note.
+        let (ek2, _) = keygen().unwrap();
+        let (_, decoy) = encrypt_note_to(&ek2, 5).unwrap();
+        let leaves = vec![decoy.commitment, note.commitment];
+        let sighash = [7u8; 32];
+
+        let sp = prove_note_spend(&note, &leaves, &sighash).unwrap();
+        assert_eq!(sp.value, 1_000);
+        assert!(!sp.proof.is_empty());
+
+        // Verify against the public inputs, exactly as consensus does.
+        let tree = zk::NoteTree::from_leaves(&leaves).unwrap();
+        let root = zk::bytes_to_felts(&tree.root()).unwrap();
+        let nf = zk::bytes_to_felts(&note.nullifier).unwrap();
+        let sh = zk::bytes_to_felts_reduced(&sighash);
+        assert!(zk::verify_spend(&sp.proof, root, nf, BaseElement::new(1_000), sh));
+        // A different sighash must NOT verify (the proof is bound to the tx).
+        let sh2 = zk::bytes_to_felts_reduced(&[9u8; 32]);
+        assert!(!zk::verify_spend(&sp.proof, root, nf, BaseElement::new(1_000), sh2));
+
+        // A note not in the tree can't be proven.
+        let (ek3, _) = keygen().unwrap();
+        let (_, outsider) = encrypt_note_to(&ek3, 1).unwrap();
+        assert!(matches!(
+            prove_note_spend(&outsider, &leaves, &sighash),
+            Err(ShieldedError::NoteNotFound)
+        ));
     }
 
     #[test]
