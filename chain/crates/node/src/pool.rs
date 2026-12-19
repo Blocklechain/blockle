@@ -1222,7 +1222,7 @@ fn explorer_get(node: &Arc<Node>, path: &str) -> (&'static str, String) {
         // the holder of the matching ML-KEM key can open them). The engine is
         // blockle-shielded-wallet / blockle-shielded-ffi on the device.
         // NOTE: returns the full set; paginate by height for a long chain.
-        "/shielded/sync" => {
+        "/explorer/shielded/sync" => {
             let leaves: Vec<String> = chain.note_leaves.iter().map(hex::encode).collect();
             let anchor = if chain.note_leaves.is_empty() {
                 String::new()

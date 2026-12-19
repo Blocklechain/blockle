@@ -77,6 +77,18 @@ class MemoryNoteStore implements ShieldedNoteStore {
   Future<void> write(String key, String value) async => _m[key] = value;
 }
 
+/// A [ShieldedNoteStore] delegating to read/write callbacks — lets the app back
+/// it with FlutterSecureStorage without this library importing it.
+class CallbackNoteStore implements ShieldedNoteStore {
+  CallbackNoteStore({required this.reader, required this.writer});
+  final Future<String?> Function(String key) reader;
+  final Future<void> Function(String key, String value) writer;
+  @override
+  Future<String?> read(String key) => reader(key);
+  @override
+  Future<void> write(String key, String value) => writer(key, value);
+}
+
 /// The result of a scan: the spendable notes and the total balance (base units).
 class ShieldedBalance {
   const ShieldedBalance({required this.notes, required this.total});
