@@ -23,6 +23,7 @@ import 'package:provider/provider.dart';
 
 import '../services/open_url.dart';
 import '../state/app_state.dart';
+import '../state/multichain_controller.dart';
 import '../theme.dart';
 import '../ui/components.dart';
 import '../ui/motion.dart';
@@ -65,6 +66,7 @@ class _SendScreenState extends State<SendScreen> {
   // selectable option that explains + validates a shielded address but gates
   // the send honestly rather than faking it.
   bool _shielded = false;
+  bool _shieldPending = false; // the private send shielded + is queued to auto-fire
 
   static const _coin = 100000000;
 
@@ -147,6 +149,10 @@ class _SendScreenState extends State<SendScreen> {
   bool get _ready => _to.text.trim().isNotEmpty && _amount > 0 && !_busy;
 
   Future<void> _send() async {
+    if (_shielded) {
+      await _sendPrivate();
+      return;
+    }
     final app = context.read<AppState>();
     final to = _to.text.trim();
     final amt = double.tryParse(_amt.text.trim().replaceAll(',', ''));
@@ -240,6 +246,99 @@ class _SendScreenState extends State<SendScreen> {
     }
   }
 
+  /// One-tap PRIVATE send (Privacy = Private). Routes through the shielded-BLOCK
+  /// service: if we already hold a confirmed shielded note it transfers at once;
+  /// otherwise it shields transparent BLOCK and queues the private transfer to
+  /// fire automatically once the shield confirms (~10 min). The Shielded screen
+  /// (or reopening this send) resumes a queued transfer.
+  Future<void> _sendPrivate() async {
+    final app = context.read<AppState>();
+    final to = _to.text.trim();
+    final amt = double.tryParse(_amt.text.trim().replaceAll(',', ''));
+    setState(() {
+      _toError = null;
+      _amtError = null;
+      _cancelled = false;
+    });
+    if (!_isShieldedAddr) {
+      BkHaptics.failure();
+      setState(() => _toError =
+          'Private sends need a shielded address — it starts with "zblockpk…" '
+          'and is longer than a normal address.');
+      return;
+    }
+    if (amt == null || amt <= 0) {
+      BkHaptics.failure();
+      setState(() => _amtError = 'Enter how much BLOCK to send, for example 1.5.');
+      return;
+    }
+    if (!app.store.isUnlocked) {
+      BkHaptics.failure();
+      setState(() => _error = 'Wallet is locked');
+      return;
+    }
+
+    final amountBase = _toBase(_amt.text.trim(), 8);
+    final feeBase =
+        (((double.tryParse(_fee.text.trim()) ?? 0.001) * _coin).round());
+
+    // SECURITY GATE: the shared confirm sheet, same as a transparent send.
+    final approved = await reviewSend(
+      context,
+      chain: 'block',
+      to: to,
+      amount: amountBase,
+      fee: feeBase.toString(),
+      asset: const {
+        'chain': 'block',
+        'kind': 'shielded',
+        'symbol': 'BLOCK',
+        'decimals': 8,
+      },
+      title: 'Review private send',
+      previewHeader: 'Send BLOCK privately',
+      resolvedAddress: '${to.substring(0, _zaddrPrefix.length + 10)}…',
+    );
+    if (!mounted) return;
+    if (!approved) {
+      setState(() => _cancelled = true);
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _error = null;
+      _ok = null;
+    });
+    try {
+      final svc = context.read<MultichainController>().shieldedBlockService();
+      if (svc == null) {
+        throw Exception('shielded BLOCK is unavailable — unlock a seed-phrase '
+            'wallet (single-key imports can’t derive it)');
+      }
+      final res = await svc.sendPrivate(
+        recipient: to,
+        amount: int.parse(amountBase),
+        fee: feeBase,
+      );
+      if (!mounted) return;
+      await app.addPending(
+          res.txid, res.isSent ? 'Private send' : 'Private send (shielding)');
+      BkHaptics.success();
+      setState(() {
+        _busy = false;
+        _ok = res.txid;
+        _shieldPending = !res.isSent;
+      });
+    } catch (e) {
+      BkHaptics.failure();
+      setState(() {
+        _busy = false;
+        _error = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
+  }
+
   // ---- build ---------------------------------------------------------------
 
   @override
@@ -249,17 +348,17 @@ class _SendScreenState extends State<SendScreen> {
       title: 'Send $_symbol',
       subtitle: sent == null
           ? 'Check the address before you confirm — a sent transfer cannot be reversed.'
-          : 'Your transfer is on its way.',
+          : (_shieldPending
+              ? 'Shielding now — the private transfer sends automatically once it confirms.'
+              : 'Your transfer is on its way.'),
       footer: sent == null
           ? BkButton.primary(
               label: _shielded ? 'Review private send' : 'Review send',
               icon: _shielded ? Icons.lock_rounded : Icons.north_east_rounded,
               loading: _busy,
-              onPressed: (_ready && !_shielded) ? _send : null,
+              onPressed: _ready ? _send : null,
               disabledReason: _shielded
-                  ? 'Private sends reach the shielded pool from the SDK and the '
-                      'chain, but this build cannot yet build the proof on-device '
-                      '— so nothing is broadcast. Switch to Transparent to send now.'
+                  ? 'Enter a shielded address (zblockpk…) and an amount first.'
                   : 'Enter a recipient address and an amount of $_symbol first.',
             )
           : BkButton.primary(
@@ -267,9 +366,27 @@ class _SendScreenState extends State<SendScreen> {
               onPressed: () => Navigator.of(context).maybePop(),
             ),
       scrollable: true,
-      child: sent == null ? _form() : _receipt(sent),
+      child: sent == null
+          ? _form()
+          : (_shieldPending ? _shieldingReceipt(sent) : _receipt(sent)),
     );
   }
+
+  /// Receipt for a queued private send: the BLOCK was shielded and the private
+  /// transfer will fire automatically once the shield confirms.
+  Widget _shieldingReceipt(String txid) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          BkNotice(
+            tone: BkTone.info,
+            icon: Icons.lock_clock_rounded,
+            message:
+                'Shielding your BLOCK (tx $txid). Once it confirms (~10 min), the '
+                'private transfer to the recipient sends automatically. Open the '
+                'Shielded screen to watch progress and let it complete.',
+          ),
+        ],
+      );
 
   Widget _form() {
     return Column(
@@ -331,8 +448,10 @@ class _SendScreenState extends State<SendScreen> {
                 ? 'Private send routes through BLOCK’s native post-quantum '
                     'shielded pool, so the amount is hidden on-chain. It needs a '
                     'shielded address ("zblockpk…", from the recipient’s '
-                    'wallet). On-device proving is still being wired in this build, '
-                    'so a private send cannot be broadcast yet.'
+                    'wallet). If your shielded balance is empty, it first shields '
+                    'your BLOCK and the private transfer completes automatically '
+                    'once that confirms (~10 min). It is irreversible — send a '
+                    'small amount first.'
                 : 'A transparent send is public: the amount and both addresses are '
                     'visible on-chain. Switch to Private to use the shielded pool.',
           ),
