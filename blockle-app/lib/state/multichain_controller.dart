@@ -25,7 +25,11 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../agent/channels.dart' show providerGuides;
 import '../agent/providers.dart' show localPresets;
+import 'package:http/http.dart' as http;
+
 import '../multichain/accounts.dart';
+import '../multichain/backup_client.dart' show kDefaultOrigin;
+import '../multichain/chains/shielded_block_service.dart';
 import '../multichain/chains/chain_adapter.dart';
 import '../multichain/chains/registry.dart';
 import '../multichain/chains/zkas.dart' show ZkasAdapter;
@@ -735,6 +739,55 @@ class MultichainController extends ChangeNotifier {
   /// engine didn't ship on this platform). Deterministic from the mnemonic, so
   /// shielded BLOCK is recoverable from the seed phrase alone (non-custodial).
   String? shieldedBlockAddress() => accounts.shieldedBlockAddress();
+
+  /// Build a [ShieldedBlockService] for the current wallet, or null when
+  /// shielded BLOCK is unavailable (locked, single-key import, or the native
+  /// engine didn't ship). [origin] is the node/API origin (defaults to
+  /// blockle.org); the feed is `GET $origin/api/explorer/shielded/sync` and
+  /// sends submit to `$origin/api/submit`. Owned/spent state persists in the
+  /// wallet's secure storage. Build a fresh one per use — it closes over the
+  /// just-derived keys and is cheap.
+  ShieldedBlockService? shieldedBlockService({String origin = kDefaultOrigin}) {
+    final keys = accounts.shieldedBlockKeys();
+    if (keys == null) return null;
+    final base = origin.replaceFirst(RegExp(r'/+$'), '');
+    return ShieldedBlockService(
+      keys: keys,
+      store: CallbackNoteStore(
+        reader: (k) => _storage.read(key: k),
+        writer: (k, v) => _storage.write(key: k, value: v),
+      ),
+      fetchFeed: () async {
+        final r = await http.get(Uri.parse('$base/api/explorer/shielded/sync'));
+        if (r.statusCode >= 400) {
+          throw Exception('shielded sync feed failed: HTTP ${r.statusCode}');
+        }
+        return ShieldedSyncFeed.fromJson(
+            jsonDecode(r.body) as Map<String, dynamic>);
+      },
+      submitRaw: (rawHex) async {
+        final r = await http.post(
+          Uri.parse('$base/api/submit'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({'raw': rawHex}),
+        );
+        Map<String, dynamic> j = {};
+        try {
+          j = jsonDecode(r.body) as Map<String, dynamic>;
+        } catch (_) {}
+        if (r.statusCode >= 400 || j['error'] != null) {
+          final e = j['error'];
+          final msg = e is Map
+              ? (e['message'] ?? e.toString())
+              : (e ?? 'shielded submit failed');
+          throw Exception(msg.toString());
+        }
+        final res = j['result'] ?? j;
+        if (res is Map && res['txid'] is String) return res['txid'] as String;
+        return '';
+      },
+    );
+  }
 
   /// Speed up ZKas sync for the CURRENT wallet by scanning only from the earliest
   /// date it could hold shielded funds. The date is mapped conservatively (biased
