@@ -350,7 +350,13 @@ class ShieldedBlockService {
       fee: fee,
       leavesHex: f.leavesHex,
     );
-    await submitRaw(built.txHex); // submit first; persist only on acceptance
+    // Persist the CHANGE note's secrets BEFORE submitting. Change is a fresh
+    // note with randomly-generated (OsRng) secrets returned only here — and it
+    // has no on-chain memo, so if we drop it the remainder is both invisible AND
+    // unspendable (stranded forever). A persisted change note whose tx never
+    // lands is harmless: its commitment just won't appear as a leaf.
+    if (built.change.value > 0) await _addSelfNote(built.change);
+    await submitRaw(built.txHex);
     await _markSpent(note.nullifier);
     return built.txid;
   }
@@ -388,7 +394,11 @@ class ShieldedBlockService {
       fee: fee,
       leavesHex: f.leavesHex,
     );
-    await submitRaw(built.txHex); // submit first; persist only on acceptance
+    // Persist the private CHANGE note's secrets BEFORE submitting — same reason
+    // as _transfer: random (OsRng) secrets returned only here, no on-chain memo,
+    // so dropping it strands the remainder (this is the 1.0666→0.0666 bug).
+    if (built.change.value > 0) await _addSelfNote(built.change);
+    await submitRaw(built.txHex);
     await _markSpent(note.nullifier);
     return built.txid;
   }

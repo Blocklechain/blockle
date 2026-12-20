@@ -1,6 +1,7 @@
 // ShieldedBlockService: scan a synthetic /shielded/sync feed into a balance,
 // and send (assemble + submit) against it. Uses the real native engine via the
 // host dylib (set BLOCKLE_SHIELDED_FFI_DYLIB) so the whole path is exercised.
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -123,8 +124,8 @@ void main() {
       final recipient = ffi.keygenFromRoot(List<int>.filled(32, 12));
 
       // Empty shielded pool: no notes to us yet.
-      var feed = ShieldedSyncFeed(
-          height: 1, anchor: '', leaves: const [], notes: const []);
+      var feed = const ShieldedSyncFeed(
+          height: 1, anchor: '', leaves: [], notes: []);
       final submitted = <String>[];
       String? shieldCommitment;
       final svc = ShieldedBlockService(
@@ -178,8 +179,8 @@ void main() {
       final me = ffi.keygenFromRoot(List<int>.filled(32, 31));
       final recipient = ffi.keygenFromRoot(List<int>.filled(32, 32));
 
-      var feed = ShieldedSyncFeed(
-          height: 1, anchor: '', leaves: const [], notes: const []);
+      var feed = const ShieldedSyncFeed(
+          height: 1, anchor: '', leaves: [], notes: []);
       String? shieldCommitment;
       final svc = ShieldedBlockService(
         keys: me,
@@ -231,9 +232,10 @@ void main() {
       );
 
       final submitted = <String>[];
+      final store = MemoryNoteStore();
       final svc = ShieldedBlockService(
         keys: me,
-        store: MemoryNoteStore(),
+        store: store,
         fetchFeed: () async => feed,
         submitRaw: (raw) async {
           submitted.add(raw);
@@ -249,9 +251,30 @@ void main() {
       expect(submitted.length, 1);
       expect(txid, isNotEmpty);
 
-      // The spent note drops from the shielded balance.
-      final after = await svc.scan(feed);
-      expect(after.total, 0);
+      // The spent note drops; against the ORIGINAL feed the balance is 0 (the
+      // 300 change isn't a leaf there yet).
+      expect((await svc.scan(feed)).total, 0);
+
+      // Regression (the 1.0666→0.0666 bug): the 300 private CHANGE note's secrets
+      // must be persisted — not discarded — so the remainder stays spendable.
+      final selfRaw = await store.read('shielded_block_self_notes');
+      expect(selfRaw, isNotNull, reason: 'change note must be persisted');
+      final tracked = (jsonDecode(selfRaw!) as List)
+          .map((e) => e as Map<String, dynamic>)
+          .toList();
+      final change = tracked.firstWhere((e) => (e['value'] as num).toInt() == 300,
+          orElse: () => <String, dynamic>{});
+      expect(change.isNotEmpty, isTrue, reason: 'change note (300) must be kept');
+
+      // Once the change commitment confirms as a leaf, the balance reflects it:
+      // value conserved (1000 → 600 out + 100 fee + 300 private change).
+      final feed2 = ShieldedSyncFeed(
+        height: 6,
+        anchor: 'dd',
+        leaves: [change['commitment'] as String],
+        notes: const [],
+      );
+      expect((await svc.scan(feed2)).total, 300);
     }, skip: skip);
   });
 }
