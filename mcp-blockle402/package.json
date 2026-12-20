@@ -1,0 +1,19 @@
+{
+  "name": "@blockle/mcp-blockle402",
+  "version": "0.1.0",
+  "description": "MCP server for Blockle402 — discover, list, convert to BLOCK, and pay for services in native BLOCK over x402.",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "bin": { "blockle402-mcp": "src/index.js" },
+  "files": ["src", "server.json", "README.md"],
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node src/index.js", "smoke": "node test/smoke.js" },
+  "keywords": ["mcp", "x402", "blockle", "block", "ai-agents", "payments", "agent-commerce"],
+  "homepage": "https://402.blockle.org",
+  "repository": { "type": "git", "url": "https://github.com/Blocklechain/blockle" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "zod": "^3.23.8"
+  }
+}

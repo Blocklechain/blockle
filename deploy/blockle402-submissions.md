@@ -42,25 +42,21 @@ Apify Store, Product Hunt, BetaList, and the agent-directory batch at
 https://getleadwave.io/list-of-ai-agent-directories. (Skip any that charge or
 require low-value backlinks.)
 
-## E. MCP registry (needs the MCP server built first — roadmap)
-The official MCP registry (https://registry.modelcontextprotocol.io) publishes a
-server via `mcp-publisher` + a `server.json`. This requires the **blockle402 MCP
-server** (tools: `discover_services`, `list_service`, `convert`, `pay`,
-`get_stats`) — not yet built. Draft `server.json` once it exists:
-```json
-{
-  "name": "io.blockle/blockle402",
-  "description": "Pay for APIs and services in native BLOCK over x402; discover and list agent-payable services.",
-  "repository": { "url": "https://github.com/Blocklechain/blockle", "source": "github" },
-  "version": "0.1.0",
-  "websiteUrl": "https://402.blockle.org"
-}
-```
-Publishing to the official registry → Glama / mcp.directory ingest automatically;
-Smithery via https://smithery.ai/new.
+## E. MCP registry — MCP SERVER BUILT ✅ (ready to publish; awaiting go)
+The **blockle402 MCP server is built** at `mcp-blockle402/` (`@blockle/mcp-blockle402`)
+— tools `discover_services`, `list_service`, `convert_quote`, `get_pay_challenge`,
+`submit_block_payment`, `get_stats`. Smoke-tested against live production; MCP SDK
+API validated. `server.json` is included. To publish:
+1. `npm publish` `@blockle/mcp-blockle402` (public).
+2. Register with the official registry (https://registry.modelcontextprotocol.io)
+   via `mcp-publisher` + the included `server.json`; verify the `io.blockle`
+   namespace (GitHub/DNS). Glama / mcp.directory ingest automatically; Smithery via
+   https://smithery.ai/new. **Needs your go** (publishing a public package + the
+   namespace verification is an outward step).
 
 ---
-### What I need from you to proceed (per target)
-- **GitHub (A, C):** which GitHub account should open the PR / own the repos? (I prepare the PR; you or I push from an authorized account.)
-- **Directories (B, D):** a yes per directory; some need an email/contact — that's yours to provide (I won't use personal contact info without your OK).
-- **MCP (E):** approve building the MCP server, then I prepare the registry publish.
+### STATUS / what's left per target
+- **GitHub (A):** ✅ DONE — PR opened from **Blocklechain**: https://github.com/xpaysh/awesome-x402/pull/2747
+- **GitHub topics (C):** awaiting your OK to tag the `Blocklechain/blockle` repo with `x402`/`ai-agents`/`payments`.
+- **Directories (B, D):** prepared with contact **alex@blockle.org**. These are WEB FORMS / email — I can't auto-submit them from here; paste the blurb per site, or I can draft a per-site email from alex@blockle.org for the ones that accept email submissions (I will not SEND email without your explicit go).
+- **MCP (E):** ✅ server built + tested — awaiting your go to `npm publish` + register (namespace verification is yours).

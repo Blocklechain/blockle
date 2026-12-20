@@ -1,0 +1,19 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.blockle/blockle402",
+  "description": "Pay for APIs and services in native BLOCK over x402; discover, list, and convert-to-BLOCK for AI agents.",
+  "version": "0.1.0",
+  "websiteUrl": "https://402.blockle.org",
+  "repository": {
+    "url": "https://github.com/Blocklechain/blockle",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@blockle/mcp-blockle402",
+      "version": "0.1.0",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}
