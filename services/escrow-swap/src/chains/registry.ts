@@ -7,6 +7,9 @@ import { EvmHotSigner, HttpEvmRpc, deriveEvmKey, type SettledTag } from "./evm";
 import { SolanaHotSigner } from "./solana";
 import { UtxoHotSigner } from "./utxo";
 import { EVM_CHAINS } from "./families";
+import { blockChainEnv, makeBlockHotSigner } from "./block";
+import { kaspaChainEnv, makeKaspaHotSigner } from "./kaspa";
+import { zkasChainEnv, makeZkasHotSigner } from "./zkas";
 
 /** Native symbol per EVM chain (the family list lives in families.ts, the single
  *  source of truth also used to key the shared deposit-index sequence). One hot
@@ -108,6 +111,48 @@ export function buildSigners(): BuildResult {
       addresses[chain] = s.address;
     } catch (e) {
       console.error(`[escrow-swap] utxo(${chain}) signer init failed: ${(e as Error).message}`);
+    }
+  }
+
+  // --- BLOCK (ML-DSA, single shared hot address; signer wraps @blockle/agent-sdk) ---
+  {
+    const blockEnv = blockChainEnv(process.env);
+    if (blockEnv) {
+      try {
+        const s = makeBlockHotSigner(blockEnv, { siteUrl: env("ESCROW_SITE_BLOCK") });
+        signers.set("block", s);
+        addresses["block"] = s.address();
+      } catch (e) {
+        console.error(`[escrow-swap] block signer init failed: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  // --- KASPA (secp256k1 Schnorr, single shared hot address; via kaspa-wasm) ---
+  {
+    const kaspaEnv = kaspaChainEnv(process.env);
+    if (kaspaEnv) {
+      try {
+        const s = makeKaspaHotSigner(kaspaEnv);
+        signers.set("kaspa", s);
+        addresses["kaspa"] = s.address();
+      } catch (e) {
+        console.error(`[escrow-swap] kaspa signer init failed: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  // --- ZKAS (shielded Orchard; thin client to a loopback zkas-walletd that holds
+  //     the seed + proves — this process never sees the key) ---
+  {
+    const zkasEnv = zkasChainEnv(process.env);
+    if (zkasEnv) {
+      try {
+        signers.set("zkas", makeZkasHotSigner(zkasEnv));
+        // address is resolved lazily from walletd on first use; not logged here.
+      } catch (e) {
+        console.error(`[escrow-swap] zkas signer init failed: ${(e as Error).message}`);
+      }
     }
   }
 
