@@ -1116,6 +1116,10 @@ fn route(
         "/markets" => ("200 OK", "text/html; charset=utf-8", page_markets().into_bytes()),
         // ---- Merchant portal (/business) ----
         "/business" => ("200 OK", "text/html; charset=utf-8", page_business().into_bytes()),
+        "/business/terms" => ("200 OK", "text/html; charset=utf-8", page_merchant_terms().into_bytes()),
+        "/business/directory" | "/marketplace" => {
+            ("200 OK", "text/html; charset=utf-8", page_business_directory().into_bytes())
+        }
         "/business/admin" => ("200 OK", "text/html; charset=utf-8", page_business_admin().into_bytes()),
         p if p.starts_with("/business/store/") => {
             let slug = url_decode(&p["/business/store/".len()..]);
@@ -1587,123 +1591,136 @@ const WORLD_SHOT2: &[u8] = include_bytes!("assets/world-quest.jpg");
 
 const CSS: &str = r#"
 :root{
-  --bg:#0a0b0e; --bg2:#0e1014; --surface:#13151a; --surface2:#181b21;
-  --border:#23262e; --border2:#2e323c;
-  --ink:#f2f4f8; --ink2:#b7bcc8; --muted:#7d8495;
-  --accent:#3987e5; --accent2:#6da7ec; --accent-dim:rgba(57,135,229,.12);
-  --good:#0ca30c; --warn:#fab219; --crit:#d03b3b;
-  --mono:ui-monospace,'SF Mono','Cascadia Code',Menlo,monospace;
-  --r:12px; --r-sm:8px;
+  --bg:#0a0b0d; --bg2:#0e1014; --surface:#111318; --surface2:#171a21;
+  --border:#242835; --border2:#30343f;
+  --ink:#e9edf4; --ink2:#9aa3b2; --muted:#6a7484;
+  --accent:#4d8bff; --accent2:#7aa6ff; --accent-dim:rgba(77,139,255,.12); --accent-ink:#06101f;
+  --good:#22c58b; --warn:#f5b544; --crit:#ff5a5f;
+  --font-display:'Space Grotesk','Clash Display',system-ui,-apple-system,'Segoe UI',sans-serif;
+  --font-body:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,system-ui,sans-serif;
+  --mono:'JetBrains Mono','SF Mono','Cascadia Code',ui-monospace,Menlo,Consolas,monospace;
+  --r:14px; --r-sm:10px;
+  --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px -12px rgba(0,0,0,.5);
   /* per-lane wayfinding dots — fixed mid-lightness hues readable on --surface in both themes (decorative, paired with text; share bar itself uses --accent) */
   --lane-native:#8b5cf6;--lane-sha256d:#3987e5;--lane-scrypt:#0ca30c;--lane-x11:#e5679a;--lane-blake2b:#fab219;--lane-blake2s:#d98a1f;--lane-blake3:#14b8c4;--lane-eaglesong:#d03b3b;--lane-kheavyhash:#6d5ae5;--lane-equihash:#2a9d8f;
   color-scheme:dark;
 }
-/* Light theme — tokens only, so every component (which uses var()) follows along.
+/* Light theme — tuned, not an invert. Tokens only, so every component (which uses var()) follows.
    Default = OS preference; the nav toggle stamps data-theme on <html> to override. */
 @media (prefers-color-scheme:light){
   :root:not([data-theme=dark]){
-    --bg:#f6f8fc; --bg2:#eef2f8; --surface:#ffffff; --surface2:#f4f7fb;
-    --border:#e2e8f1; --border2:#d2dae6;
-    --ink:#0d1420; --ink2:#38414f; --muted:#64708a;
-    --accent:#2f6bf0; --accent2:#2a5fd0; --accent-dim:rgba(47,107,240,.10);
+    --bg:#f6f7f9; --bg2:#eef1f6; --surface:#ffffff; --surface2:#f0f2f5;
+    --border:#e4e7ee; --border2:#d4dae4;
+    --ink:#0e1116; --ink2:#515a68; --muted:#7b8494;
+    --accent:#2f6bf0; --accent2:#2a5fd0; --accent-dim:rgba(47,107,240,.10); --accent-ink:#ffffff;
     color-scheme:light;
   }
 }
 :root[data-theme=light]{
-  --bg:#f6f8fc; --bg2:#eef2f8; --surface:#ffffff; --surface2:#f4f7fb;
-  --border:#e2e8f1; --border2:#d2dae6;
-  --ink:#0d1420; --ink2:#38414f; --muted:#64708a;
-  --accent:#2f6bf0; --accent2:#2a5fd0; --accent-dim:rgba(47,107,240,.10);
+  --bg:#f6f7f9; --bg2:#eef1f6; --surface:#ffffff; --surface2:#f0f2f5;
+  --border:#e4e7ee; --border2:#d4dae4;
+  --ink:#0e1116; --ink2:#515a68; --muted:#7b8494;
+  --accent:#2f6bf0; --accent2:#2a5fd0; --accent-dim:rgba(47,107,240,.10); --accent-ink:#ffffff;
   color-scheme:light;
 }
 :root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
 body{background:var(--bg);color:var(--ink);margin:0;
-  font:15px/1.65 system-ui,-apple-system,'Segoe UI',sans-serif;
+  font:15px/1.6 var(--font-body);
   -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-::selection{background:rgba(57,135,229,.35)}
-a{color:var(--accent2);text-decoration:none}
-a:hover{color:#8ebcf2}
-h1{font-size:clamp(1.7rem,3.5vw,2.4rem);font-weight:700;letter-spacing:-.03em;margin:.2rem 0 .6rem;line-height:1.15}
-h2{font-size:1.05rem;font-weight:600;letter-spacing:-.01em;margin:2.8rem 0 1rem;
-  padding-bottom:.55rem;border-bottom:1px solid var(--border);
-  display:flex;align-items:center;gap:.5rem;color:var(--ink)}
-code{font-family:var(--mono);font-size:.86em;background:var(--surface);
-  border:1px solid var(--border);border-radius:5px;padding:.1em .35em}
-pre{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
+::selection{background:rgba(77,139,255,.30)}
+a{color:var(--accent2);text-decoration:none;transition:color .15s}
+a:hover{color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+h1{font-family:var(--font-display);font-size:clamp(1.9rem,3.6vw,2.6rem);font-weight:700;
+  letter-spacing:-.025em;margin:.2rem 0 .6rem;line-height:1.14;text-wrap:balance}
+h2{font-family:var(--font-display);font-size:1.15rem;font-weight:600;letter-spacing:-.01em;
+  margin:2.8rem 0 1rem;padding-bottom:.6rem;border-bottom:1px solid var(--border);
+  display:flex;align-items:center;gap:.5rem;color:var(--ink);text-wrap:balance}
+code{font-family:var(--mono);font-size:.86em;background:var(--surface2);
+  border:1px solid var(--border);border-radius:6px;padding:.1em .38em}
+pre{background:var(--surface2);border:1px solid var(--border);border-radius:var(--r);
   padding:1.1rem 1.25rem;overflow-x:auto;font-size:.84rem;line-height:1.7;margin:1rem 0}
 pre code{background:none;border:none;padding:0}
 
 /* ---- nav ---- */
-nav{position:sticky;top:0;z-index:50;display:flex;gap:.25rem .3rem;align-items:center;
-  flex-wrap:wrap;row-gap:.15rem;
-  padding:.6rem clamp(1rem,4vw,2.5rem);
-  background:rgba(10,11,14,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+nav{position:sticky;top:0;z-index:50;display:flex;gap:.2rem .3rem;align-items:center;
+  flex-wrap:wrap;row-gap:.15rem;min-height:60px;
+  padding:.55rem clamp(1rem,4vw,2.25rem);
+  background:color-mix(in srgb,var(--bg) 82%,transparent);
+  backdrop-filter:blur(14px) saturate(1.3);-webkit-backdrop-filter:blur(14px) saturate(1.3);
   border-bottom:1px solid var(--border)}
-nav .brand{font-weight:700;font-size:1rem;letter-spacing:-.02em;color:var(--ink);
-  margin-right:1.2rem;display:flex;align-items:center;gap:.5rem}
+nav .brand{font-family:var(--font-display);font-weight:700;font-size:1.02rem;letter-spacing:-.02em;
+  color:var(--ink);margin-right:1.1rem;display:flex;align-items:center;gap:.55rem}
 nav .brand .hex{color:var(--accent);font-size:1.15rem}
-nav .brand img{width:24px;height:24px;border-radius:6px;display:block}
-nav a:not(.brand){color:var(--muted);font-size:.86rem;font-weight:500;
-  padding:.38rem .7rem;border-radius:7px;transition:all .15s}
+nav .brand img{width:24px;height:24px;border-radius:7px;display:block}
+nav a:not(.brand){color:var(--ink2);font-size:.88rem;font-weight:500;
+  padding:.42rem .72rem;border-radius:9px;transition:color .15s,background .15s}
 nav a:not(.brand):hover{color:var(--ink);background:var(--surface)}
-nav a.active{color:var(--ink);background:var(--surface)}
+nav a.active{color:var(--ink);background:var(--surface);box-shadow:inset 0 0 0 1px var(--border)}
 nav .spacer{flex:1}
 nav::-webkit-scrollbar{display:none}
 nav a{flex:0 0 auto}
-nav .themebtn{flex:0 0 auto;margin-left:.4rem;width:34px;height:34px;border-radius:8px;
+nav a.btn.primary{color:var(--accent-ink)}
+nav a.btn.primary:hover{color:var(--accent-ink)}
+nav .themebtn{flex:0 0 auto;margin-left:.3rem;width:36px;height:36px;border-radius:10px;
+  display:inline-flex;align-items:center;justify-content:center;
   border:1px solid var(--border);background:var(--surface);color:var(--ink);cursor:pointer;
   font-size:.95rem;line-height:1;transition:border-color .15s,background .15s}
-nav .themebtn:hover{border-color:var(--accent)}
+nav .themebtn:hover{border-color:var(--accent);background:var(--surface2)}
 
-main{max-width:1120px;margin:0 auto;padding:2.2rem clamp(1rem,4vw,2.5rem) 3rem}
+main{max-width:1120px;margin:0 auto;padding:2.4rem clamp(1rem,4vw,2.5rem) 3rem}
 
 /* ---- hero ---- */
-.hero{position:relative;padding:3.5rem 0 2.5rem;text-align:left}
-.hero::before{content:'';position:absolute;inset:-40% -20% auto;height:420px;
-  background:radial-gradient(600px 260px at 28% 30%,rgba(57,135,229,.16),transparent 70%),
-             radial-gradient(500px 240px at 75% 10%,rgba(12,163,12,.07),transparent 70%);
+.hero{position:relative;padding:3.6rem 0 2.6rem;text-align:left}
+.hero::before{content:'';position:absolute;inset:-40% -20% auto;height:440px;
+  background:radial-gradient(600px 280px at 26% 28%,rgba(77,139,255,.18),transparent 70%),
+             radial-gradient(520px 240px at 78% 8%,rgba(77,139,255,.06),transparent 72%);
   pointer-events:none}
-.hero h1{font-size:clamp(2.2rem,5.5vw,3.4rem);margin:0 0 1rem;max-width:46rem}
+.hero h1{font-size:clamp(2.3rem,5.6vw,3.5rem);margin:0 0 1.05rem;max-width:46rem}
 .hero .herologo{position:absolute;right:0;top:1.5rem;width:clamp(120px,16vw,210px);
-  border-radius:24px;border:1px solid var(--border);box-shadow:0 20px 60px rgba(12,163,12,.15);opacity:.95}
+  border-radius:24px;border:1px solid var(--border);box-shadow:var(--shadow);opacity:.96}
 @media(max-width:900px){.hero .herologo{display:none}}
-.hero .grad{background:linear-gradient(92deg,#8ebcf2,#3987e5 45%,#56c596);
+.hero .grad{background:linear-gradient(94deg,var(--accent2),var(--accent) 55%);
   -webkit-background-clip:text;background-clip:text;color:transparent}
-.hero .lede{font-size:1.1rem;color:var(--ink2);max-width:40rem;margin:0 0 1.8rem}
+.hero .lede{font-size:1.14rem;color:var(--ink2);max-width:40rem;margin:0 0 1.8rem;line-height:1.6}
 .cta{display:flex;gap:.7rem;flex-wrap:wrap;margin:1.4rem 0}
 
 .btn{display:inline-flex;align-items:center;gap:.45rem;font-size:.9rem;font-weight:600;
-  padding:.6rem 1.15rem;border-radius:9px;border:1px solid var(--border2);
-  background:var(--surface);color:var(--ink);transition:all .15s}
+  padding:.62rem 1.15rem;border-radius:var(--r-sm);border:1px solid var(--border2);
+  background:transparent;color:var(--ink);transition:border-color .15s,background .15s,transform .12s,color .15s}
 .btn:hover{border-color:var(--accent);color:var(--ink);transform:translateY(-1px)}
-.btn.primary{background:linear-gradient(180deg,#3f8fee,#2a6fc4);border-color:transparent;color:#fff;
-  box-shadow:0 4px 16px rgba(57,135,229,.28)}
-.btn.primary:hover{filter:brightness(1.08);color:#fff}
+.btn.primary{background:var(--accent);border-color:transparent;color:var(--accent-ink);
+  box-shadow:0 4px 16px -4px rgba(77,139,255,.4)}
+.btn.primary:hover{filter:brightness(1.07);color:var(--accent-ink)}
 
 /* ---- terminal ---- */
-.term{background:#0c0e12;border:1px solid var(--border);border-radius:var(--r);
-  margin:2rem 0;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.45)}
+.term{background:var(--surface2);border:1px solid var(--border);border-radius:var(--r);
+  margin:2rem 0;overflow:hidden;box-shadow:var(--shadow)}
 .term-bar{display:flex;align-items:center;gap:.4rem;padding:.6rem .9rem;
   background:var(--surface);border-bottom:1px solid var(--border)}
 .term-bar i{width:11px;height:11px;border-radius:50%;display:inline-block}
 .term-bar i:nth-child(1){background:#ff5f57}.term-bar i:nth-child(2){background:#febc2e}.term-bar i:nth-child(3){background:#28c840}
 .term-bar span{margin-left:.6rem;color:var(--muted);font:500 .74rem var(--mono)}
 .term pre{border:none;border-radius:0;margin:0;background:transparent;padding:1.1rem 1.25rem}
-.t-dim{color:var(--muted)}.t-ok{color:#56c596}.t-accent{color:var(--accent2)}.t-warn{color:var(--warn)}
+.t-dim{color:var(--muted)}.t-ok{color:var(--good)}.t-accent{color:var(--accent2)}.t-warn{color:var(--warn)}
 
 /* ---- cards / stat tiles ---- */
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:.8rem;margin:1.4rem 0}
-.card{background:linear-gradient(180deg,var(--surface2),var(--surface));
-  border:1px solid var(--border);border-radius:var(--r);padding:1.05rem 1.15rem;
-  transition:border-color .15s,transform .15s}
-.card:hover{border-color:var(--border2);transform:translateY(-2px)}
-.card .v{font-size:1.5rem;font-weight:700;letter-spacing:-.02em;line-height:1.2}
-.card .k{color:var(--muted);font-size:.72rem;font-weight:600;text-transform:uppercase;
-  letter-spacing:.08em;margin-top:.3rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(172px,1fr));gap:.85rem;margin:1.5rem 0}
+.card{background:var(--surface);
+  border:1px solid var(--border);border-radius:var(--r);padding:1.1rem 1.2rem;position:relative;
+  transition:border-color .15s,transform .15s,background .15s}
+.card::before{content:'';position:absolute;left:1.2rem;right:1.2rem;top:0;height:2px;border-radius:0 0 3px 3px;
+  background:var(--accent);opacity:0;transition:opacity .15s}
+.card:hover{border-color:var(--border2);background:var(--surface2);transform:translateY(-2px)}
+.card:hover::before{opacity:.9}
+.card .v{font-family:var(--font-display);font-size:1.55rem;font-weight:700;letter-spacing:-.02em;
+  line-height:1.2;font-variant-numeric:tabular-nums}
+.card .k{color:var(--muted);font-size:.7rem;font-weight:600;text-transform:uppercase;
+  letter-spacing:.08em;margin-top:.35rem}
 /* explorer: provenance tag inside a stat card */
-.card .tag{display:inline-block;margin-top:.35rem;font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);border:1px solid var(--border2);border-radius:5px;padding:.05rem .4rem}
+.card .tag{display:inline-block;margin-top:.35rem;font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);border:1px solid var(--border2);border-radius:6px;padding:.05rem .4rem}
 /* explorer: per-lane share bar (single visual axis = block share; fill uses --accent token, only the width is inline) */
 .lbar{position:relative;height:10px;min-width:60px;background:var(--bg2);border:1px solid var(--border);border-radius:5px;overflow:hidden}
 .lbar>i{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:0 4px 4px 0;min-width:2px;display:block}
@@ -1712,51 +1729,56 @@ td.barcell{width:34%;min-width:150px}
 .ldot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:.45rem;vertical-align:middle;background:var(--accent)}
 .lcell{white-space:nowrap}
 
-.features{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:.9rem;margin:1.4rem 0}
+.features{display:grid;grid-template-columns:repeat(auto-fit,minmax(244px,1fr));gap:.9rem;margin:1.5rem 0}
 .feature{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
-  padding:1.2rem 1.3rem;transition:border-color .15s}
-.feature:hover{border-color:var(--border2)}
-.feature .fi{font-size:1.3rem;margin-bottom:.5rem}
+  padding:1.25rem 1.35rem;transition:border-color .15s,transform .15s}
+.feature:hover{border-color:var(--border2);transform:translateY(-2px)}
+.feature .fi{font-size:1.3rem;margin-bottom:.5rem;color:var(--accent)}
 .icon{width:1em;height:1em;display:inline-block;vertical-align:-.14em;flex:none}
-.feature b{display:block;font-size:.95rem;margin-bottom:.3rem}
-.feature p{color:var(--muted);font-size:.86rem;margin:0}
+.feature b{font-family:var(--font-display);display:block;font-size:.98rem;margin-bottom:.35rem}
+.feature p{color:var(--muted);font-size:.86rem;margin:0;line-height:1.55}
+
+/* ---- eyebrow / labels ---- */
+.eyebrow{display:inline-block;font-family:var(--mono);font-size:.72rem;font-weight:600;
+  letter-spacing:.12em;text-transform:uppercase;color:var(--accent);margin-bottom:.4rem}
 
 /* ---- tables ---- */
 table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.89rem;
   background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
   overflow:hidden;display:table}
 th{color:var(--muted);text-align:left;font-weight:600;text-transform:uppercase;
-  font-size:.7rem;letter-spacing:.07em;background:var(--bg2)}
-td,th{border-bottom:1px solid var(--border);padding:.65rem .9rem}
+  font-size:.68rem;letter-spacing:.08em;background:var(--bg2)}
+td,th{border-bottom:1px solid var(--border);padding:.66rem .9rem}
+td{font-variant-numeric:tabular-nums}
 tr:last-child td{border-bottom:none}
 tbody tr,table tr{transition:background .12s}
-table tr:hover td{background:rgba(255,255,255,.022)}
+table tr:hover td{background:var(--surface2)}
 td.mono,.mono{font-family:var(--mono);font-size:.84rem;font-variant-numeric:tabular-nums}
 @media(max-width:760px){table{display:block;overflow-x:auto;white-space:nowrap}}
 
 /* ---- status pills & badges ---- */
 .pill{display:inline-flex;align-items:center;gap:.4rem;font-size:.76rem;font-weight:600;
-  padding:.18rem .6rem;border-radius:999px;border:1px solid var(--border2);white-space:nowrap}
+  padding:.2rem .62rem;border-radius:999px;border:1px solid var(--border2);white-space:nowrap}
 .pill i{width:7px;height:7px;border-radius:50%;display:inline-block}
-.pill.ok{color:#4ade80;border-color:rgba(12,163,12,.4);background:rgba(12,163,12,.08)}
-.pill.ok i{background:var(--good);box-shadow:0 0 8px rgba(12,163,12,.6)}
-.pill.ver{color:#8ebcf2;border-color:rgba(57,135,229,.4);background:var(--accent-dim)}
-.pill.ver i{background:var(--accent);box-shadow:0 0 8px rgba(57,135,229,.6)}
-.pill.off{color:#f0948f;border-color:rgba(208,59,59,.4);background:rgba(208,59,59,.08)}
+.pill.ok{color:var(--good);border-color:color-mix(in srgb,var(--good) 45%,transparent);background:color-mix(in srgb,var(--good) 10%,transparent)}
+.pill.ok i{background:var(--good);box-shadow:0 0 8px color-mix(in srgb,var(--good) 60%,transparent)}
+.pill.ver{color:var(--accent2);border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:var(--accent-dim)}
+.pill.ver i{background:var(--accent);box-shadow:0 0 8px color-mix(in srgb,var(--accent) 60%,transparent)}
+.pill.off{color:var(--crit);border-color:color-mix(in srgb,var(--crit) 45%,transparent);background:color-mix(in srgb,var(--crit) 10%,transparent)}
 .pill.off i{background:var(--crit)}
-.badge{display:inline-block;border:1px solid var(--border2);border-radius:6px;
+.badge{display:inline-block;border:1px solid var(--border2);border-radius:7px;
   padding:.08rem .5rem;font-size:.72rem;font-weight:600;color:var(--muted);
   text-transform:uppercase;letter-spacing:.05em}
 
 .sub{color:var(--ink2);max-width:52rem}
 .note{border:1px solid var(--border);border-left:3px solid var(--warn);
   border-radius:var(--r-sm);background:var(--surface);
-  padding:.75rem 1rem;color:var(--ink2);margin:1.2rem 0;font-size:.88rem}
+  padding:.8rem 1.05rem;color:var(--ink2);margin:1.2rem 0;font-size:.88rem;line-height:1.55}
 
 /* ---- forms ---- */
 input,select{background:var(--surface);border:1px solid var(--border2);color:var(--ink);
-  padding:.5rem .75rem;border-radius:8px;font-size:.88rem;outline:none;transition:border-color .15s}
-input:focus,select:focus{border-color:var(--accent)}
+  padding:.52rem .78rem;border-radius:var(--r-sm);font-size:.88rem;font-family:inherit;outline:none;transition:border-color .15s}
+input:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-dim)}
 input::placeholder{color:var(--muted)}
 button.btn{cursor:pointer;font:inherit;font-weight:600;font-size:.88rem}
 form.filters{display:flex;gap:.6rem;flex-wrap:wrap;margin:1.2rem 0;align-items:center}
@@ -1764,37 +1786,51 @@ form.filters{display:flex;gap:.6rem;flex-wrap:wrap;margin:1.2rem 0;align-items:c
 /* ---- charts ---- */
 .chart{position:relative;background:var(--surface);border:1px solid var(--border);
   border-radius:var(--r);padding:.9rem 1rem .5rem;margin:.8rem 0 1.4rem}
-.chart .ct{color:var(--muted);font-size:.72rem;font-weight:600;text-transform:uppercase;letter-spacing:.07em;margin-bottom:.4rem}
+.chart .ct{color:var(--muted);font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.08em;margin-bottom:.4rem}
 svg.spark{width:100%;height:92px;display:block;overflow:visible}
-.tip{position:absolute;pointer-events:none;background:#1d2027;border:1px solid var(--border2);
-  border-radius:7px;padding:.3rem .6rem;font:600 .76rem var(--mono);color:var(--ink);
-  transform:translate(-50%,-130%);white-space:nowrap;opacity:0;transition:opacity .1s;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.tip{position:absolute;pointer-events:none;background:var(--surface2);border:1px solid var(--border2);
+  border-radius:8px;padding:.3rem .6rem;font:600 .76rem var(--mono);color:var(--ink);
+  transform:translate(-50%,-130%);white-space:nowrap;opacity:0;transition:opacity .1s;box-shadow:var(--shadow)}
 
+/* ---- footer ---- */
 footer{color:var(--muted);border-top:1px solid var(--border);margin-top:4rem;
-  padding:1.8rem clamp(1rem,4vw,2.5rem);font-size:.83rem;max-width:1120px;margin-left:auto;margin-right:auto}
+  padding:2.4rem clamp(1rem,4vw,2.5rem) 2.6rem;font-size:.83rem;max-width:1120px;margin-left:auto;margin-right:auto}
+footer .fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1.6rem 2rem;margin-bottom:1.8rem}
+footer .fgrid>div{display:flex;flex-direction:column;gap:.1rem}
+footer .fgrid h4{font-family:var(--mono);font-size:.68rem;text-transform:uppercase;letter-spacing:.1em;
+  color:var(--muted);margin:0 0 .65rem;font-weight:600}
+footer .fgrid a{display:block;color:var(--ink2);font-size:.85rem;padding:.16rem 0;transition:color .15s}
+footer .fgrid a:hover{color:var(--ink)}
+footer .flegal{border-top:1px solid var(--border);padding-top:1.2rem;line-height:1.7;color:var(--muted)}
+footer .flegal a{color:var(--muted)}
+footer .flegal a:hover{color:var(--ink)}
+
+/* ---- motion ---- */
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 
 /* ---- mobile ---- */
 @media(max-width:700px){
-  nav{gap:.1rem;padding:.55rem .8rem}
+  nav{gap:.1rem;padding:.55rem .8rem;min-height:54px}
   nav .brand{margin-right:.5rem}
-  nav a:not(.brand){padding:.5rem .55rem;font-size:.82rem}
-  main{padding:1.4rem .95rem 2.2rem}
+  nav a:not(.brand){padding:.5rem .55rem;font-size:.84rem}
+  main{padding:1.5rem .95rem 2.2rem}
   .hero{padding:2rem 0 1.4rem}
-  .hero .lede{font-size:.98rem}
+  .hero .lede{font-size:1rem}
   h2{margin:2rem 0 .8rem}
-  .cta .btn{flex:1 1 auto;justify-content:center;min-width:8.5rem;padding:.7rem 1rem}
-  .term{margin:1.4rem 0;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+  .cta .btn{flex:1 1 auto;justify-content:center;min-width:8.5rem;padding:.72rem 1rem}
+  .term{margin:1.4rem 0}
   .term pre{font-size:.72rem;padding:.85rem .9rem}
   .cards{grid-template-columns:repeat(2,1fr);gap:.6rem}
-  .card{padding:.85rem .9rem}
-  .card .v{font-size:1.25rem}
+  .card{padding:.9rem .95rem}
+  .card .v{font-size:1.3rem}
   .features{grid-template-columns:1fr}
   .chart{padding:.7rem .7rem .4rem}
   form.filters{gap:.5rem}
   form.filters input,form.filters select{flex:1 1 8rem;min-width:0}
   td,th{padding:.55rem .65rem}
   pre{padding:.85rem .95rem;font-size:.78rem}
-  footer{padding:1.4rem .95rem}
+  footer{padding:1.8rem .95rem}
+  footer .fgrid{gap:1.3rem 1.4rem}
 }
 "#;
 
@@ -1968,17 +2004,21 @@ fn page_shell_seo(title: &str, desc: &str, canonical_path: &str, head_extra: &st
 <script>(function(){{try{{var t=localStorage.getItem('blk-theme');if(t)document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}}})();</script>
 </head><body>
 <nav><a class="brand" href="/"><img src="/logo-mark.png" alt="Blockle logo">blockle</a>
-<a href="/copilot" style="color:#4d8bff;font-weight:700">Alien</a><a href="https://the.blockle.org">Bots Pro</a><a href="/wallet">Wallet</a><a href="/explorer">Explorer</a><a href="/dex">DEX</a><a href="/bridge">Bridge</a><a href="/faucet">Faucet</a><a href="/markets">Markets</a><a href="/mine">Mine</a>
+<a href="/explorer">Explorer</a><a href="/dex">DEX</a><a href="/markets">Markets</a><a href="/mine">Mine</a><a href="/copilot" style="color:var(--accent);font-weight:700">Alien</a>
 <span class="spacer"></span>
-<a href="/stats">Stats</a><a href="/pools">Directory</a><a href="/guide">Guide</a><a href="/studio">Studio</a><a href="/status">Status</a><a href="/api">API</a><a href="/developers">Developers</a><a href="https://discord.gg/tx4MfyD9Vu">Discord</a><button class="themebtn" id="themebtn" type="button" aria-label="Toggle light/dark theme" title="Toggle theme"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 14.2A8.3 8.3 0 119.8 4 6.5 6.5 0 0020 14.2z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/></svg></button></nav>
+<a class="btn primary" href="/wallet">Open Wallet</a><button class="themebtn" id="themebtn" type="button" aria-label="Toggle light/dark theme" title="Toggle theme"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 14.2A8.3 8.3 0 119.8 4 6.5 6.5 0 0020 14.2z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/></svg></button></nav>
 {aads_top}
 <main>{body}</main>
 {aads_foot}
 <footer>
-<div style="display:flex;flex-wrap:wrap;gap:.4rem 1rem;justify-content:center;margin-bottom:.6rem">
-<a href="/wallet">Wallet</a> · <a href="/explorer">Explorer</a> · <a href="/dex">DEX</a> · <a href="/bridge">Bridge</a> · <a href="/faucet">Faucet</a> · <a href="/markets">Markets</a> · <a href="/copilot">Alien</a> · <a href="/mine">Mine</a>
+<div class="fgrid">
+<div><h4>Product</h4><a href="/wallet">Wallet</a><a href="/copilot">Alien</a><a href="https://the.blockle.org">Bots Pro</a><a href="/markets">Markets</a><a href="/business">Business</a><a href="/business/directory">Marketplace</a></div>
+<div><h4>Network</h4><a href="/explorer">Explorer</a><a href="/dex">DEX</a><a href="/bridge">Bridge</a><a href="/faucet">Faucet</a><a href="/mine">Mine</a><a href="/stats">Stats</a><a href="/pools">Directory</a><a href="/status">Status</a></div>
+<div><h4>Build</h4><a href="/studio">Studio</a><a href="/api">API</a><a href="/developers">Developers</a><a href="/guide">Guide</a><a href="/open-source">Open Source</a></div>
+<div><h4>Protocol</h4><a href="/post-quantum">Post-quantum</a><a href="/security">Security</a><a href="/tokenomics">Tokenomics</a><a href="/roadmap">Roadmap</a><a href="/traders">Top Traders</a></div>
+<div><h4>Community</h4><a href="https://discord.gg/tx4MfyD9Vu">Discord</a><a href="https://github.com/blocklechain/blockle">GitHub</a><a href="https://crates.io/crates/blockle">crates.io</a></div>
 </div>
-{domain} — the post-quantum L1, merge-mined by every major algorithm. Directory statistics marked operator-reported are not independently verified. · <a href="/post-quantum">Post-quantum</a> · <a href="/security">Security</a> · <a href="/traders">Top Traders</a> · <a href="/tokenomics">Tokenomics</a> · <a href="/roadmap">Roadmap</a> · <a href="/stats">Stats</a> · <a href="/api">API</a> · <a href="/developers">Developers</a> · <a href="/open-source">Open Source</a> · <a href="https://discord.gg/tx4MfyD9Vu">Discord</a> · <a href="https://github.com/blocklechain/blockle">GitHub</a> · <a href="https://crates.io/crates/blockle">crates.io</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>
+<div class="flegal">{domain} — the post-quantum L1, merge-mined by every major algorithm. Directory statistics marked operator-reported are not independently verified. · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></div></footer>
 <script>
 (function(){{
   var p=location.pathname;
@@ -3042,10 +3082,10 @@ h1 .thin{color:var(--muted);font-weight:450}
 .sub{margin:22px 0 0;font-size:clamp(16px,1.9vw,19px);color:var(--muted);max-width:34em}
 .hero-cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px;align-items:center}
 .hero-auth{margin-top:26px;display:flex;flex-wrap:wrap;gap:10px;max-width:440px}
-.hero-auth input{flex:1 1 180px;min-width:0;padding:13px 14px;border-radius:11px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit}
+.hero-auth input{flex:1 1 180px;min-width:0;padding:13px 14px;border-radius:11px;border:1px solid var(--line);background:var(--surface-2);color:var(--text);font:inherit}
 .hero-auth input:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}
 .hero-auth .btn-primary{flex:1 1 100%;justify-content:center;padding:13px}
-.hero-auth .hs-sub{flex:1 1 100%;font-size:13px;color:var(--mut)}
+.hero-auth .hs-sub{flex:1 1 100%;font-size:13px;color:var(--muted)}
 .hero-auth .hs-msg{flex:1 1 100%;font-size:13px;display:none}
 .hero-auth .hs-msg.ok{display:block;color:var(--gain)}.hero-auth .hs-msg.err{display:block;color:var(--loss)}
 .micro{font-family:var(--mono);font-size:12px;color:var(--faint);margin-top:16px}.micro b{color:var(--muted);font-weight:600}
@@ -3085,15 +3125,9 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.caret{opacity:1}}
 </style></head><body>
-<a class="airdrop-banner" id="airdrop-banner" href="https://animica.org" style="display:none;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;text-align:center;padding:10px 44px 10px 16px;background:linear-gradient(100deg,#8b7bff,#43e5d0);color:#07070d;text-decoration:none;font-weight:600;font-size:14px;position:relative">
-<span>&#127873; Held <b>ANM</b> on Animica? Claim your pro-rata share of the <b>210,000 BLOCK</b> premine</span>
-<span style="font-weight:800;white-space:nowrap">Claim at animica.org &rarr;</span>
-<button type="button" id="airdrop-banner-x" aria-label="Dismiss" style="position:absolute;right:12px;top:50%;transform:translateY(-50%);background:transparent;border:none;color:#07070d;font-size:20px;line-height:1;cursor:pointer;padding:4px">&times;</button>
-</a>
-<script>(function(){try{var b=document.getElementById('airdrop-banner');if(localStorage.getItem('airdrop_banner_dismissed')!=='1'){b.style.display='flex';}document.getElementById('airdrop-banner-x').addEventListener('click',function(e){e.preventDefault();e.stopPropagation();b.style.display='none';try{localStorage.setItem('airdrop_banner_dismissed','1');}catch(_){}});}catch(_){}})();</script>
 <header class="bar"><div class="wrap">
 <a class="brand" href="/"><img class="mark" src="/logo-mark.png" alt="">Blockle</a>
-<nav class="top"><a href="/copilot" style="color:var(--accent);font-weight:700">Alien</a><a href="https://the.blockle.org">Bots Pro</a><a href="/wallet">Wallet</a><a href="/dex">DEX</a><a href="/bridge">Bridge</a><a href="/faucet">Faucet</a><a href="/explorer">Explorer</a><a href="/network">Mining</a><a href="#blocklings">Game</a><a href="#download">Get it</a><a href="/list-coin">List a coin</a><a href="/business">Business</a></nav>
+<nav class="top"><a href="/copilot" style="color:var(--accent);font-weight:700">Alien</a><a href="https://the.blockle.org">Bots Pro</a><a href="/wallet">Wallet</a><a href="/dex">DEX</a><a href="/explorer">Explorer</a><a href="/business">Business</a></nav>
 <span class="spacer"></span>
 
 <a class="btn btn-ghost" id="nav-auth" href="/account/login">Sign in</a>
@@ -3116,6 +3150,7 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <span style="color:var(--text);font-size:15px"><span class="pill" style="border-color:var(--accent);color:var(--accent);margin-right:10px">For merchants</span><b>Run a business? Sell in the Blockle wallet for crypto.</b> &mdash; Open a merchant store in a minute: price your products in plain dollars and customers pay you in crypto straight from their wallet, with the live amount resolved server-side. Accept shielded coins (ZKAS, Zcash, BLOCK) for private payments. You hold the keys &mdash; Blockle never takes custody. One flat 10% fee.</span>
 <span style="background:var(--accent);color:var(--accent-ink);font-weight:700;padding:9px 16px;border-radius:9px;white-space:nowrap">Open a store &rarr;</span>
 </a>
+<p style="margin:10px 2px 0;font-size:14px;color:var(--muted)">Not a merchant? <a href="/business/directory">Browse shops that take crypto &rarr;</a></p>
 </div></section>
 <section id="listed" style="padding:14px 0 0"><div class="wrap">
 <a href="https://xendris.com/trade/BLOCK-USDT" target="_blank" rel="noopener" style="display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:var(--surface);border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));border-radius:14px;padding:16px 20px;text-decoration:none">
@@ -5165,6 +5200,68 @@ fn page_terms() -> String {
         "/terms", "", body)
 }
 
+/// Merchant / business terms — pricing plans, go-live-by-license, and the
+/// standard + cannabis merchant agreements. Linked (clickable) from the signup
+/// form's acceptance checkbox and the admin console.
+fn page_merchant_terms() -> String {
+    let fee_pct = PLATFORM_FEE_BPS / 100;
+    let outlawed: Vec<String> = pct_outlawed_states().iter().map(|c| state_name(c)).collect();
+    let outlawed_sentence = if outlawed.is_empty() {
+        "Currently every listed state permits the percentage plan.".to_string()
+    } else {
+        format!(
+            "In {} a percentage-based platform fee is not permitted, so only the ${}/month plan is available there.",
+            outlawed.join(", "), SUB_USD_PER_MONTH
+        )
+    };
+    let body = format!(
+        r##"<h1>Business &amp; Merchant Terms</h1>
+<p class="sub">Effective {date}. These terms govern listing a business on the Blockle marketplace and accepting crypto payments through it. By creating a store you agree to them. This is not legal or financial advice.</p>
+
+<h2>What Blockle is (and isn't)</h2>
+<p>Blockle is a <b>software and payments platform</b> that lists your business and connects you with customers. <b>You are always the seller of record</b> — the sale is between you and your customer, payments settle <b>non-custodially straight to your own wallet</b>, and Blockle never takes custody of funds or product. Blockle holds <b>no cannabis license and needs none</b>; it does not sell cannabis and never touches the product or the transaction.</p>
+
+<h2 id="pricing">Pricing — choose 10% or ${sub}/month</h2>
+<p>Every business chooses one of two plans, and <b>can switch at any time</b> from the admin console:</p>
+<ul>
+<li><b>{fee}% revenue share</b> — {fee}% of each sale, with <b>no monthly fee</b> and no setup cost. Best if your volume is low or uneven.</li>
+<li><b>${sub} per month flat</b> — a fixed monthly subscription and <b>0% per sale</b>. Best once your volume makes the percentage add up.</li>
+</ul>
+<p>The choice is the same in every state, with one exception driven by local law: {outlawed_sentence} Either way, prices you set are in USD and converted to the live crypto amount at checkout; funds settle to your own wallet.</p>
+
+<h2 id="golive">Going live — your license attestation</h2>
+<p>Your store goes live in the marketplace <b>immediately</b> when you check the box confirming your business <b>holds every license required to sell what you list</b> (for a cannabis store, your state cannabis license). This is <b>your own attestation</b>: Blockle does not verify or hold any license on your behalf, and you remain responsible for operating lawfully. Unchecking it returns your store to draft (hidden from customers). Misrepresenting your licensing is a breach of these terms and grounds for removal.</p>
+
+<h2 id="standard">Standard Business Merchant Terms <span class="mono" style="font-size:12px">{std_ver}</span></h2>
+<p>You confirm you are <b>authorized to operate this business</b> and will <b>comply with all applicable laws</b> (tax, consumer-protection, product, licensing). You are responsible for your listings, fulfilment (delivery or pickup, as you configure), customer service, and refunds. You will not list anything you are not lawfully permitted to sell. Payments are non-custodial and final on-chain; chargebacks do not apply. Blockle may remove a store that violates these terms or the law.</p>
+
+<h2 id="cannabis">Cannabis Merchant Terms &amp; Agreements <span class="mono" style="font-size:12px">{can_ver}</span></h2>
+<p>If your business is a cannabis business, in addition to the standard terms you certify and agree that:</p>
+<ul>
+<li>You are a <b>licensed cannabis business operating lawfully</b> in a US state where cannabis is legal, and your store is based in that state.</li>
+<li>You will <b>age-verify every buyer (21+)</b> as your state requires, and comply with your state's possession, potency, labeling, and <b>delivery</b> rules.</li>
+<li>Delivery, where you offer it, is performed by <b>your own staff</b> within the coverage you set — Blockle provides no drivers and is not the delivery service.</li>
+<li>You accept <b>shielded payment coins only</b>, consistent with the marketplace's cannabis payment rules.</li>
+<li>Blockle is a platform connecting customers to your licensed business; it is <b>not a cannabis licensee or seller</b> and does not take custody of product or funds.</li>
+</ul>
+
+<h2>Changes</h2>
+<p>These terms may be updated; the effective date above reflects the latest version. Continued use means acceptance. If any provision is unenforceable, the rest remains in effect.</p>
+
+<p class="sub" style="font-size:13px;margin-top:24px">See also the general <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>. Questions? <a href="/business">Open a store</a> or email <span class="mono">alex@blockle.org</span>.</p>"##,
+        date = LEGAL_EFFECTIVE,
+        sub = SUB_USD_PER_MONTH,
+        fee = fee_pct,
+        outlawed_sentence = outlawed_sentence,
+        std_ver = STANDARD_TERMS_VERSION,
+        can_ver = CANNABIS_TERMS_VERSION,
+    );
+    page_shell_seo(
+        "Business & Merchant Terms",
+        "Blockle marketplace merchant terms — choose a 10% revenue share or a flat $100/month, go live by confirming your licenses, plus the standard and cannabis merchant agreements.",
+        "/business/terms", "", body)
+}
+
 fn kv(rows: &[(&str, String)]) -> String {
     let body: String = rows
         .iter()
@@ -6152,6 +6249,54 @@ fn state_name(code: &str) -> String {
         .unwrap_or_else(|| c.clone())
 }
 
+/// Platform pricing is a simple, UNIVERSAL choice — the same in every state, for
+/// every business (cannabis or not): a merchant pays EITHER the revenue-share
+/// percentage (`PLATFORM_FEE_BPS` = 10% per sale, no monthly cost) OR a flat
+/// `SUB_USD_PER_MONTH` subscription (and then 0% per sale). The merchant picks
+/// one at signup and can switch; see `MerchantPlan`.
+const SUB_USD_PER_MONTH: u32 = 100;
+
+/// The pricing plan a merchant is on. "rev" = 10% revenue share (the default,
+/// no monthly fee); "sub" = flat $100/month and 0% per sale. Stored as a short
+/// string on the Merchant so it's forward-compatible if more plans are added.
+fn normalize_plan(p: &str) -> String {
+    match p.trim().to_ascii_lowercase().as_str() {
+        "sub" | "sub100" | "monthly" | "100" => "sub".to_string(),
+        _ => "rev".to_string(), // default: 10% revenue share
+    }
+}
+
+/// A stored plan string, defaulting an empty/legacy value to "rev" (10%).
+fn plan_or_default(p: &str) -> &str { if p.is_empty() { "rev" } else { p } }
+
+/// Is a store LIVE (eligible for the public directory / orders)? A merchant goes
+/// live by confirming it holds the required licenses (self-attestation); the
+/// legacy embed-verification scanner remains an alternate path.
+fn is_published(m: &Merchant) -> bool { m.license_confirmed || m.embed_verified }
+
+/// States whose rules do NOT permit a percentage-based platform fee. In these
+/// states the 10% revenue-share plan is NOT offered — the merchant can only
+/// choose the flat $100/month plan. Only states CONFIRMED to outlaw a percentage
+/// fee are listed (California); the list extends as each state is confirmed.
+/// Everywhere else both plans are available.
+fn pct_fee_outlawed(code: &str) -> bool {
+    matches!(code.to_ascii_uppercase().as_str(), "CA")
+}
+
+/// Codes of the states where the percentage plan is outlawed (for the client).
+fn pct_outlawed_states() -> Vec<&'static str> {
+    legal_states().iter().map(|(c, _)| *c).filter(|c| pct_fee_outlawed(c)).collect()
+}
+
+/// Resolve the plan a merchant may actually be on given their state: a merchant
+/// in a percentage-outlawed state is forced to "sub" regardless of what was
+/// submitted (server-enforced, fail-closed). `state` is "" for non-cannabis.
+fn resolve_plan(requested: &str, state: &str) -> String {
+    let p = normalize_plan(requested);
+    if !state.is_empty() && pct_fee_outlawed(state) { return "sub".to_string(); }
+    p
+}
+
 // ---- Public marketplace directory: categories, coverage, filtering ----------
 //
 // The directory is a READ-ONLY, no-auth view over the live merchant store. A
@@ -6256,7 +6401,7 @@ fn store_matches(
     coord: Option<(f64, f64)>,
 ) -> bool {
     // Published gate — the single source of "live".
-    if !m.embed_verified {
+    if !is_published(m) {
         return false;
     }
     // Category filter (empty = any).
@@ -6310,7 +6455,7 @@ fn location_covers(loc: &Location, qlat: f64, qlng: f64) -> bool {
 /// base posture (terms recorded) is checked here; the per-LOCATION state gate and
 /// coverage are applied by `location_matches`. SERVER-ENFORCED + FAIL-CLOSED.
 fn store_matches_merchant(m: &Merchant, category: &str, crypto: &str) -> bool {
-    if !m.embed_verified {
+    if !is_published(m) {
         return false;
     }
     if !category.trim().is_empty() && !merchant_category(m).eq_ignore_ascii_case(category.trim()) {
@@ -6338,6 +6483,23 @@ fn store_matches_merchant(m: &Merchant, category: &str, crypto: &str) -> bool {
 ///     only for a matching legal state.
 ///   * `coord` (lat/lng) -> only when the location's coverage includes the point.
 fn location_matches(m: &Merchant, loc: &Location, state: &str, coord: Option<(f64, f64)>) -> bool {
+    location_matches_zoned(m, loc, state, coord, "", "")
+}
+
+/// Full coverage match with the smarter delivery zones. A customer is covered
+/// when the location's RADIUS includes their point OR their city/ZIP is in the
+/// location's delivery `zones` (zone coverage requires the location to offer
+/// delivery). If no geo signal is supplied at all (no coord, no city, no zip)
+/// the location matches (an un-geofiltered listing). FAIL-CLOSED on the cannabis
+/// per-location state gate.
+fn location_matches_zoned(
+    m: &Merchant,
+    loc: &Location,
+    state: &str,
+    coord: Option<(f64, f64)>,
+    city: &str,
+    zip: &str,
+) -> bool {
     if m.cannabis {
         let locst = loc.state.trim().to_ascii_uppercase();
         if locst.is_empty() || !legal_state(&locst) {
@@ -6348,8 +6510,11 @@ fn location_matches(m: &Merchant, loc: &Location, state: &str, coord: Option<(f6
             return false;
         }
     }
-    if let Some((la, lo)) = coord {
-        if !location_covers(loc, la, lo) {
+    let want_geo = coord.is_some() || !city.trim().is_empty() || !zip.trim().is_empty();
+    if want_geo {
+        let radius_ok = coord.map_or(false, |(la, lo)| location_covers(loc, la, lo));
+        let zone_ok = loc.delivery && zones_cover(&loc.delivery_zones, city, zip);
+        if !(radius_ok || zone_ok) {
             return false;
         }
     }
@@ -6383,10 +6548,12 @@ fn market_store_json_loc(m: &Merchant, loc: &Location, multi: bool) -> Value {
         "locationLabel": loc.label,
         "name": name,
         "category": merchant_category(m),
+        "medical": m.medical,
         "acceptedAssets": m.accept,
         "shieldedAssets": shielded,
         "location": location,
         "deliveryRadiusMi": loc.delivery_radius_mi,
+        "deliveryZones": loc.delivery_zones,
         "delivery": loc.delivery,
         "pickup": loc.pickup,
         "storeUrl": format!("/business/store/{}", m.slug),
@@ -6467,6 +6634,14 @@ struct Location {
     /// Delivery / pickup coverage radius in miles (0 = no coverage match).
     #[serde(default)]
     delivery_radius_mi: f64,
+    /// Smarter delivery coverage: an explicit list of zones this location
+    /// delivers to — town/city names, neighborhoods/districts, or ZIP codes
+    /// (a bare "551" matches the 55101–55199 prefix). Gives a business precise
+    /// control beyond a radius circle; a customer is covered if their city OR
+    /// ZIP matches ANY zone (union with the radius). Each entry is normalized
+    /// lowercase, deduped, capped. Empty = fall back to the radius alone.
+    #[serde(default)]
+    delivery_zones: Vec<String>,
     #[serde(default)]
     delivery: bool,
     #[serde(default)]
@@ -6474,6 +6649,62 @@ struct Location {
     /// Optional free-text hours (display only).
     #[serde(default)]
     hours: String,
+}
+
+/// Max delivery zones per location, and max length of each entry.
+const MAX_DELIVERY_ZONES: usize = 60;
+const MAX_ZONE_LEN: usize = 40;
+
+/// Normalize a raw zone entry: trim, lowercase, collapse inner whitespace, cap
+/// length. A ZIP keeps its digits. Returns "" for junk (dropped by the caller).
+fn normalize_zone(raw: &str) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    t.chars().take(MAX_ZONE_LEN).collect()
+}
+
+/// Parse a zones list from either a JSON array of strings or a single string
+/// with comma/newline separators. Normalized, deduped, capped.
+fn parse_delivery_zones(v: Option<&Value>) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    match v {
+        Some(Value::Array(a)) => {
+            for e in a {
+                if let Some(s) = e.as_str() { raw.push(s.to_string()); }
+            }
+        }
+        Some(Value::String(s)) => {
+            for part in s.split(|c| c == ',' || c == '\n' || c == ';') {
+                raw.push(part.to_string());
+            }
+        }
+        _ => {}
+    }
+    let mut out: Vec<String> = Vec::new();
+    for r in raw {
+        let z = normalize_zone(&r);
+        if z.is_empty() || out.contains(&z) { continue; }
+        out.push(z);
+        if out.len() >= MAX_DELIVERY_ZONES { break; }
+    }
+    out
+}
+
+/// Does a location's zone list cover a customer's `city`/`zip`? City matches a
+/// zone case-insensitively; a ZIP matches a zone exactly OR by digit prefix (a
+/// zone of "551" covers any ZIP starting 551). Empty inputs never match.
+fn zones_cover(zones: &[String], city: &str, zip: &str) -> bool {
+    let city_n = normalize_zone(city);
+    let zip_n: String = zip.chars().filter(|c| c.is_ascii_digit()).collect();
+    for z in zones {
+        if !city_n.is_empty() && *z == city_n { return true; }
+        let zdigits: String = z.chars().filter(|c| c.is_ascii_digit()).collect();
+        // Treat a zone as a ZIP (prefix) only when it is ALL digits.
+        if !zip_n.is_empty() && !zdigits.is_empty() && z.chars().all(|c| c.is_ascii_digit()) {
+            if zip_n == zdigits || zip_n.starts_with(zdigits.as_str()) { return true; }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -6515,6 +6746,18 @@ struct Merchant {
     /// Compliance posture, fixed at signup.
     #[serde(default)]
     cannabis: bool,
+    /// MERCHANT-DECLARED: this store serves medical cannabis patients (a medical
+    /// dispensary). Self-asserted by the licensed merchant — Blockle holds no
+    /// cannabis license and does not verify this; it only surfaces the flag as a
+    /// directory filter + badge. Editable by the merchant in admin. Additive.
+    #[serde(default)]
+    medical: bool,
+    /// Pricing plan: "rev" = 10% revenue share (default, no monthly fee), "sub"
+    /// = flat $100/month and 0% per sale. Chosen at signup; a merchant in a
+    /// percentage-outlawed state is always "sub". Additive (old records default
+    /// to "rev" via `plan_or_default`). See `SUB_USD_PER_MONTH`/`resolve_plan`.
+    #[serde(default)]
+    plan: String,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -6535,11 +6778,18 @@ struct Merchant {
     /// prior embed verification.
     #[serde(default)]
     website: String,
-    /// Embed-verification state. `embed_verified` is the ONE thing that makes a
-    /// store PUBLISHED (eligible for the public directory). Set true only by the
-    /// scanner finding this merchant's `data-blockle-verify` id on `website`.
+    /// Embed-verification state. Set true only by the scanner finding this
+    /// merchant's `data-blockle-verify` id on `website`. This is now an OPTIONAL
+    /// alternate path to going live — see `license_confirmed` + `is_published`.
     #[serde(default)]
     embed_verified: bool,
+    /// Self-attestation that the business holds every license required to sell
+    /// what it lists (for a cannabis store, its state cannabis license). Checking
+    /// this box takes the store LIVE immediately — it's the primary go-live gate.
+    /// Blockle is a platform that connects customers to the business and does not
+    /// itself verify or hold any license; this is the merchant's own attestation.
+    #[serde(default)]
+    license_confirmed: bool,
     /// UTC seconds of the last embed-verification attempt (0 = never).
     #[serde(default)]
     embed_checked_at: u64,
@@ -6594,6 +6844,8 @@ fn merchant_locations(m: &Merchant) -> Vec<Location> {
         lat: m.lat,
         lng: m.lng,
         delivery_radius_mi: m.delivery_radius_mi,
+        // Legacy single-location merchants have no per-location zone list.
+        delivery_zones: Vec::new(),
         delivery: m.delivery,
         pickup: m.pickup,
         hours: String::new(),
@@ -6866,11 +7118,17 @@ fn merchant_admin_json(m: &Merchant) -> Value {
         "accept": m.accept,
         "addresses": m.addresses,
         "cannabis": m.cannabis,
+        "medical": m.medical,
         "state": m.state,
         "stateName": if m.cannabis { state_name(&m.state) } else { String::new() },
         "termsVersion": m.terms_version,
         "termsAcceptedAt": m.terms_accepted_at,
         "feeBps": PLATFORM_FEE_BPS,
+        // Pricing plan + whether the merchant may switch to the 10% plan (locked
+        // to $100/month in percentage-outlawed states).
+        "plan": plan_or_default(&m.plan),
+        "subUsdPerMonth": SUB_USD_PER_MONTH,
+        "planLocked": !m.state.is_empty() && pct_fee_outlawed(&m.state),
         "created": m.created,
         // Non-secret embed verification id (NOT the admin token).
         "verifyId": merchant_verify_id(&m.token),
@@ -6879,8 +7137,11 @@ fn merchant_admin_json(m: &Merchant) -> Value {
         "website": m.website,
         "embedVerified": m.embed_verified,
         "embedCheckedAt": m.embed_checked_at,
-        // A store is PUBLISHED (in the directory) exactly when its embed is verified.
-        "published": m.embed_verified,
+        // License self-attestation (the primary go-live gate).
+        "licenseConfirmed": m.license_confirmed,
+        // A store is PUBLISHED (in the directory) when it has confirmed licenses
+        // OR passed embed verification.
+        "published": is_published(m),
         "city": m.city,
         "storeState": m.store_state,
         "lat": m.lat,
@@ -6900,6 +7161,7 @@ fn merchant_admin_json(m: &Merchant) -> Value {
             "lat": l.lat,
             "lng": l.lng,
             "deliveryRadiusMi": l.delivery_radius_mi,
+            "deliveryZones": l.delivery_zones,
             "delivery": l.delivery,
             "pickup": l.pickup,
             "hours": l.hours,
@@ -7023,9 +7285,13 @@ fn api_business_signup(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
     let email = field1(gv("email"), 120);
     let description = fieldm(gv("description"), MAX_MDESC);
     let cannabis = body.get("cannabis").and_then(|v| v.as_bool()).unwrap_or(false);
+    let medical = body.get("medical").and_then(|v| v.as_bool()).unwrap_or(false);
     let state = field1(gv("state"), 2).to_ascii_uppercase();
     let accept_terms = body.get("acceptTerms").and_then(|v| v.as_bool()).unwrap_or(false);
     let (accept, addresses) = parse_accept(body);
+    // Pricing plan chosen at signup. State-enforced: a merchant in a
+    // percentage-outlawed state is forced to the flat $100/month plan.
+    let plan = resolve_plan(gv("plan"), if cannabis { &state } else { "" });
 
     if let Err(e) = validate_merchant_input(&name, &accept, &addresses, cannabis, &state, accept_terms) {
         return berr("400 Bad Request", &e);
@@ -7055,6 +7321,10 @@ fn api_business_signup(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
         accept,
         addresses,
         cannabis,
+        // Medical is only meaningful for a cannabis dispensary; never set it on a
+        // non-cannabis store even if the flag is passed.
+        medical: cannabis && medical,
+        plan,
         state: if cannabis { state } else { String::new() },
         terms_version: if cannabis { CANNABIS_TERMS_VERSION.into() } else { STANDARD_TERMS_VERSION.into() },
         terms_accepted_at: now_unix(),
@@ -7065,6 +7335,9 @@ fn api_business_signup(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
         category: if cannabis { "cannabis".to_string() } else { "general".to_string() },
         website: String::new(),
         embed_verified: false,
+        // A business goes live immediately by confirming it holds the required
+        // licenses — the box on the signup form (self-attestation).
+        license_confirmed: body.get("licenseConfirmed").and_then(|v| v.as_bool()).unwrap_or(false),
         embed_checked_at: 0,
         city: String::new(),
         store_state: String::new(),
@@ -7140,6 +7413,9 @@ fn parse_locations(body: &Value, cannabis: bool, compliance_state: &str) -> Vec<
                 _ => (None, None),
             }
         };
+        // Delivery is a per-location merchant choice for every store, cannabis
+        // included: a licensed MN cannabis retailer may offer delivery, so honor
+        // whatever the merchant set (those that can't simply leave it off).
         let delivery = lv.get("delivery").and_then(|v| v.as_bool()).unwrap_or(false);
         let pickup = lv.get("pickup").and_then(|v| v.as_bool()).unwrap_or(false);
         let delivery_radius_mi = lv
@@ -7147,6 +7423,8 @@ fn parse_locations(body: &Value, cannabis: bool, compliance_state: &str) -> Vec<
             .and_then(|v| v.as_f64())
             .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 12_000.0)
             .unwrap_or(0.0);
+        // Smarter coverage: explicit delivery zones (towns/districts/ZIPs).
+        let delivery_zones = parse_delivery_zones(lv.get("deliveryZones"));
         let hours = field1(gs("hours"), 120);
         // Drop a fully-empty row (nothing to list).
         if label.is_empty()
@@ -7154,6 +7432,7 @@ fn parse_locations(body: &Value, cannabis: bool, compliance_state: &str) -> Vec<
             && city.is_empty()
             && lat.is_none()
             && delivery_radius_mi == 0.0
+            && delivery_zones.is_empty()
             && !delivery
             && !pickup
             && hours.is_empty()
@@ -7180,6 +7459,7 @@ fn parse_locations(body: &Value, cannabis: bool, compliance_state: &str) -> Vec<
             lat,
             lng,
             delivery_radius_mi,
+            delivery_zones,
             delivery,
             pickup,
             hours,
@@ -7234,8 +7514,20 @@ fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>
             _ => (None, None),
         }
     };
+    // Delivery is a per-store merchant choice for every store, cannabis included
+    // (licensed MN retailers may deliver) — honor the submitted value.
     let delivery = body.get("delivery").and_then(|v| v.as_bool()).unwrap_or(false);
     let pickup = body.get("pickup").and_then(|v| v.as_bool()).unwrap_or(false);
+    // Merchant-declared medical flag (cannabis stores only). Absent key leaves it
+    // unchanged; present key (true/false) sets it.
+    let medical_update = body.get("medical").and_then(|v| v.as_bool());
+    // Pricing plan change ("rev"=10% | "sub"=$100/month). A business may switch at
+    // any time; absent key leaves it unchanged. State-gated below (a
+    // percentage-outlawed state is forced to "sub").
+    let plan_update = body.get("plan").and_then(|v| v.as_str()).map(|s| s.to_string());
+    // Go-live self-attestation ("I hold the required licenses"). Checking it
+    // publishes the store immediately; unchecking takes it back to draft.
+    let license_update = body.get("licenseConfirmed").and_then(|v| v.as_bool());
     let delivery_radius_mi = body
         .get("deliveryRadiusMi")
         .and_then(|v| v.as_f64())
@@ -7308,6 +7600,19 @@ fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>
         m.products = products;
         m.website = website;
         m.category = category;
+        // Medical is a cannabis-only attribute; never settable on a non-cannabis
+        // store. A missing key leaves the stored value as-is.
+        if let Some(med) = medical_update {
+            m.medical = cannabis && med;
+        }
+        // Plan switch (10% ↔ $100/month), anytime. A percentage-outlawed state is
+        // forced to "sub" regardless of what was submitted (server-enforced).
+        if let Some(pl) = &plan_update {
+            m.plan = resolve_plan(pl, &m.state);
+        }
+        if let Some(lc) = license_update {
+            m.license_confirmed = lc;
+        }
         if has_locations {
             m.locations = parsed_locations;
             // Keep the legacy single-location fields coherent with the list so
@@ -7629,7 +7934,7 @@ fn api_business_verify_embed(body: &Value) -> (&'static str, &'static str, Vec<u
         json!({
             "ok": ok,
             "verified": ok,
-            "published": m.embed_verified,
+            "published": is_published(m),
             "checkedAt": now,
             "message": message,
             "merchant": merchant_admin_json(m),
@@ -7670,6 +7975,9 @@ fn api_market_stores(query: &str) -> (&'static str, &'static str, Vec<u8>) {
         (Some(a), Some(o)) if valid_latlng(a, o) => Some((a, o)),
         _ => None,
     };
+    // Smarter coverage: the customer's town/ZIP matches a store's delivery zones.
+    let city = query_get(query, "city").map(url_decode).unwrap_or_default();
+    let zip = query_get(query, "zip").map(url_decode).unwrap_or_default();
 
     let map = merchants_load();
     // ONE row per published LOCATION. A merchant passes the merchant-level gate
@@ -7684,7 +7992,7 @@ fn api_market_stores(query: &str) -> (&'static str, &'static str, Vec<u8>) {
         let locs = merchant_locations(m);
         let multi = locs.len() > 1;
         for loc in &locs {
-            if location_matches(m, loc, &state, coord) {
+            if location_matches_zoned(m, loc, &state, coord, &city, &zip) {
                 stores.push(market_store_json_loc(m, loc, multi));
             }
         }
@@ -7925,7 +8233,7 @@ fn order_transition_allowed(from: &str, to: &str, fulfilment: &str) -> bool {
 /// SERVER-ENFORCED + FAIL-CLOSED. `asset` must already be a canonical symbol.
 fn order_place_check(m: &Merchant, asset: &str, fulfilment: &str) -> Result<(), String> {
     // Published (embed-verified) gate — the single source of "live".
-    if !m.embed_verified {
+    if !is_published(m) {
         return Err("store is not published".into());
     }
     if fulfilment != "delivery" && fulfilment != "pickup" {
@@ -7948,8 +8256,9 @@ fn order_place_check(m: &Merchant, asset: &str, fulfilment: &str) -> Result<(), 
     if !has_addr {
         return Err(format!("store has no {asset} receiving address"));
     }
-    // Cannabis gate: licensed posture (terms recorded + legal state) AND a
-    // shielded payment coin. Same fail-closed posture as the directory.
+    // Cannabis gate: licensed posture (terms recorded + legal state) and a
+    // shielded payment coin. Delivery vs pickup is a per-store/per-location
+    // merchant choice (licensed MN retailers may deliver), enforced below.
     if m.cannabis {
         if m.terms_accepted_at == 0 || !legal_state(&m.state) {
             return Err("cannabis store is not in a licensed/legal posture".into());
@@ -8413,6 +8722,11 @@ fn api_business_orders(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
 /// Shared styling for the merchant-portal surfaces. Built entirely on the
 /// site's CSS tokens (var(--accent) etc.) so it follows the light/dark toggle.
 const BIZ_PORTAL_CSS: &str = r#"<style>
+/* The `hidden` attribute must win over component display rules. Author rules like
+   `.biz-field{display:flex}` have the same specificity as the UA `[hidden]{display:none}`
+   but beat it on origin, which would leave hidden fields (e.g. the cannabis-only state
+   picker) visible. Force it, so `el.hidden = true` actually hides any portal element. */
+[hidden]{display:none!important}
 .biz-lede{color:var(--muted);font-size:1.05rem;max-width:62ch;margin:.2rem 0 1.4rem}
 .biz-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin:1.4rem 0}
 .biz-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1.3rem 1.4rem}
@@ -8498,6 +8812,134 @@ const BIZ_PORTAL_CSS: &str = r#"<style>
 .biz-howto li{margin:0}
 .biz-store-badge{display:inline-flex;align-items:center;gap:8px;background:#3987e5;color:#fff;font:600 14px/1 system-ui,-apple-system,'Segoe UI',sans-serif;text-decoration:none;padding:11px 18px;border-radius:10px}
 .biz-dlrow{display:flex;gap:.5rem;flex-wrap:wrap}
+
+/* ============================================================================
+   Portal visual layer (v2) — richer landing hero, benefit cards, live payout
+   calculator, public marketplace directory, admin orders dashboard + sticky
+   bar + store-health checklist. All token-driven, so both themes follow. */
+
+/* --- hero --- */
+.biz-hero{position:relative;overflow:hidden;border:1px solid var(--border);border-radius:calc(var(--r) + 4px);
+  background:linear-gradient(180deg,var(--surface2),var(--surface));padding:2.6rem clamp(1.2rem,4vw,2.8rem);margin:.4rem 0 1.6rem}
+.biz-hero::before{content:'';position:absolute;inset:-60% -10% auto;height:360px;pointer-events:none;
+  background:radial-gradient(520px 230px at 22% 20%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 70%),
+             radial-gradient(420px 210px at 82% 0%,rgba(42,157,143,.14),transparent 72%)}
+.biz-hero>*{position:relative}
+.biz-eyebrow{display:inline-flex;align-items:center;gap:.45rem;font-size:.72rem;font-weight:700;text-transform:uppercase;
+  letter-spacing:.09em;color:var(--accent2);border:1px solid color-mix(in srgb,var(--accent) 40%,var(--border2));
+  background:var(--accent-dim);border-radius:999px;padding:.28rem .7rem;margin-bottom:.9rem}
+.biz-hero h1{font-size:clamp(1.9rem,4.4vw,2.9rem);margin:0 0 .7rem;max-width:20ch;line-height:1.1}
+.biz-hero .biz-lede{margin:.2rem 0 1.3rem;font-size:1.08rem;color:var(--ink2)}
+.biz-cta{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}
+.biz-hero-stats{display:flex;gap:1.8rem;flex-wrap:wrap;margin-top:1.8rem;padding-top:1.4rem;border-top:1px solid var(--border)}
+.biz-hero-stats .hs{display:flex;flex-direction:column;gap:.12rem}
+.biz-hero-stats .hs b{font-size:1.4rem;font-weight:800;letter-spacing:-.02em;line-height:1}
+.biz-hero-stats .hs span{font-size:.74rem;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+
+/* --- benefit cards (icon circle + title + text) --- */
+.biz-benefits{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:.9rem;margin:1.2rem 0}
+.biz-benefit{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1.25rem 1.3rem;
+  transition:border-color .15s,transform .15s}
+.biz-benefit:hover{border-color:var(--border2);transform:translateY(-2px)}
+.biz-bicon{width:40px;height:40px;border-radius:11px;display:flex;align-items:center;justify-content:center;margin-bottom:.7rem;
+  color:var(--accent2);background:var(--accent-dim);border:1px solid color-mix(in srgb,var(--accent) 30%,transparent)}
+.biz-bicon .icon{width:21px;height:21px}
+.biz-benefit b{display:block;font-size:1rem;margin-bottom:.3rem;color:var(--ink)}
+.biz-benefit p{color:var(--ink2);font-size:.88rem;margin:0}
+.biz-benefit.sh .biz-bicon{color:#2a9d8f;background:rgba(42,157,143,.12);border-color:rgba(42,157,143,.4)}
+
+/* --- live payout calculator --- */
+.biz-calc{background:linear-gradient(180deg,var(--surface2),var(--surface));border:1px solid var(--border);
+  border-radius:var(--r);padding:1.3rem 1.4rem;margin:1rem 0;max-width:560px}
+.biz-calc .clabel{font-size:.78rem;font-weight:600;color:var(--ink2);margin-bottom:.4rem}
+.biz-calc .cinput{display:flex;align-items:center;gap:.5rem;background:var(--bg2);border:1px solid var(--border2);
+  border-radius:var(--r-sm);padding:.2rem .7rem;max-width:240px}
+.biz-calc .cinput span{color:var(--muted);font-size:1.1rem;font-weight:700}
+.biz-calc .cinput input{border:none;background:none;padding:.55rem .1rem;font-size:1.3rem;font-weight:700;width:100%;color:var(--ink)}
+.biz-calc .cinput input:focus{outline:none}
+.biz-calc .cbreak{display:flex;flex-direction:column;gap:.5rem;margin-top:1rem;padding-top:1rem;border-top:1px solid var(--border)}
+.biz-calc .crow{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;font-size:.92rem}
+.biz-calc .crow .k{color:var(--muted)}
+.biz-calc .crow .v{font-variant-numeric:tabular-nums;font-weight:600}
+.biz-calc .crow.keep{font-size:1.15rem}
+.biz-calc .crow.keep .v{font-weight:800;color:var(--good)}
+.biz-calc .cnote{color:var(--muted);font-size:.76rem;margin-top:.7rem}
+
+/* --- form card wrapper + horizontal flow --- */
+.biz-formcard{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1.4rem 1.5rem;margin:.6rem 0}
+.biz-flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.8rem;margin:1rem 0 1.4rem;counter-reset:f}
+.biz-flow .fstep{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1rem 1.1rem;position:relative}
+.biz-flow .fstep::before{counter-increment:f;content:counter(f);position:absolute;top:1rem;right:1rem;width:1.5rem;height:1.5rem;
+  border-radius:50%;background:var(--accent-dim);color:var(--accent2);border:1px solid color-mix(in srgb,var(--accent) 35%,transparent);
+  font-size:.78rem;font-weight:800;display:flex;align-items:center;justify-content:center}
+.biz-flow .fstep b{display:block;font-size:.92rem;margin-bottom:.25rem;padding-right:1.8rem}
+.biz-flow .fstep p{color:var(--muted);font-size:.82rem;margin:0}
+
+/* --- directory --- */
+.biz-searchbar{display:flex;gap:.55rem;flex-wrap:wrap;align-items:center;margin:1rem 0 .4rem}
+.biz-searchbar .grow{flex:1 1 220px;min-width:0}
+.biz-filterchips{display:flex;gap:.45rem;flex-wrap:wrap;margin:.5rem 0 1.2rem}
+.biz-chip{display:inline-flex;align-items:center;gap:.4rem;border:1px solid var(--border2);border-radius:999px;
+  padding:.34rem .8rem;font-size:.82rem;font-weight:600;color:var(--ink2);background:var(--surface);cursor:pointer;
+  transition:all .13s;user-select:none}
+.biz-chip:hover{border-color:var(--accent);color:var(--ink)}
+.biz-chip.on{background:var(--accent-dim);border-color:var(--accent);color:var(--accent2)}
+.biz-chip .ct{font-size:.72rem;color:var(--muted);font-weight:700}
+.biz-chip.on .ct{color:var(--accent2)}
+.biz-dir{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:.9rem;margin:1rem 0}
+.biz-store{display:flex;flex-direction:column;gap:.55rem;background:var(--surface);border:1px solid var(--border);
+  border-radius:var(--r);padding:1.15rem 1.2rem;text-decoration:none;color:var(--ink);transition:border-color .15s,transform .15s}
+.biz-store:hover{border-color:var(--accent);transform:translateY(-2px);color:var(--ink)}
+.biz-store .sname{font-weight:700;font-size:1.05rem;letter-spacing:-.01em}
+.biz-store .scat{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.biz-store .smeta{font-size:.82rem;color:var(--ink2);display:flex;flex-wrap:wrap;gap:.3rem .7rem}
+.biz-store .sfoot{display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.2rem}
+.biz-tag{display:inline-flex;align-items:center;gap:.3rem;font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;
+  border:1px solid var(--border2);border-radius:999px;padding:.12rem .5rem;color:var(--muted)}
+.biz-tag.good{color:var(--good);border-color:rgba(12,163,12,.4);background:rgba(12,163,12,.08)}
+.biz-tag.acc{color:var(--accent2);border-color:color-mix(in srgb,var(--accent) 40%,transparent);background:var(--accent-dim)}
+
+/* --- admin: sticky save bar, section nav, stat tiles, health checklist --- */
+.biz-stickybar{position:sticky;bottom:0;z-index:20;display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;
+  margin:1.2rem 0 0;padding:.8rem 1rem;background:color-mix(in srgb,var(--surface) 92%,transparent);
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid var(--border);border-radius:var(--r)}
+.biz-secnav{display:flex;gap:.4rem;flex-wrap:wrap;margin:1rem 0 1.4rem;border-bottom:1px solid var(--border);padding-bottom:.1rem}
+.biz-secnav a{font-size:.86rem;font-weight:600;color:var(--muted);padding:.5rem .8rem;border-radius:7px 7px 0 0;border-bottom:2px solid transparent}
+.biz-secnav a:hover{color:var(--ink);background:var(--surface)}
+.biz-secnav a.on{color:var(--accent2);border-bottom-color:var(--accent)}
+.biz-stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.7rem;margin:1rem 0}
+.biz-stat{background:linear-gradient(180deg,var(--surface2),var(--surface));border:1px solid var(--border);border-radius:var(--r);padding:.95rem 1.05rem}
+.biz-stat .v{font-size:1.5rem;font-weight:800;letter-spacing:-.02em;line-height:1.15;font-variant-numeric:tabular-nums}
+.biz-stat .k{color:var(--muted);font-size:.7rem;font-weight:700;text-transform:uppercase;letter-spacing:.07em;margin-top:.3rem}
+.biz-check{list-style:none;padding:0;margin:.6rem 0 0;display:grid;gap:.45rem}
+.biz-check li{display:flex;align-items:center;gap:.55rem;font-size:.88rem;color:var(--ink2)}
+.biz-check li .ci{width:1.25rem;height:1.25rem;border-radius:50%;display:flex;align-items:center;justify-content:center;flex:none;
+  font-size:.72rem;font-weight:800;border:1px solid var(--border2);color:var(--muted)}
+.biz-check li.done .ci{background:rgba(12,163,12,.14);border-color:rgba(12,163,12,.45);color:var(--good)}
+.biz-check li.done{color:var(--ink)}
+
+/* --- admin: order cards + status chips --- */
+.biz-orders{display:flex;flex-direction:column;gap:.8rem;margin:1rem 0}
+.biz-order{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1rem 1.15rem}
+.biz-order .ohead{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;justify-content:space-between}
+.biz-order .oid{font-family:var(--mono);font-size:.76rem;color:var(--muted)}
+.biz-order .oamt{font-weight:700;font-variant-numeric:tabular-nums}
+.biz-order .oitems{margin:.6rem 0;font-size:.85rem;color:var(--ink2);display:grid;gap:.2rem}
+.biz-order .oitems .q{color:var(--muted);font-variant-numeric:tabular-nums}
+.biz-order .ometa{font-size:.78rem;color:var(--muted);display:flex;flex-wrap:wrap;gap:.3rem .8rem;margin:.4rem 0}
+.biz-order .oactions{display:flex;gap:.45rem;flex-wrap:wrap;margin-top:.5rem;padding-top:.6rem;border-top:1px solid var(--border)}
+.ostatus{display:inline-flex;align-items:center;gap:.4rem;font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;
+  border-radius:999px;padding:.18rem .6rem;border:1px solid var(--border2);color:var(--muted)}
+.ostatus::before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor}
+.ostatus.s-placed{color:var(--accent2);border-color:color-mix(in srgb,var(--accent) 40%,transparent);background:var(--accent-dim)}
+.ostatus.s-accepted,.ostatus.s-preparing{color:var(--warn);border-color:rgba(250,178,25,.4);background:rgba(250,178,25,.1)}
+.ostatus.s-out_for_delivery,.ostatus.s-ready_for_pickup{color:#14b8c4;border-color:rgba(20,184,196,.4);background:rgba(20,184,196,.1)}
+.ostatus.s-delivered,.ostatus.s-picked_up{color:var(--good);border-color:rgba(12,163,12,.4);background:rgba(12,163,12,.08)}
+.ostatus.s-cancelled,.ostatus.s-refunded{color:var(--crit);border-color:rgba(208,59,59,.4);background:rgba(208,59,59,.08)}
+.btn.sm{padding:.4rem .75rem;font-size:.8rem}
+.btn.danger{color:var(--crit);border-color:rgba(208,59,59,.45)}
+.btn.danger:hover{border-color:var(--crit);background:rgba(208,59,59,.08);color:var(--crit)}
+@media(max-width:640px){.biz-hero-stats{gap:1.2rem}.biz-hero-stats .hs b{font-size:1.2rem}}
 </style>"#;
 
 /// Public store page for one merchant — server-rendered, every merchant string
@@ -8614,6 +9056,12 @@ fn render_store_html(m: &Merchant, quote: &Value) -> String {
     } else {
         "Pay in crypto"
     };
+    // Merchant-declared medical badge (cannabis dispensaries only).
+    let medical_badge = if m.medical {
+        "<span class=\"mode\" style=\"color:#2a9d8f;border-color:rgba(42,157,143,.5)\">Medical</span>"
+    } else {
+        ""
+    };
     let name = esc_html(&m.name);
     let about = if m.description.is_empty() {
         String::new()
@@ -8671,7 +9119,7 @@ fn render_store_html(m: &Merchant, quote: &Value) -> String {
 
     format!(
         r#"{css}
-<div class="biz-hdr"><h1 style="margin:0">{name}</h1><span class="mode">{mode_label}</span></div>
+<div class="biz-hdr"><h1 style="margin:0">{name}</h1><span class="mode">{mode_label}</span>{medical_badge}</div>
 {about}
 {cannabis_note}
 <div class="biz-row" style="margin:-.4rem 0 .6rem">{chips}</div>
@@ -8769,6 +9217,12 @@ fn biz_config_blob() -> String {
         "states": states,
         "categories": categories,
         "feeBps": PLATFORM_FEE_BPS,
+        "feePct": PLATFORM_FEE_BPS / 100,
+        // Pricing choice: 10% revenue share OR a flat $100/month — the same in
+        // every state, EXCEPT states where a percentage fee is outlawed (there
+        // only the monthly plan is offered). See `pct_outlawed_states`.
+        "subUsdPerMonth": SUB_USD_PER_MONTH,
+        "pctOutlawedStates": pct_outlawed_states(),
         "standardTermsVersion": STANDARD_TERMS_VERSION,
         "cannabisTermsVersion": CANNABIS_TERMS_VERSION,
     })
@@ -8780,9 +9234,16 @@ fn biz_config_blob() -> String {
 /// Public merchant landing + sign-up page.
 fn page_business() -> String {
     let fee_pct = PLATFORM_FEE_BPS / 100;
+    let keep_pct = 100 - fee_pct;
     // Accepted-coins showcase (shielded first, with badge).
     let mut coin_chips = String::new();
+    let mut n_coins = 0u32;
+    let mut n_shielded = 0u32;
     for a in wallet_assets() {
+        n_coins += 1;
+        if a.shielded {
+            n_shielded += 1;
+        }
         let badge = if a.shielded { " <span class=\"shield\">shielded</span>" } else { "" };
         coin_chips.push_str(&format!(
             "<span class=\"biz-asset{}\">{}{}</span>",
@@ -8792,29 +9253,57 @@ fn page_business() -> String {
         ));
     }
     let body = format!(
-        r#"{css}
-<h1>Sell in the Blockle wallet for crypto</h1>
-<p class="biz-lede">Run a business? Open a Blockle merchant store in a minute. List your products with a USD price — customers pay you in crypto straight from their Blockle wallet, and the live amount is always resolved on our server from the dollar price you set. You hold the keys; Blockle never takes custody.</p>
+        r##"{css}
+<section class="biz-hero">
+  <span class="biz-eyebrow">{shield_i} For merchants</span>
+  <h1>Sell in the Blockle wallet for crypto</h1>
+  <p class="biz-lede">Open a merchant store in a minute. Price your products in plain dollars — customers pay you in crypto straight from their Blockle wallet, and the live amount is always resolved on our server from the price you set. You hold the keys; Blockle never takes custody.</p>
+  <div class="biz-cta">
+    <a class="btn primary" href="#start">Create your store</a>
+    <a class="btn" href="/business/directory">{globe_i} Browse the marketplace</a>
+    <a class="btn" href="/business/admin">Open admin console</a>
+  </div>
+  <div class="biz-hero-stats">
+    <div class="hs"><b>{fee_pct}%</b><span>Flat fee · you keep {keep_pct}%</span></div>
+    <div class="hs"><b>{n_coins}</b><span>Coins accepted</span></div>
+    <div class="hs"><b>{n_shielded}</b><span>Private / shielded</span></div>
+    <div class="hs"><b>$0</b><span>Setup · monthly · custody</span></div>
+  </div>
+</section>
 
-<div class="biz-grid">
-  <div class="biz-panel"><h3>Non-custodial</h3><p>Payments land directly at your own receiving address for each coin. Blockle never touches your funds — no card networks, no chargebacks.</p></div>
-  <div class="biz-panel"><h3>USD pricing, live conversion</h3><p>You price in dollars. We convert to each coin at the live server-side rate at checkout, so you never hand-edit crypto amounts.</p></div>
-  <div class="biz-panel"><h3>Private by default</h3><p>Accept shielded coins — <b>ZKAS</b>, <b>Zcash</b> and shielded <b>BLOCK</b> — to give customers a confidential way to pay you.</p></div>
-  <div class="biz-panel"><h3>Flat {fee_pct}% fee</h3><p>One simple platform fee of {fee_pct}% — no monthly cost, no setup fee, no surprises.</p></div>
+<div class="biz-benefits">
+  <div class="biz-benefit"><div class="biz-bicon">{shield_i}</div><b>Non-custodial</b><p>Payments land directly at your own receiving address for each coin. Blockle never touches your funds — no card networks, no chargebacks.</p></div>
+  <div class="biz-benefit"><div class="biz-bicon">{coin_i}</div><b>USD pricing, live conversion</b><p>You price in dollars. We convert to each coin at the live server-side rate at checkout, so you never hand-edit crypto amounts.</p></div>
+  <div class="biz-benefit sh"><div class="biz-bicon">{lock_i}</div><b>Private by default</b><p>Accept shielded coins — ZKAS, Zcash and shielded BLOCK — so customers can pay you confidentially.</p></div>
+  <div class="biz-benefit"><div class="biz-bicon">{bolt_i}</div><b>Flat {fee_pct}% fee</b><p>One simple platform fee of {fee_pct}% — no monthly cost, no setup fee, no surprises. You keep {keep_pct}% of every sale.</p></div>
+</div>
+
+<h2>What you'll earn per sale</h2>
+<div class="biz-calc" id="calc">
+  <div class="clabel">A product priced at</div>
+  <div class="cinput"><span>$</span><input id="calc-usd" type="number" min="0" step="1" value="100" inputmode="decimal" aria-label="Product price in USD"></div>
+  <div class="cbreak">
+    <div class="crow"><span class="k">Customer pays (in crypto, live rate)</span><span class="v" id="calc-gross">$100.00</span></div>
+    <div class="crow"><span class="k">Blockle fee ({fee_pct}%)</span><span class="v" id="calc-fee">−$10.00</span></div>
+    <div class="crow keep"><span class="k">You keep</span><span class="v" id="calc-keep">$90.00</span></div>
+  </div>
+  <p class="cnote">The fee is a flat {fee_pct}% — there is no monthly charge, setup fee or per-transaction card cost. Funds settle to your own wallet; you never hand custody to Blockle.</p>
+</div>
+
+<h2>How it works</h2>
+<div class="biz-flow">
+  <div class="fstep"><b>Create your store</b><p>Name it, list products with USD prices, and add a receiving address for each coin you accept.</p></div>
+  <div class="fstep"><b>Share it</b><p>Get a public store page and a QR code, button and link to put on your site, socials or packaging.</p></div>
+  <div class="fstep"><b>Get paid in crypto</b><p>Customers pay the live crypto amount straight to your address — you custody it from the first second.</p></div>
+  <div class="fstep"><b>Cash out</b><p>Swap it in your Blockle wallet, or withdraw to an exchange to convert to fiat whenever you like.</p></div>
 </div>
 
 <h2>Coins you can accept</h2>
 <div class="biz-row" style="margin:.4rem 0 1.2rem">{coin_chips}</div>
 
-<h2>How cashing out works</h2>
-<ol class="biz-steps">
-  <li>A customer pays a product's live crypto amount to your receiving address.</li>
-  <li>The coin arrives in your own wallet — you custody it from the first second.</li>
-  <li>Swap it in your Blockle wallet, or withdraw to an exchange to convert to fiat.</li>
-</ol>
-
-<h2>Create your store</h2>
-<form class="biz-form" id="signup" style="margin-top:1rem">
+<h2 id="start">Create your store</h2>
+<p class="sub" style="margin:-.4rem 0 .4rem">Free to open — you'll get an admin token to manage it. Keep that token safe; it's the only key to your store.</p>
+<form class="biz-form biz-formcard" id="signup" style="margin-top:1rem">
   <div class="biz-field"><label for="su-name">Business name</label>
     <input class="biz-input" id="su-name" maxlength="80" autocomplete="organization" required></div>
   <div class="biz-field"><label for="su-desc">Short description <span class="hint">(optional)</span></label>
@@ -8831,6 +9320,10 @@ fn page_business() -> String {
   <div class="biz-field" id="su-state-field" hidden><label for="su-state">US state your cannabis business is based in</label>
     <select class="biz-sel" id="su-state"></select></div>
 
+  <div class="biz-field" id="su-medical-field" hidden>
+    <label class="biz-terms" style="gap:.5rem"><input type="checkbox" id="su-medical"> We serve medical cannabis patients (list our store as a medical dispensary)</label>
+    <span class="hint">Shows a “Medical” badge and filter in the marketplace. This is your own declaration — Blockle is a platform that connects customers to dispensaries; it holds no cannabis license and does not verify this.</span></div>
+
   <div class="biz-field"><label>Coins to accept</label>
     <div class="biz-coins" id="su-coins"></div>
     <span class="hint">Shielded coins are marked. A cannabis store is limited to shielded coins.</span></div>
@@ -8842,6 +9335,14 @@ fn page_business() -> String {
   <div class="biz-field"><label for="su-email">Contact email <span class="hint">(optional, private — never shown publicly)</span></label>
     <input class="biz-input" id="su-email" type="email" maxlength="120" autocomplete="email"></div>
 
+  <div class="biz-field"><label>Pricing plan <span class="hint">— you can switch anytime in your admin console</span></label>
+    <div class="biz-plan" id="su-plan">
+      <label class="biz-terms" style="gap:.45rem" id="su-plan-rev-wrap"><input type="radio" name="su-plan" value="rev" checked> <span id="su-plan-rev"></span></label>
+      <label class="biz-terms" style="gap:.45rem" id="su-plan-sub-wrap"><input type="radio" name="su-plan" value="sub"> <span id="su-plan-sub"></span></label>
+    </div>
+    <span class="hint" id="su-plan-hint"></span></div>
+
+  <label class="biz-terms"><input type="checkbox" id="su-license"><span id="su-license-text"></span></label>
   <label class="biz-terms"><input type="checkbox" id="su-terms"><span id="su-terms-text"></span></label>
 
   <div class="biz-row"><button class="btn primary" type="submit">Create store</button><span class="biz-err" id="su-err"></span></div>
@@ -8849,12 +9350,20 @@ fn page_business() -> String {
 
 <div id="su-done" hidden></div>
 
-<p class="sub" style="margin-top:1.6rem">Already have a store? <a href="/business/admin">Open your admin console →</a></p>
+<p class="sub" style="margin-top:1.6rem">Already have a store? <a href="/business/admin">Open your admin console →</a> &nbsp;·&nbsp; <a href="/business/directory">Browse the marketplace →</a></p>
 <script type="application/json" id="biz-cfg">{cfg}</script>
-<script>{js}</script>"#,
+<script>{calc_js}</script>
+<script>{js}</script>"##,
         css = BIZ_PORTAL_CSS,
         cfg = biz_config_blob(),
         js = SIGNUP_JS,
+        calc_js = BIZ_CALC_JS,
+        shield_i = icon("shield"),
+        globe_i = icon("globe"),
+        coin_i = icon("coin"),
+        lock_i = icon("lock"),
+        bolt_i = icon("bolt"),
+        keep_pct = keep_pct,
     );
     page_shell_seo(
         "Business — sell in the Blockle wallet for crypto",
@@ -8864,6 +9373,163 @@ fn page_business() -> String {
         body,
     )
 }
+
+/// Public, browsable marketplace directory. A no-auth shell that renders live
+/// from the read-only `/api/market/{categories,stores}` endpoints client-side —
+/// the same published-store data the in-wallet marketplace consumes. No secrets
+/// are ever present (the API view omits tokens, verify ids, emails, addresses).
+fn page_business_directory() -> String {
+    let body = format!(
+        r#"{css}
+<section class="biz-hero">
+  <span class="biz-eyebrow">{globe_i} Marketplace</span>
+  <h1>Shops that take crypto</h1>
+  <p class="biz-lede">Every store here is a Blockle merchant you can pay in crypto straight from your wallet — prices in dollars, converted live at checkout. Browse by category, find delivery or pickup near you, and pay without handing custody to anyone.</p>
+  <div class="biz-cta">
+    <a class="btn primary" href="/business">Open your own store</a>
+    <a class="btn" href="/wallet">Get the Blockle wallet</a>
+  </div>
+</section>
+
+<div class="biz-searchbar">
+  <input class="biz-input grow" id="dir-q" type="search" placeholder="Search by name, city or state…" autocomplete="off" aria-label="Search stores">
+  <label class="biz-chip" id="dir-delivery"><input type="checkbox" style="display:none">{truck}Delivery</label>
+  <label class="biz-chip" id="dir-pickup"><input type="checkbox" style="display:none">{bag}Pickup</label>
+  <label class="biz-chip" id="dir-medical"><input type="checkbox" style="display:none">{heart}Medical</label>
+  <label class="biz-chip" id="dir-shield"><input type="checkbox" style="display:none">{lock_i}Shielded pay</label>
+</div>
+<div class="biz-filterchips" id="dir-cats"></div>
+
+<p class="sub" id="dir-count" style="margin:.2rem 0 .4rem" aria-live="polite">Loading stores…</p>
+<div class="biz-dir" id="dir-grid"></div>
+<div id="dir-empty" hidden><div class="biz-empty"><b>No stores match yet.</b><br>Try clearing a filter — or <a href="/business">open the first store in this category</a>.</div></div>
+
+<p class="sub" style="margin-top:1.8rem">Run a business? <a href="/business">Sell in the Blockle wallet for crypto →</a></p>
+<script>{js}</script>"#,
+        css = BIZ_PORTAL_CSS,
+        js = BIZ_DIR_JS,
+        globe_i = icon("globe"),
+        lock_i = icon("lock"),
+        truck = icon("money-bag"),
+        bag = icon("gift"),
+        heart = icon("heart"),
+    );
+    page_shell_seo(
+        "Marketplace — shops that take crypto",
+        "Browse Blockle merchant stores that accept crypto payments, including shielded coins, with delivery or pickup. Prices in USD, converted live; non-custodial checkout.",
+        "/business/directory",
+        "",
+        body,
+    )
+}
+
+/// Client renderer for the public marketplace directory. Fetches the read-only
+/// market API and filters in the browser; it never computes a price or reaches
+/// any authed endpoint.
+const BIZ_DIR_JS: &str = r#"
+(function(){
+  function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  function el(id){return document.getElementById(id);}
+  var STORES=[], CATLABEL={}, cat='', q='';
+  var fDelivery=false, fPickup=false, fShield=false, fMedical=false;
+
+  function storeCard(s){
+    var acc=(s.acceptedAssets||[]); var sh=(s.shieldedAssets||[]);
+    var tags='';
+    if(s.medical) tags+='<span class="biz-tag" style="color:#2a9d8f;border-color:rgba(42,157,143,.5)">Medical</span>';
+    if(s.delivery) tags+='<span class="biz-tag">Delivery</span>';
+    if(s.pickup) tags+='<span class="biz-tag">Pickup</span>';
+    acc.slice(0,4).forEach(function(a){ var isSh=sh.indexOf(a)>=0; tags+='<span class="biz-tag'+(isSh?' acc':'')+'">'+esc(a)+'</span>'; });
+    if(acc.length>4) tags+='<span class="biz-tag">+'+(acc.length-4)+'</span>';
+    if(sh.length) tags+='<span class="biz-tag acc">shielded</span>';
+    var place=[]; if(s.city) place.push(esc(s.city)); if(s.state) place.push(esc(s.state));
+    var meta='';
+    if(place.length) meta+='<span>'+place.join(', ')+'</span>';
+    if(s.delivery && s.deliveryRadiusMi) meta+='<span>'+esc(String(s.deliveryRadiusMi))+' mi radius</span>';
+    if(s.delivery && s.deliveryZones && s.deliveryZones.length){
+      var zl=s.deliveryZones.slice(0,4).map(function(z){return esc(z);}).join(', ');
+      if(s.deliveryZones.length>4) zl+=' +'+(s.deliveryZones.length-4)+' more';
+      meta+='<span>Delivers to '+zl+'</span>';
+    }
+    if(s.hours) meta+='<span>'+esc(s.hours)+'</span>';
+    var lbl=CATLABEL[s.category]||s.category||'Store';
+    return '<a class="biz-store" href="'+esc(s.storeUrl)+'">'+
+      '<span class="scat">'+esc(lbl)+'</span>'+
+      '<span class="sname">'+esc(s.name)+'</span>'+
+      (meta?('<span class="smeta">'+meta+'</span>'):'')+
+      '<span class="sfoot">'+tags+'</span></a>';
+  }
+  function matches(s){
+    if(cat && s.category!==cat) return false;
+    if(fDelivery && !s.delivery) return false;
+    if(fPickup && !s.pickup) return false;
+    if(fMedical && !s.medical) return false;
+    if(fShield && !((s.shieldedAssets||[]).length)) return false;
+    if(q){
+      var hay=((s.name||'')+' '+(s.city||'')+' '+(s.state||'')).toLowerCase();
+      if(hay.indexOf(q)<0) return false;
+    }
+    return true;
+  }
+  function render(){
+    var grid=el('dir-grid'), rows=STORES.filter(matches);
+    grid.innerHTML=rows.map(storeCard).join('');
+    el('dir-empty').hidden=rows.length>0;
+    var c=el('dir-count');
+    c.textContent=rows.length+(rows.length===1?' store':' stores')+(cat?(' in '+(CATLABEL[cat]||cat)):'');
+  }
+  function renderCats(cats){
+    var box=el('dir-cats');
+    var total=cats.reduce(function(n,c){return n+(c.count||0);},0);
+    var html='<span class="biz-chip'+(cat===''?' on':'')+'" data-cat="">All <span class="ct">'+total+'</span></span>';
+    cats.forEach(function(c){
+      if(!c.count) return; // hide empty categories to keep the bar honest
+      html+='<span class="biz-chip'+(cat===c.key?' on':'')+'" data-cat="'+esc(c.key)+'">'+esc(c.label)+' <span class="ct">'+c.count+'</span></span>';
+    });
+    box.innerHTML=html;
+    box.querySelectorAll('.biz-chip').forEach(function(ch){
+      ch.addEventListener('click',function(){ cat=ch.getAttribute('data-cat')||'';
+        box.querySelectorAll('.biz-chip').forEach(function(x){x.classList.remove('on');}); ch.classList.add('on'); render(); });
+    });
+  }
+  function toggle(id,set){
+    var ch=el(id); if(!ch) return;
+    ch.addEventListener('click',function(e){ e.preventDefault(); ch.classList.toggle('on'); set(ch.classList.contains('on')); render(); });
+  }
+  toggle('dir-delivery',function(v){fDelivery=v;});
+  toggle('dir-pickup',function(v){fPickup=v;});
+  toggle('dir-medical',function(v){fMedical=v;});
+  toggle('dir-shield',function(v){fShield=v;});
+  var qi=el('dir-q'); if(qi) qi.addEventListener('input',function(){ q=qi.value.trim().toLowerCase(); render(); });
+
+  fetch('/api/market/categories').then(function(r){return r.json();}).then(function(j){
+    (j.categories||[]).forEach(function(c){ CATLABEL[c.key]=c.label; });
+    renderCats(j.categories||[]);
+  }).catch(function(){});
+  fetch('/api/market/stores').then(function(r){return r.json();}).then(function(j){
+    STORES=j.stores||[]; render();
+  }).catch(function(){ el('dir-count').textContent='Could not load stores right now — please try again shortly.'; });
+})();
+"#;
+
+// Live payout calculator on the landing page. Pure client math — no network,
+// no price feed; it only illustrates the flat platform fee split on a USD price.
+const BIZ_CALC_JS: &str = r#"
+(function(){
+  var feeBps=1000; try{ feeBps=JSON.parse(document.getElementById('biz-cfg').textContent).feeBps||1000; }catch(e){}
+  var inp=document.getElementById('calc-usd'); if(!inp) return;
+  function money(n){ return '$'+(isFinite(n)?n:0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}); }
+  function g(id){return document.getElementById(id);}
+  function recalc(){
+    var usd=parseFloat(inp.value); if(!isFinite(usd)||usd<0) usd=0;
+    var fee=usd*feeBps/10000; var keep=usd-fee;
+    g('calc-gross').textContent=money(usd);
+    g('calc-fee').textContent='−'+money(fee);
+    g('calc-keep').textContent=money(keep);
+  }
+  inp.addEventListener('input',recalc); recalc();
+})();
+"#;
 
 const SIGNUP_JS: &str = r#"
 (function(){
@@ -8903,6 +9569,8 @@ const SIGNUP_JS: &str = r#"
   function applyCannabis(){
     var can=isCannabis();
     el('su-state-field').hidden=!can;
+    el('su-medical-field').hidden=!can;
+    if(!can){ el('su-medical').checked=false; }
     document.querySelectorAll('#su-coins .biz-coin').forEach(function(lbl){
       var sh=lbl.getAttribute('data-sh')==='1';
       var cb=lbl.querySelector('input');
@@ -8913,14 +9581,37 @@ const SIGNUP_JS: &str = r#"
     renderAddrs();
     syncTerms();
   }
+  function stateOutlawed(){ return isCannabis() && (CFG.pctOutlawedStates||[]).indexOf(stateSel.value||'')>=0; }
+  function syncPlan(){
+    var sub=CFG.subUsdPerMonth||100;
+    el('su-plan-rev').innerHTML=feePct+'% per sale <span class="hint">· no monthly fee</span>';
+    el('su-plan-sub').innerHTML='$'+sub+'/month <span class="hint">· 0% per sale</span>';
+    var revWrap=el('su-plan-rev-wrap'); var revRadio=revWrap.querySelector('input'); var subRadio=el('su-plan-sub-wrap').querySelector('input');
+    if(stateOutlawed()){
+      revRadio.disabled=true; revRadio.checked=false; subRadio.checked=true; revWrap.classList.add('disabled');
+      var st=stateSel.options[stateSel.selectedIndex]; var sn=(st&&st.value)?st.text:'your state';
+      el('su-plan-hint').textContent='A percentage fee isn’t permitted in '+sn+', so the $'+sub+'/month plan is required there.';
+    } else {
+      revRadio.disabled=false; revWrap.classList.remove('disabled');
+      el('su-plan-hint').innerHTML='Pick '+feePct+'% per sale or a flat $'+sub+'/month (0% per sale) — switch anytime. <a href="/business/terms#pricing" target="_blank" rel="noopener">Pricing details →</a>';
+    }
+  }
+  function selectedPlan(){ var r=document.querySelector('input[name="su-plan"]:checked'); return (r&&r.value)||'rev'; }
+  function syncLicense(){
+    el('su-license-text').innerHTML = isCannabis()
+      ? 'I confirm my business holds a valid cannabis license to operate in the state selected above, and every other license required to sell what I list. <b>Checking this takes my store live in the marketplace now.</b>'
+      : 'I confirm my business holds every license required to sell what I list. <b>Checking this takes my store live in the marketplace now.</b>';
+  }
+  function termsLink(label,anchor,ver){ return '<a href="/business/terms#'+anchor+'" target="_blank" rel="noopener">'+label+'</a> (<span class="mono">'+esc(ver)+'</span>)'; }
   function syncTerms(){
     var t=el('su-terms-text'); var can=isCannabis();
     if(can){
       var st=stateSel.options[stateSel.selectedIndex]; var sn=(st&&st.value)?st.text:'my state';
-      t.innerHTML='I certify my business is a licensed cannabis business operating lawfully in <b>'+esc(sn)+'</b>, that all buyers will be age-verified (21+) as that state requires, and I agree to the Blockle Cannabis Merchant Terms &amp; Agreements (<span class="mono">'+esc(CFG.cannabisTermsVersion)+'</span>). I accept the flat '+feePct+'% platform fee.';
+      t.innerHTML='I certify my business is a licensed cannabis business operating lawfully in <b>'+esc(sn)+'</b>, that all buyers will be age-verified (21+) as that state requires, and I agree to the '+termsLink('Blockle Cannabis Merchant Terms &amp; Agreements','cannabis',CFG.cannabisTermsVersion)+', including the pricing plan I chose above.';
     } else {
-      t.innerHTML='I agree to the Blockle Business Merchant Terms (<span class="mono">'+esc(CFG.standardTermsVersion)+'</span>), accept the flat '+feePct+'% platform fee, and confirm I am authorized to operate this business and will comply with all applicable laws.';
+      t.innerHTML='I agree to the '+termsLink('Blockle Business Merchant Terms','standard',CFG.standardTermsVersion)+', accept the pricing plan I chose above, and confirm I am authorized to operate this business and will comply with all applicable laws.';
     }
+    syncPlan(); syncLicense();
   }
 
   coinsBox.addEventListener('change',function(e){ if(e.target&&e.target.classList.contains('su-coin')){ var lbl=e.target.closest('.biz-coin'); if(lbl) lbl.classList.toggle('sel',e.target.checked); renderAddrs(); } });
@@ -8940,8 +9631,11 @@ const SIGNUP_JS: &str = r#"
       name:el('su-name').value,
       description:el('su-desc').value,
       cannabis:isCannabis(),
+      medical:isCannabis() && el('su-medical').checked,
       state:isCannabis()?stateSel.value:'',
       acceptTerms:true,
+      plan:selectedPlan(),
+      licenseConfirmed:el('su-license').checked,
       accept:accept,
       addresses:addresses,
       email:el('su-email').value
@@ -9031,19 +9725,25 @@ const ADMIN_JS: &str = r#"
   }
   // One editable location row. `can` = cannabis (state is locked to compliance state).
   function locRow(l, can, compState){
-    l=l||{label:'',address:'',city:'',state:'',lat:null,lng:null,deliveryRadiusMi:0,delivery:false,pickup:false,hours:''};
+    l=l||{label:'',address:'',city:'',state:'',lat:null,lng:null,deliveryRadiusMi:0,deliveryZones:[],delivery:false,pickup:false,hours:''};
     var st = can ? (compState||'') : (l.state||'');
+    var zones=(l.deliveryZones||[]).join(', ');
     return '<div class="biz-editrow biz-locrow"><div class="fields">'+
       '<input type="hidden" class="l-id" value="'+esc(l.id||'')+'">'+
       '<div class="biz-field"><label>Label <span class="hint">(e.g. Downtown)</span></label><input class="biz-input l-label" maxlength="60" value="'+esc(l.label||'')+'"></div>'+
       '<div class="biz-field"><label>City</label><input class="biz-input l-city" maxlength="80" value="'+esc(l.city||'')+'"></div>'+
       '<div class="biz-field" style="grid-column:1/-1"><label>Address <span class="hint">(shown on your listing)</span></label><input class="biz-input l-address" maxlength="200" value="'+esc(l.address||'')+'"></div>'+
       '<div class="biz-field"><label>State</label><input class="biz-input l-state" maxlength="2" placeholder="MN" value="'+esc(st)+'"'+(can?' disabled':'')+'></div>'+
-      '<div class="biz-field"><label>Coverage radius (mi)</label><input class="biz-input l-radius" type="number" min="0" step="1" placeholder="0" value="'+esc(l.deliveryRadiusMi||0)+'"></div>'+
+      '<div class="biz-field"><label>Coverage radius (mi) <span class="hint">(optional)</span></label><input class="biz-input l-radius" type="number" min="0" step="1" placeholder="0" value="'+esc(l.deliveryRadiusMi||0)+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><label>Delivery zones <span class="hint">(optional — towns, neighborhoods/districts, or ZIP codes)</span></label>'+
+        '<textarea class="biz-input l-zones" rows="2" placeholder="Minneapolis, St. Paul, Northeast, 55101, 554">'+esc(zones)+'</textarea>'+
+        '<span class="hint">Comma- or line-separated. A customer is covered if their town or ZIP matches here <b>or</b> falls within your radius. A ZIP prefix like “554” covers 554xx. Leave blank to use the radius alone.</span></div>'+
       '<div class="biz-field"><label>Latitude</label><input class="biz-input l-lat" type="number" step="any" placeholder="44.98" value="'+esc(l.lat==null?'':l.lat)+'"></div>'+
       '<div class="biz-field"><label>Longitude</label><input class="biz-input l-lng" type="number" step="any" placeholder="-93.26" value="'+esc(l.lng==null?'':l.lng)+'"></div>'+
       '<div class="biz-field" style="grid-column:1/-1"><label>Hours <span class="hint">(optional)</span></label><input class="biz-input l-hours" maxlength="120" value="'+esc(l.hours||'')+'"></div>'+
       '<div class="biz-field" style="grid-column:1/-1"><div class="biz-row">'+
+        // Delivery and pickup are per-location merchant choices for every store,
+        // cannabis included (licensed MN retailers may offer delivery).
         '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" class="l-delivery"'+(l.delivery?' checked':'')+'> Delivery</label>'+
         '<label class="biz-terms" style="gap:.35rem"><input type="checkbox" class="l-pickup"'+(l.pickup?' checked':'')+'> Pickup</label>'+
       '</div></div>'+
@@ -9056,9 +9756,17 @@ const ADMIN_JS: &str = r#"
     var h='<div class="biz-hdr"><h2 style="margin:0;border:0;padding:0">'+esc(M.name)+'</h2>'+
       '<span class="mode">'+(can?('Cannabis · '+esc(M.stateName||M.state)):'Standard')+'</span>'+
       '<span class="mode">flat '+feePct+'% fee</span></div>'+
-      '<p class="sub">Public store: <a href="'+esc(M.storeUrl)+'" target="_blank" rel="noopener">'+esc(location.origin+M.storeUrl)+'</a></p>';
+      '<p class="sub">Public store: <a href="'+esc(M.storeUrl)+'" target="_blank" rel="noopener">'+esc(location.origin+M.storeUrl)+'</a></p>'+
+      '<div class="biz-row" style="margin:.2rem 0 .4rem">'+
+        '<a class="btn sm" href="'+esc(M.storeUrl)+'" target="_blank" rel="noopener">View store</a>'+
+        '<a class="btn sm" href="/business/directory" target="_blank" rel="noopener">Browse marketplace</a>'+
+        '<button class="btn sm" id="ad-signout" type="button">Sign out</button>'+
+      '</div>'+
+      '<div id="health"></div>'+
+      '<div id="orders"></div>';
     if(can){ h+='<div class="biz-warn">This is a licensed cannabis store (terms <span class="mono">'+esc(M.termsVersion)+'</span>). It can accept shielded coins only; the compliance details set at sign-up cannot be changed here.</div>'; }
-    h+='<form id="store-form" class="biz-form" style="max-width:660px">'+
+    h+='<h2>Store details</h2>'+
+      '<form id="store-form" class="biz-form" style="max-width:660px">'+
       '<div class="biz-field"><label>Business name</label><input class="biz-input" id="f-name" maxlength="80" value="'+esc(M.name)+'" required></div>'+
       '<div class="biz-field"><label>Description</label><textarea class="biz-ta" id="f-desc" maxlength="600">'+esc(M.description)+'</textarea></div>'+
       '<div class="biz-field"><label>Coins to accept</label><div class="biz-coins" id="f-coins"></div>'+
@@ -9072,6 +9780,8 @@ const ADMIN_JS: &str = r#"
         (can
           ? '<input class="biz-input" id="f-cat" value="Cannabis" disabled><span class="hint">Cannabis stores are always listed under Cannabis.</span>'
           : '<select class="biz-sel" id="f-cat">'+catOptions(M.category)+'</select>')+'</div>'+
+      (can?('<div class="biz-field"><label class="biz-terms" style="gap:.5rem"><input type="checkbox" id="f-medical"'+(M.medical?' checked':'')+'> Medical dispensary (serves medical cannabis patients)</label>'+
+        '<span class="hint">Adds a “Medical” badge + marketplace filter. Your own declaration — Blockle connects customers to dispensaries and does not verify or hold licenses.</span></div>'):'')+
       '<div class="biz-field"><label>Website <span class="hint">(http/https — where you paste a Promote embed to verify)</span></label>'+
         '<input class="biz-input" id="f-website" maxlength="2048" placeholder="http://yourstore.example" value="'+esc(M.website||'')+'"></div>'+
       '<h3 style="margin:.6rem 0 0">Locations</h3>'+
@@ -9081,11 +9791,13 @@ const ADMIN_JS: &str = r#"
       '</form>'+
       '<h2>Products</h2><div class="biz-prodlist" id="prodlist"></div>'+
       '<div class="biz-row"><button class="btn" id="add-prod" type="button">+ Add product</button></div>'+
-      '<div class="biz-row" style="margin-top:1.4rem"><button class="btn primary" id="save" type="button">Save store</button>'+
+      '<div class="biz-stickybar"><button class="btn primary" id="save" type="button">Save store</button>'+
+      '<a class="btn sm" href="'+esc(M.storeUrl)+'" target="_blank" rel="noopener">Preview</a>'+
       '<span class="biz-ok" id="save-ok"></span><span class="biz-err" id="save-err"></span></div>'+
       '<div id="golive"></div>'+
       '<div id="promote"></div>';
     el('ad-app').innerHTML=h;
+    var so=el('ad-signout'); if(so){ so.addEventListener('click',function(){ location.reload(); }); }
 
     var coinsBox=el('f-coins');
     coinsBox.innerHTML=CFG.assets.filter(function(a){ return can? a.shielded : true; }).map(function(a){
@@ -9132,9 +9844,115 @@ const ADMIN_JS: &str = r#"
     });
 
     el('save').addEventListener('click',doSave);
+    renderHealth();
     renderPromote();
     renderGoLive();
+    renderOrders();
   }
+
+  // ---- store-health checklist -----------------------------------------------
+  // A quick, honest readout of what a store still needs before it can sell.
+  function renderHealth(){
+    var box=el('health'); if(!box) return;
+    var nProd=(M.products||[]).length;
+    var accept=(M.accept||[]); var addrs=M.addresses||{};
+    var haveAddrs=accept.length>0 && accept.every(function(s){ return (addrs[s]||'').trim(); });
+    var items=[
+      {ok:nProd>0, t:nProd>0?(nProd+' product'+(nProd===1?'':'s')+' listed'):'Add at least one product'},
+      {ok:accept.length>0, t:accept.length>0?(accept.length+' coin'+(accept.length===1?'':'s')+' accepted'):'Choose a coin to accept'},
+      {ok:haveAddrs, t:haveAddrs?'Receiving address set for every coin':'Add a receiving address for each coin'},
+      {ok:!!(M.website||''), t:(M.website||'')?'Website set for verification':'Add your website to go live'},
+      {ok:!!M.published, t:M.published?'Live in the marketplace':'Not live yet — verify your website below'}
+    ];
+    var done=items.filter(function(i){return i.ok;}).length;
+    var h='<h2>Store health <span class="badge" style="margin-left:.5rem">'+done+'/'+items.length+'</span></h2>'+
+      '<ul class="biz-check">'+items.map(function(i){
+        return '<li class="'+(i.ok?'done':'')+'"><span class="ci">'+(i.ok?'✓':'')+'</span>'+esc(i.t)+'</li>';
+      }).join('')+'</ul>';
+    box.innerHTML=h;
+  }
+
+  // ---- orders dashboard ------------------------------------------------------
+  // Loads the merchant's live order queue and lets them advance each order along
+  // the server-enforced status machine. The buttons offered here mirror the
+  // server's `order_transition_allowed`; the server re-checks every transition.
+  var STATUS_LABEL={placed:'New',accepted:'Accepted',preparing:'Preparing',out_for_delivery:'Out for delivery',ready_for_pickup:'Ready for pickup',delivered:'Delivered',picked_up:'Picked up',cancelled:'Cancelled',refunded:'Refunded'};
+  function nextStatuses(from,fulfilment){
+    var d=fulfilment==='delivery', p=fulfilment==='pickup';
+    switch(from){
+      case 'placed': return ['accepted','cancelled'];
+      case 'accepted': return ['preparing','cancelled'];
+      case 'preparing': return (d?['out_for_delivery']:(p?['ready_for_pickup']:[])).concat(['cancelled']);
+      case 'out_for_delivery': return ['delivered','cancelled'];
+      case 'ready_for_pickup': return ['picked_up','cancelled'];
+      case 'delivered': return ['refunded'];
+      case 'picked_up': return ['refunded'];
+      default: return [];
+    }
+  }
+  function money(n){ return '$'+(isFinite(n)?n:0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}); }
+  function timeAgo(ts){
+    if(!ts) return '';
+    var s=Math.max(0,Math.floor(Date.now()/1000-ts));
+    if(s<60) return 'just now';
+    if(s<3600) return Math.floor(s/60)+'m ago';
+    if(s<86400) return Math.floor(s/3600)+'h ago';
+    return Math.floor(s/86400)+'d ago';
+  }
+  var ACTIVE={placed:1,accepted:1,preparing:1,out_for_delivery:1,ready_for_pickup:1};
+  function orderCard(o){
+    var items=(o.items||[]).map(function(i){
+      return '<div><span class="q">'+esc(String(i.qty))+'×</span> '+esc(i.name)+' <span class="q">'+money(i.usdEach*i.qty)+'</span></div>';
+    }).join('');
+    var meta='';
+    meta+='<span>'+esc(o.fulfilment||'')+'</span>';
+    meta+='<span>'+timeAgo(o.createdAt)+'</span>';
+    if(o.customer&&o.customer.address){ meta+='<span>→ '+esc(o.customer.label?o.customer.label+' · ':'')+esc(o.customer.address)+'</span>'; }
+    var acts=nextStatuses(o.status,o.fulfilment).map(function(ns){
+      var danger=(ns==='cancelled'||ns==='refunded');
+      return '<button class="btn sm'+(danger?' danger':(ns==='accepted'||ns==='preparing'||ns==='out_for_delivery'||ns==='ready_for_pickup'||ns==='delivered'||ns==='picked_up'?' primary':''))+'" data-oid="'+esc(o.id)+'" data-ns="'+esc(ns)+'">'+esc(STATUS_LABEL[ns]||ns)+'</button>';
+    }).join('');
+    var driver=(o.fulfilment==='delivery'&&ACTIVE[o.status]&&o.driverToken)
+      ? '<div class="ometa"><span>Driver link token: <span class="mono">'+esc(o.driverToken)+'</span></span></div>' : '';
+    return '<div class="biz-order" data-oid="'+esc(o.id)+'">'+
+      '<div class="ohead"><span class="ostatus s-'+esc(o.status)+'">'+esc(STATUS_LABEL[o.status]||o.status)+'</span>'+
+      '<span class="oamt">'+esc(o.amountAsset||'')+' '+esc(o.asset||'')+' · '+money(o.subtotalUsd)+'</span></div>'+
+      '<div class="oid">#'+esc(o.id)+(o.locationLabel?(' · '+esc(o.locationLabel)):'')+'</div>'+
+      (items?('<div class="oitems">'+items+'</div>'):'')+
+      '<div class="ometa">'+meta+'</div>'+driver+
+      (acts?('<div class="oactions">'+acts+'</div>'):'')+'</div>';
+  }
+  function renderOrders(){
+    var box=el('orders'); if(!box) return;
+    box.innerHTML='<h2>Orders</h2><p class="sub" id="ord-status">Loading your orders…</p><div class="biz-stats" id="ord-stats" hidden></div><div class="biz-orders" id="ord-list"></div>';
+    post('/api/business/orders',{merchantId:CRED.merchantId,token:CRED.token}).then(function(res){
+      if(!res.ok){ el('ord-status').textContent=(res.j&&res.j.error)||'Could not load orders.'; return; }
+      var orders=(res.j&&res.j.orders)||[];
+      var active=0, revenue=0;
+      orders.forEach(function(o){ if(ACTIVE[o.status]) active++; if(o.status==='delivered'||o.status==='picked_up') revenue+=(+o.subtotalUsd||0); });
+      el('ord-stats').hidden=false;
+      el('ord-stats').innerHTML=
+        '<div class="biz-stat"><div class="v">'+orders.length+'</div><div class="k">Total orders</div></div>'+
+        '<div class="biz-stat"><div class="v">'+active+'</div><div class="k">Needs action</div></div>'+
+        '<div class="biz-stat"><div class="v">'+money(revenue)+'</div><div class="k">Fulfilled revenue</div></div>';
+      if(!orders.length){ el('ord-status').textContent='No orders yet. Once customers order from your store, they show up here to accept and fulfil.'; el('ord-list').innerHTML=''; return; }
+      el('ord-status').textContent='';
+      el('ord-list').innerHTML=orders.map(orderCard).join('');
+    }).catch(function(){ el('ord-status').textContent='Network error loading orders.'; });
+  }
+  function advanceOrder(oid,ns,btn){
+    if((ns==='cancelled'||ns==='refunded')&&!confirm('Mark this order as '+(STATUS_LABEL[ns]||ns)+'? This cannot be undone.')) return;
+    if(btn) btn.disabled=true;
+    post('/api/business/order/'+encodeURIComponent(oid)+'/status',{merchantId:CRED.merchantId,token:CRED.token,status:ns}).then(function(res){
+      if(!res.ok){ if(btn) btn.disabled=false; alert((res.j&&res.j.error)||'Could not update the order.'); return; }
+      renderOrders();
+    }).catch(function(){ if(btn) btn.disabled=false; alert('Network error.'); });
+  }
+  // Delegated handler for all order action buttons (list is re-rendered often).
+  document.addEventListener('click',function(e){
+    var b=e.target&&e.target.closest?e.target.closest('.biz-order .oactions button[data-ns]'):null;
+    if(b){ advanceOrder(b.getAttribute('data-oid'),b.getAttribute('data-ns'),b); }
+  });
 
   // Category <option> list for the listing select.
   function catOptions(cur){
@@ -9152,16 +9970,36 @@ const ADMIN_JS: &str = r#"
   function renderGoLive(){
     var box=el('golive'); if(!box) return;
     var pub=!!M.published;
-    var checked=M.embedCheckedAt?(' · last checked '+new Date(M.embedCheckedAt*1000).toLocaleString()):'';
-    var badgeClass=pub?'biz-ok':'biz-warn';
+    var fee=Math.round((M.feeBps||1000)/100); var sub=M.subUsdPerMonth||100;
+    var plan=(M.plan==='sub')?'sub':'rev'; var locked=!!M.planLocked;
+    var checked=M.embedCheckedAt?(' · website last checked '+new Date(M.embedCheckedAt*1000).toLocaleString()):'';
     var statusLine=pub
-      ? '<div class="biz-note" style="border-color:var(--good)"><b>✓ Live in the marketplace.</b> Your store is published in the Blockle in-wallet directory'+esc(checked)+'.</div>'
-      : '<div class="biz-warn"><b>Not live yet.</b> Add your website above, paste a “Promote your store” embed onto it (each embed carries your verification id), then run the scan below. Your store stays private until it verifies'+esc(checked)+'.</div>';
+      ? '<div class="biz-note" style="border-color:var(--good)"><b>✓ Live in the marketplace.</b> Your store is published in the Blockle in-wallet directory.</div>'
+      : '<div class="biz-warn"><b>Not live yet.</b> Confirm your licenses below to go live instantly — your store stays private until you do.</div>';
+    // Pricing plan switch (state-locked where a percentage fee is outlawed).
+    var planBox='<div class="biz-field" style="margin-top:1rem"><label>Pricing plan <span class="hint">— switch anytime</span></label>'+
+      '<div class="biz-plan">'+
+        '<label class="biz-terms'+(locked?' disabled':'')+'" style="gap:.45rem"><input type="radio" name="f-plan" value="rev"'+(plan==='rev'?' checked':'')+(locked?' disabled':'')+'> <span>'+fee+'% per sale <span class="hint">· no monthly fee</span></span></label>'+
+        '<label class="biz-terms" style="gap:.45rem"><input type="radio" name="f-plan" value="sub"'+(plan==='sub'?' checked':'')+'> <span>$'+sub+'/month <span class="hint">· 0% per sale</span></span></label>'+
+      '</div>'+
+      '<span class="hint">'+(locked
+        ? 'A percentage fee isn’t permitted in your state, so the $'+sub+'/month plan is required.'
+        : 'Choose '+fee+'% per sale or a flat $'+sub+'/month (0% per sale).')+
+        ' <a href="/business/terms#pricing" target="_blank" rel="noopener">Pricing details →</a></span></div>';
+    // License self-attestation — the primary, instant go-live gate.
+    var licenseBox='<label class="biz-terms" style="margin-top:1rem"><input type="checkbox" id="f-license"'+(M.licenseConfirmed?' checked':'')+'>'+
+      '<span>I confirm my business holds every license required to sell what I list'+(M.cannabis?' (including my state cannabis license)':'')+'. <b>Checking this takes my store live now.</b> '+
+      '<a href="/business/terms#golive" target="_blank" rel="noopener">What this means →</a></span></label>';
     box.innerHTML='<h2>Go live in the marketplace</h2>'+
-      '<p class="biz-lede" style="margin:.2rem 0 .8rem">Setup and drafting are always private. To appear in the in-wallet marketplace, verify that the Blockle badge is on your own website.</p>'+
-      statusLine+
-      '<div class="biz-row" style="margin-top:.8rem"><button class="btn primary" id="verify-embed" type="button">Scan my website &amp; go live</button>'+
-      '<span class="biz-ok" id="verify-ok"></span><span class="biz-err" id="verify-err"></span></div>';
+      '<p class="biz-lede" style="margin:.2rem 0 .8rem">Setup and drafting are always private. Pick your plan, confirm your licenses, and you’re live — no website scan required.</p>'+
+      statusLine+planBox+licenseBox+
+      '<div class="biz-row" style="margin-top:.8rem"><button class="btn primary" id="golive-save" type="button">Save &amp; '+(pub?'update':'go live')+'</button>'+
+      '<span class="biz-ok" id="golive-ok"></span><span class="biz-err" id="golive-err"></span></div>'+
+      '<details style="margin-top:1rem"><summary class="hint">Alternatively, verify via a website embed</summary>'+
+      '<p class="biz-lede" style="margin:.5rem 0">Paste a “Promote your store” embed on your own website (each carries your verification id), then scan it.'+esc(checked)+'</p>'+
+      '<div class="biz-row"><button class="btn" id="verify-embed" type="button">Scan my website</button>'+
+      '<span class="biz-ok" id="verify-ok"></span><span class="biz-err" id="verify-err"></span></div></details>';
+    el('golive-save').addEventListener('click',doSave);
     el('verify-embed').addEventListener('click',doVerify);
   }
   function doVerify(){
@@ -9328,8 +10166,9 @@ const ADMIN_JS: &str = r#"
         lat:numv(row.querySelector('.l-lat')),
         lng:numv(row.querySelector('.l-lng')),
         deliveryRadiusMi:(numv(row.querySelector('.l-radius'))||0),
-        delivery:!!row.querySelector('.l-delivery').checked,
-        pickup:!!row.querySelector('.l-pickup').checked,
+        deliveryZones:(row.querySelector('.l-zones')?row.querySelector('.l-zones').value:''),
+        delivery:!!(row.querySelector('.l-delivery')&&row.querySelector('.l-delivery').checked),
+        pickup:!!(row.querySelector('.l-pickup')&&row.querySelector('.l-pickup').checked),
         hours:row.querySelector('.l-hours').value.trim()
       });
     });
@@ -9340,14 +10179,22 @@ const ADMIN_JS: &str = r#"
       email:el('f-email').value, products:products,
       // marketplace listing fields
       website:(el('f-website')?el('f-website').value.trim():''),
+      medical:!!(el('f-medical')&&el('f-medical').checked),
       category:(el('f-cat')&&el('f-cat').value)?el('f-cat').value:'general',
       // multi-location (server derives the legacy single-location fields from these)
       locations:locations
     };
+    // Pricing plan + go-live license attestation (from the go-live panel).
+    var planEl=document.querySelector('input[name="f-plan"]:checked');
+    if(planEl) payload.plan=planEl.value;
+    if(el('f-license')) payload.licenseConfirmed=el('f-license').checked;
+    var gok=el('golive-ok'), gerr=el('golive-err'); if(gok)gok.textContent=''; if(gerr)gerr.textContent='';
     post('/api/business/admin/save',payload).then(function(res){
-      if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Save failed.'; return; }
-      M=res.j.merchant; ok.textContent='Saved.'; setTimeout(function(){ok.textContent='';},2500);
-    }).catch(function(){ err.textContent='Network error.'; });
+      if(!res.ok){ var msg=(res.j&&res.j.error)||'Save failed.'; err.textContent=msg; if(gerr)gerr.textContent=msg; return; }
+      M=res.j.merchant; ok.textContent='Saved.'; if(gok)gok.textContent=M.published?'Saved — you’re live.':'Saved.';
+      setTimeout(function(){ok.textContent=''; if(gok)gok.textContent='';},2500);
+      renderGoLive(); renderHealth();
+    }).catch(function(){ err.textContent='Network error.'; if(gerr)gerr.textContent='Network error.'; });
   }
 })();
 "#;
@@ -9374,6 +10221,8 @@ mod business_tests {
             accept: accept.iter().map(|s| s.to_string()).collect(),
             addresses,
             cannabis: false,
+            medical: false,
+            plan: "rev".into(),
             state: String::new(),
             terms_version: STANDARD_TERMS_VERSION.into(),
             terms_accepted_at: 0,
@@ -9382,6 +10231,7 @@ mod business_tests {
             category: String::new(),
             website: String::new(),
             embed_verified: false,
+            license_confirmed: false,
             embed_checked_at: 0,
             city: String::new(),
             store_state: String::new(),
@@ -9596,6 +10446,11 @@ mod business_tests {
         assert!(land.contains("/api/business/signup"));
         assert!(land.contains("cannabis"));
         assert!(land.contains("shielded"));
+        assert!(land.contains("/business/directory"));
+        let dir = page_business_directory();
+        assert!(dir.contains("/api/market/stores"));
+        assert!(dir.contains("/api/market/categories"));
+        assert!(dir.contains("id=\"dir-grid\""));
         let admin = page_business_admin();
         assert!(admin.contains("id=\"auth\""));
         assert!(admin.contains("/api/business/admin/load"));
@@ -10033,6 +10888,9 @@ mod business_tests {
         weed.state = "MN".into();
         weed.terms_accepted_at = 123;
         assert!(order_place_check(&weed, "BLOCK", "pickup").is_ok());
+        // Licensed MN cannabis retailers may deliver: a delivery order with a
+        // shielded coin + legal posture passes the order gate (the per-location
+        // check still decides whether that specific location offers delivery).
         assert!(order_place_check(&weed, "ZKAS", "delivery").is_ok());
         // Unpublished cannabis store -> never.
         let mut draft = weed.clone();
@@ -10052,6 +10910,20 @@ mod business_tests {
         weed_eth.accept.push("ETH".into());
         weed_eth.addresses.insert("ETH".into(), "0xacme".into());
         assert!(order_place_check(&weed_eth, "ETH", "pickup").is_err());
+    }
+
+    #[test]
+    fn cannabis_locations_honor_submitted_delivery_choice() {
+        let body = json!({"locations":[{"label":"Shop","city":"Mpls","delivery":true,"pickup":true,"deliveryRadiusMi":10}]});
+        // Cannabis: delivery is a per-location merchant choice (licensed MN
+        // retailers may deliver), so the submitted value is honored.
+        let locs = parse_locations(&body, true, "MN");
+        assert_eq!(locs.len(), 1);
+        assert!(locs[0].delivery, "a cannabis location may offer delivery");
+        assert!(locs[0].pickup);
+        // Non-cannabis stores keep the submitted delivery choice too.
+        let locs2 = parse_locations(&body, false, "");
+        assert!(locs2[0].delivery, "non-cannabis keeps delivery");
     }
 
     // ---- server-resolved amount (never trust a client price) ----
@@ -10209,6 +11081,7 @@ mod business_tests {
                 lat: Some(44.9778),
                 lng: Some(-93.2650),
                 delivery_radius_mi: 25.0,
+                delivery_zones: vec!["minneapolis".into(), "551".into()],
                 delivery: true,
                 pickup: true,
                 hours: "9-9".into(),
@@ -10222,6 +11095,7 @@ mod business_tests {
                 lat: Some(46.7867),
                 lng: Some(-92.1005),
                 delivery_radius_mi: 10.0,
+                delivery_zones: Vec::new(),
                 delivery: false,
                 pickup: true,
                 hours: String::new(),
@@ -10348,6 +11222,42 @@ mod business_tests {
         assert!(order_location_check(&bad, "pickup", true).is_err());
         let good = Location { id: "y".into(), state: "MN".into(), pickup: true, ..Default::default() };
         assert!(order_location_check(&good, "pickup", true).is_ok());
+    }
+
+    #[test]
+    fn delivery_zones_parse_normalize_and_match() {
+        // Parse from a string (comma/newline) and an array; normalize + dedupe + cap.
+        let z = parse_delivery_zones(Some(&json!("Minneapolis, St. Paul\nNortheast; 55101")));
+        assert_eq!(z, vec!["minneapolis", "st. paul", "northeast", "55101"]);
+        let za = parse_delivery_zones(Some(&json!(["Edina", "edina", "  "])));
+        assert_eq!(za, vec!["edina"], "deduped + junk dropped");
+        // City match (case-insensitive), ZIP exact, and ZIP-prefix.
+        let zones = vec!["minneapolis".to_string(), "554".to_string(), "55101".to_string()];
+        assert!(zones_cover(&zones, "Minneapolis", ""));
+        assert!(zones_cover(&zones, "", "55401"), "554 prefix covers 55401");
+        assert!(zones_cover(&zones, "", "55101"), "exact ZIP");
+        assert!(!zones_cover(&zones, "Duluth", "55811"), "unlisted town + ZIP");
+        assert!(!zones_cover(&zones, "", ""), "empty inputs never match");
+        // A town name is never treated as a ZIP prefix.
+        assert!(!zones_cover(&vec!["55".to_string()], "5500 Main", ""));
+    }
+
+    #[test]
+    fn location_matches_zoned_unions_radius_and_zones() {
+        let m = mk_multi();
+        let locs = merchant_locations(&m);
+        let mpls = locs.iter().find(|l| l.id == "mpls").unwrap(); // zones: minneapolis, 551; radius 25mi; delivery on
+        let duluth = locs.iter().find(|l| l.id == "duluth").unwrap(); // no zones; delivery OFF
+        // A far-away point NOT in radius, but the town is a listed zone -> covered.
+        assert!(location_matches_zoned(&m, mpls, "", None, "Minneapolis", ""));
+        // ZIP prefix zone match.
+        assert!(location_matches_zoned(&m, mpls, "", None, "", "55155"));
+        // Neither radius nor zone -> not covered.
+        assert!(!location_matches_zoned(&m, mpls, "", None, "Fargo", "58102"));
+        // Zone coverage requires the location to offer delivery: duluth has delivery off.
+        assert!(!location_matches_zoned(&m, duluth, "", None, "Duluth", ""));
+        // No geo signal at all -> matches (un-geofiltered listing).
+        assert!(location_matches_zoned(&m, mpls, "", None, "", ""));
     }
 
     #[test]

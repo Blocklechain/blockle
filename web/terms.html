@@ -7,28 +7,49 @@
 <meta name="description" content="Terms of Service for Blockle USD (USDB): buying, redeeming, fees, bank/ACH authorization, eligibility, risk disclosures, and legal terms.">
 <link rel="icon" type="image/svg+xml" href="/usdb-token.svg">
 <style>
-  :root{--bg:#0B0B14;--surface:#141427;--line:#2A2A45;--text:#ECECF5;--muted:#9AA0B5;--green:#34e39e;--sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-  @media (prefers-color-scheme: light){:root{--bg:#f6f7f9;--surface:#fff;--line:#e3e7ee;--text:#131722;--muted:#5a6475}}
+  @font-face{font-family:'Inter';src:local('Inter'),local('Inter-Regular');font-weight:400 700;font-display:swap}
+  @font-face{font-family:'Space Grotesk';src:local('Space Grotesk'),local('SpaceGrotesk-Medium');font-weight:500 700;font-display:swap}
+  :root{
+    color-scheme:dark;
+    --bg:#0B0B14; --surface:#14142a; --surface2:#1c1c38; --line:#2a2a48;
+    --text:#ECECF5; --muted:#9aa0bb; --faint:#6f7599; --green:#34e39e;
+    --r-card:14px;
+    --sans:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,system-ui,sans-serif;
+    --display:'Space Grotesk','Inter',system-ui,-apple-system,'Segoe UI',sans-serif;
+  }
+  @media (prefers-color-scheme: light){:root{
+    color-scheme:light;
+    --bg:#f6f7f9; --surface:#ffffff; --surface2:#f0f2f5; --line:#e4e7ee;
+    --text:#0e1116; --muted:#515a68; --faint:#7b8494; --green:#0b9e68;
+  }}
+  :root[data-theme="dark"]{color-scheme:dark;--bg:#0B0B14;--surface:#14142a;--line:#2a2a48;--text:#ECECF5;--muted:#9aa0bb;--faint:#6f7599;--green:#34e39e}
+  :root[data-theme="light"]{color-scheme:light;--bg:#f6f7f9;--surface:#ffffff;--line:#e4e7ee;--text:#0e1116;--muted:#515a68;--faint:#7b8494;--green:#0b9e68}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.62}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.65;-webkit-font-smoothing:antialiased}
   a{color:var(--green)}
-  header{border-bottom:1px solid var(--line)}
-  .wrap{max-width:760px;margin:0 auto;padding:0 22px}
+  header{border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;
+    background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:blur(12px)}
+  .wrap{max-width:720px;margin:0 auto;padding:0 22px}
   header .wrap{display:flex;align-items:center;gap:10px;height:60px}
   header img{width:26px;height:26px;border-radius:7px}
-  header b{font-weight:700}
-  header .sp{margin-left:auto;font-size:14px}
-  main{padding:30px 0 60px}
-  h1{font-size:clamp(26px,4vw,34px);letter-spacing:-.02em;margin:6px 0 4px}
-  .meta{color:var(--muted);font-size:13.5px;margin:0 0 18px}
-  h2{font-size:18px;margin:26px 0 8px;letter-spacing:-.01em}
-  p,li{font-size:15px}
-  ul{margin:8px 0 8px 20px;padding:0}
-  li{margin:5px 0}
-  .card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:14px 0}
+  header b{font-family:var(--display);font-weight:600;letter-spacing:-.01em}
+  header .sp{margin-left:auto;font-size:.875rem;color:var(--muted);padding:7px 12px;border:1px solid var(--line);border-radius:999px}
+  header .sp:hover{color:var(--text);border-color:var(--muted);text-decoration:none}
+  main{padding:44px 0 64px}
+  h1{font-family:var(--display);font-size:clamp(1.875rem,4vw,2.25rem);font-weight:600;letter-spacing:-.025em;line-height:1.1;margin:6px 0 6px;text-wrap:balance}
+  .meta{color:var(--faint);font-size:.8125rem;margin:0 0 10px;font-variant-numeric:tabular-nums}
+  main>p:first-of-type{color:var(--muted);font-size:1.0625rem;border-bottom:1px solid var(--line);padding-bottom:22px;margin-bottom:6px}
+  h2{font-family:var(--display);font-size:1.25rem;font-weight:600;margin:34px 0 10px;letter-spacing:-.015em;text-wrap:balance}
+  p,li{font-size:.9375rem;max-width:68ch}
+  ul{margin:10px 0 10px 20px;padding:0}
+  li{margin:6px 0}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-card);padding:18px 20px;margin:18px 0;box-shadow:0 1px 2px rgba(0,0,0,.25)}
   .muted{color:var(--muted)}
-  .caps{text-transform:uppercase;font-size:13px;letter-spacing:.02em}
-  footer{border-top:1px solid var(--line);color:var(--muted);font-size:13px;padding:20px 0}
+  .caps{text-transform:uppercase;font-size:.75rem;letter-spacing:.08em;font-weight:600}
+  footer{border-top:1px solid var(--line);color:var(--faint);font-size:.8125rem;padding:24px 0;margin-top:30px}
+  footer a{color:var(--muted)}
+  :focus-visible{outline:2px solid var(--green);outline-offset:2px;border-radius:4px}
 </style>
 </head>
 <body>

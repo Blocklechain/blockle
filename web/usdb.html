@@ -11,67 +11,179 @@
 <meta property="og:image" content="/usdb-token.svg">
 <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
 <style>
+  /* Local-only font faces: used if present on the device, otherwise graceful system fallback (no network dependency). */
+  @font-face{font-family:'Inter';src:local('Inter'),local('Inter-Regular');font-weight:400 700;font-display:swap}
+  @font-face{font-family:'Space Grotesk';src:local('Space Grotesk'),local('SpaceGrotesk-Medium');font-weight:500 700;font-display:swap}
+  @font-face{font-family:'JetBrains Mono';src:local('JetBrains Mono'),local('JetBrainsMono-Regular');font-weight:400 600;font-display:swap}
+
   :root{
-    --bg:#0B0B14; --surface:#141427; --surface2:#1b1b31; --line:#2A2A45;
-    --text:#ECECF5; --muted:#9A9AB5; --green:#34e39e; --green2:#139b6d; --greenlite:#5affb9;
-    --good:#4ADE80; --bad:#FB7185;
-    --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
-    --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    color-scheme:dark;
+    --bg:#0B0B14; --surface:#14142a; --surface2:#1c1c38; --line:#2a2a48;
+    --text:#ECECF5; --muted:#9aa0bb; --faint:#6f7599;
+    --green:#34e39e; --green2:#15a978; --greenlite:#5affb9;
+    --good:#22c58b; --bad:#ff5a5f;
+    --r-card:16px; --r-ctrl:12px; --r-pill:999px;
+    --shadow:0 1px 2px rgba(0,0,0,.35),0 14px 36px -18px rgba(0,0,0,.65);
+    --mono:'JetBrains Mono','SF Mono',ui-monospace,Menlo,Consolas,monospace;
+    --sans:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,system-ui,sans-serif;
+    --display:'Space Grotesk','Inter',system-ui,-apple-system,'Segoe UI',sans-serif;
   }
-  @media (prefers-color-scheme: light){:root{--bg:#f4f6f8;--surface:#fff;--surface2:#f0f2f5;--line:#e2e6ec;--text:#0e1420;--muted:#5a6475}}
+  @media (prefers-color-scheme: light){:root{
+    color-scheme:light;
+    --bg:#f6f7f9; --surface:#ffffff; --surface2:#f0f2f5; --line:#e4e7ee;
+    --text:#0e1116; --muted:#515a68; --faint:#7b8494;
+    --green:#0b9e68; --good:#139b6d; --bad:#d64550;
+    --shadow:0 1px 2px rgba(16,20,30,.06),0 14px 34px -20px rgba(16,20,30,.25);
+  }}
+  :root[data-theme="dark"]{
+    color-scheme:dark;
+    --bg:#0B0B14; --surface:#14142a; --surface2:#1c1c38; --line:#2a2a48;
+    --text:#ECECF5; --muted:#9aa0bb; --faint:#6f7599;
+    --green:#34e39e; --good:#22c58b; --bad:#ff5a5f;
+  }
+  :root[data-theme="light"]{
+    color-scheme:light;
+    --bg:#f6f7f9; --surface:#ffffff; --surface2:#f0f2f5; --line:#e4e7ee;
+    --text:#0e1116; --muted:#515a68; --faint:#7b8494;
+    --green:#0b9e68; --good:#139b6d; --bad:#d64550;
+  }
+
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.55}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.6;
+    font-feature-settings:"cv05","ss01";-webkit-font-smoothing:antialiased}
   a{color:var(--green);text-decoration:none}
+  a:hover{text-decoration:underline}
   .wrap{max-width:560px;margin:0 auto;padding:0 20px}
-  header.top{border-bottom:1px solid var(--line);position:sticky;top:0;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(10px);z-index:10}
-  header.top .wrap{display:flex;align-items:center;gap:14px;height:58px;max-width:1040px}
-  .brand{display:flex;align-items:center;gap:9px;font-weight:700;color:var(--text)}
-  .brand img{width:24px;height:24px;border-radius:6px;display:block}
-  header.top nav{margin-left:auto;display:flex;gap:18px;font-size:14px}
-  header.top nav a{color:var(--muted);cursor:pointer}
-  .hero{text-align:center;padding:30px 0 6px}
-  .hero img{width:72px;height:72px;filter:drop-shadow(0 6px 22px rgba(52,227,158,.28))}
-  h1{font-size:clamp(26px,5vw,36px);letter-spacing:-.025em;margin:14px 0 6px}
-  .sub{color:var(--muted);margin:0 auto;max-width:44ch}
-  .peg{display:inline-flex;align-items:center;gap:7px;margin-top:12px;font-size:12.5px;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:5px 13px}
-  .dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 0 3px color-mix(in srgb,var(--good) 25%,transparent)}
-  .tabs{display:flex;gap:6px;margin:22px 0 0;background:var(--surface2);border:1px solid var(--line);border-radius:12px;padding:5px}
-  .tab{flex:1;text-align:center;padding:10px;border-radius:9px;font-weight:700;color:var(--muted);cursor:pointer;border:0;background:none;font:inherit;font-weight:700}
-  .tab.on{background:linear-gradient(135deg,var(--greenlite),var(--green2));color:#06231a}
-  .card{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:22px;margin:14px 0 16px}
-  label.fld{display:block;font-size:12px;color:var(--muted);margin:14px 0 7px;text-transform:uppercase;letter-spacing:.04em}
+  :where(h1,h2){text-wrap:balance}
+
+  /* ---- top nav ---- */
+  header.top{border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10;
+    background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:blur(12px)}
+  header.top .wrap{display:flex;align-items:center;gap:14px;height:60px;max-width:1040px}
+  .brand{display:flex;align-items:center;gap:10px;font-family:var(--display);font-weight:600;
+    font-size:15px;letter-spacing:-.01em;color:var(--text)}
+  .brand img{width:26px;height:26px;border-radius:7px;display:block}
+  header.top nav{margin-left:auto;display:flex;gap:4px;font-size:13.5px}
+  header.top nav a{color:var(--muted);cursor:pointer;padding:7px 11px;border-radius:var(--r-pill);
+    transition:color .15s,background .15s}
+  header.top nav a:hover{color:var(--text);background:var(--surface2);text-decoration:none}
+
+  /* ---- hero ---- */
+  .hero{text-align:center;padding:40px 0 10px}
+  .eyebrow{display:inline-block;font-size:.75rem;font-weight:600;letter-spacing:.09em;
+    text-transform:uppercase;color:var(--faint);margin-bottom:18px}
+  .hero img{width:64px;height:64px;filter:drop-shadow(0 8px 26px color-mix(in srgb,var(--green) 34%,transparent))}
+  h1{font-family:var(--display);font-size:clamp(2rem,6vw,2.75rem);font-weight:600;
+    letter-spacing:-.03em;line-height:1.08;margin:16px 0 8px}
+  .sub{color:var(--muted);margin:0 auto;max-width:46ch;font-size:1.0625rem}
+  .sub b{color:var(--text);font-weight:600}
+  .peg{display:inline-flex;align-items:center;gap:8px;margin-top:18px;font-size:.8125rem;
+    color:var(--muted);background:var(--surface);border:1px solid var(--line);
+    border-radius:var(--r-pill);padding:6px 14px;font-variant-numeric:tabular-nums}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--good);
+    box-shadow:0 0 0 3px color-mix(in srgb,var(--good) 22%,transparent)}
+
+  /* ---- buy / redeem tabs ---- */
+  .tabs{display:flex;gap:4px;margin:30px 0 0;background:var(--surface2);
+    border:1px solid var(--line);border-radius:var(--r-ctrl);padding:4px}
+  .tab{flex:1;text-align:center;padding:10px;border-radius:9px;font:600 .9375rem var(--sans);
+    color:var(--muted);cursor:pointer;border:0;background:none;transition:color .15s,background .15s}
+  .tab:hover{color:var(--text)}
+  .tab.on{background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
+  .tab.on::after{content:"";display:block;height:2px;width:26px;margin:7px auto -2px;
+    border-radius:2px;background:linear-gradient(90deg,var(--greenlite),var(--green2))}
+
+  /* ---- cards ---- */
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-card);
+    padding:24px;margin:16px 0;box-shadow:var(--shadow)}
+  label.fld{display:block;font-size:.75rem;color:var(--faint);margin:18px 0 8px;
+    text-transform:uppercase;letter-spacing:.06em;font-weight:600}
   label.fld:first-child{margin-top:0}
-  .amtrow{display:flex;align-items:center;gap:10px;background:var(--surface2);border:1px solid var(--line);border-radius:14px;padding:4px 14px}
-  .amtrow .cur{font:700 20px var(--sans);color:var(--muted)}
-  input.amt{flex:1;background:none;border:0;color:var(--text);font:700 28px var(--sans);outline:none;width:100%;padding:12px 0}
-  input.t{width:100%;background:var(--surface2);border:1px solid var(--line);color:var(--text);border-radius:12px;padding:12px 13px;font:13px var(--mono);outline:none}
-  input.t:focus,.amtrow:focus-within{border-color:var(--green2)}
+
+  .amtrow{display:flex;align-items:center;gap:10px;background:var(--surface2);
+    border:1px solid var(--line);border-radius:var(--r-ctrl);padding:4px 16px;transition:border-color .15s}
+  .amtrow .cur{font:600 1.375rem var(--display);color:var(--faint)}
+  input.amt{flex:1;background:none;border:0;color:var(--text);font:600 1.875rem var(--display);
+    outline:none;width:100%;padding:12px 0;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  input.t{width:100%;background:var(--surface2);border:1px solid var(--line);color:var(--text);
+    border-radius:var(--r-ctrl);padding:13px 14px;font:.8125rem/1.4 var(--mono);outline:none;transition:border-color .15s}
+  input.t::placeholder{color:var(--faint)}
+  input.t:focus,.amtrow:focus-within{border-color:var(--green)}
+  input.amt:focus-visible,input.t:focus-visible{outline:none}
   .two{display:flex;gap:10px}.two>div{flex:1}
-  .recv{text-align:center;margin:16px 0 2px}
-  .recv .big{font:800 30px var(--sans);letter-spacing:-.02em}
+
+  .recv{text-align:center;margin:18px 0 2px}
+  .recv .big{font:700 1.875rem var(--display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}
   .recv .big b{color:var(--green)}
-  .recv .lbl{color:var(--muted);font-size:12.5px;margin-top:2px}
-  .break{margin:14px 0 4px;border-top:1px solid var(--line)}
-  .stat{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:6px 0}
-  .stat .k{color:var(--muted)} .stat .v{font-family:var(--mono)}
-  .cta{width:100%;background:linear-gradient(135deg,var(--greenlite),var(--green2));color:#06231a;border:0;border-radius:14px;padding:15px;font:800 16px var(--sans);cursor:pointer;margin-top:16px}
-  .cta:disabled{opacity:.5;cursor:not-allowed}
-  .plaid{width:100%;background:var(--surface2);border:1px solid var(--green2);color:var(--text);border-radius:12px;padding:13px;font:700 14px var(--sans);cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px}
+  .recv .lbl{color:var(--muted);font-size:.8125rem;margin-top:3px}
+
+  .break{margin:16px 0 4px;border-top:1px solid var(--line)}
+  .stat{display:flex;justify-content:space-between;gap:12px;font-size:.875rem;padding:7px 0}
+  .stat .k{color:var(--muted)}
+  .stat .v{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--text)}
+
+  /* ---- buttons ---- */
+  .cta{width:100%;background:linear-gradient(135deg,var(--greenlite),var(--green2));color:#06231a;
+    border:0;border-radius:var(--r-ctrl);padding:15px;font:700 1rem var(--sans);cursor:pointer;
+    margin-top:18px;transition:filter .15s,transform .05s}
+  .cta:hover{filter:brightness(1.05)}
+  .cta:active{transform:translateY(1px)}
+  .cta:disabled{opacity:.5;cursor:not-allowed;filter:none}
+  .cta.secondary{background:var(--surface2);color:var(--text);border:1px solid var(--line)}
+  .cta.secondary:hover{filter:none;border-color:var(--muted)}
+
+  .plaid{width:100%;background:var(--surface2);border:1px solid var(--line);color:var(--text);
+    border-radius:var(--r-ctrl);padding:13px;font:600 .875rem var(--sans);cursor:pointer;
+    display:flex;align-items:center;justify-content:center;gap:8px;transition:border-color .15s}
   .plaid:hover{border-color:var(--green)}
-  .connected{margin-top:8px;font-size:13px;color:var(--good);background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .connected{margin-top:8px;font-size:.8125rem;color:var(--good);background:var(--surface2);
+    border:1px solid var(--line);border-radius:var(--r-ctrl);padding:11px 13px;display:flex;
+    justify-content:space-between;align-items:center;gap:8px}
   .connected .chg{color:var(--muted);cursor:pointer;font-weight:600;text-decoration:underline}
-  .usdb-load{margin-top:14px;padding:18px;border:1px solid var(--line);border-radius:12px;background:var(--surface2);text-align:center}
-  .usdb-load .sp{width:34px;height:34px;margin:0 auto 10px;border:3px solid var(--line);border-top-color:var(--good);border-radius:50%;animation:usdbspin .8s linear infinite}
+
+  /* ---- buy loading screen ---- */
+  .usdb-load{margin-top:16px;padding:20px;border:1px solid var(--line);border-radius:var(--r-ctrl);
+    background:var(--surface2);text-align:center}
+  .usdb-load .sp{width:34px;height:34px;margin:0 auto 12px;border:3px solid var(--line);
+    border-top-color:var(--good);border-radius:50%;animation:usdbspin .8s linear infinite}
   .usdb-load.done .sp{border:0;animation:none;font-size:30px;line-height:34px;color:var(--good)}
   @keyframes usdbspin{to{transform:rotate(360deg)}}
-  .usdb-load .lb{font-weight:600}.usdb-load .sub{color:var(--muted);font-size:13px;margin-top:4px;word-break:break-all}
-  .msg{margin-top:14px;font-size:13.5px;word-break:break-word;text-align:center}
+  .usdb-load .lb{font-weight:600}
+  .usdb-load .sub{color:var(--muted);font-size:.8125rem;margin-top:5px;word-break:break-all;
+    font-family:var(--mono)}
+
+  .msg{margin-top:16px;font-size:.875rem;word-break:break-word;text-align:center;line-height:1.55}
   .ok{color:var(--good)} .bad{color:var(--bad)}
-  .note{color:var(--muted);font-size:12px;margin-top:12px}
-  .rail{display:flex;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:12px;margin:2px 0 30px}
-  .rail b{color:var(--text)}
-  footer{border-top:1px solid var(--line);color:var(--muted);font-size:12.5px;text-align:center;padding:22px 0;margin-top:14px}
+  .note{color:var(--faint);font-size:.75rem;margin-top:14px;line-height:1.55}
+  .note b{color:var(--muted);font-weight:600}
+
+  .rail{display:flex;align-items:center;justify-content:center;gap:8px;color:var(--faint);
+    font-size:.75rem;margin:4px 0 30px}
+  .rail b{color:var(--muted);font-weight:600}
+
+  /* ---- reserves / status card (stat tiles) ---- */
+  .status .seclabel{font-size:.75rem;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+    color:var(--faint);margin:0 0 14px}
+  .tiles{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .tile{background:var(--surface2);border:1px solid var(--line);border-radius:var(--r-ctrl);
+    padding:14px 16px;position:relative;overflow:hidden}
+  .tile::before{content:"";position:absolute;inset:0 0 auto 0;height:2px;
+    background:linear-gradient(90deg,var(--greenlite),transparent)}
+  .tile .tlabel{display:block;font-size:.6875rem;letter-spacing:.06em;text-transform:uppercase;
+    color:var(--faint);font-weight:600;margin-bottom:6px}
+  .tile .v{display:block;font:600 1.125rem var(--display);color:var(--text);
+    font-variant-numeric:tabular-nums}
+
+  footer{border-top:1px solid var(--line);color:var(--faint);font-size:.78125rem;text-align:center;
+    padding:24px 0;margin-top:14px;line-height:1.7}
+  footer a{color:var(--muted)}
+
   .hide{display:none}
+  .bl-ico{flex:none}
+
+  :focus-visible{outline:2px solid var(--green);outline-offset:2px;border-radius:4px}
+  @media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
@@ -82,6 +194,7 @@
 
 <main class="wrap">
   <div class="hero">
+    <div class="eyebrow">USD stablecoin · USDB</div>
     <img src="/usdb-token.svg" alt="USDB">
     <h1>Blockle USD</h1>
     <p class="sub">A fully-backed US-dollar stablecoin. Move dollars bank-to-chain over ACH — a flat <b>3.7%</b>, no hidden spread.</p>
@@ -122,18 +235,21 @@
     <label class="fld">Your bank (receives the payout)</label>
     <button class="plaid" id="rplaid" type="button"><svg class="bl-ico" viewBox="0 0 24 24" width="1em" height="1em" fill="none" aria-hidden="true" style="display:inline-block;vertical-align:-0.14em;flex:none"><path d="M9.5 14.5l5-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.3 12.2l-2 2a3.6 3.6 0 005.1 5.1l2-2M15.7 11.8l2-2a3.6 3.6 0 00-5.1-5.1l-2 2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg> Connect bank with Plaid</button>
     <div class="connected" id="rconn" style="display:none"></div>
-    <button class="cta" id="redeemBtn" style="background:linear-gradient(135deg,#9A9AB5,#5a6475);color:#fff">Prepare redemption</button>
+    <button class="cta secondary" id="redeemBtn">Prepare redemption</button>
     <div class="msg" id="redeemMsg"></div>
     <div class="note">Redemption is signed in your <b>Blockle wallet</b>: it burns your USDB on-chain (no custody) and the USD is ACH-credited to your bank. This page prepares the request; approve the burn in your wallet to complete it.</div>
   </div>
 
   <div class="rail"><svg class="bl-ico" viewBox="0 0 24 24" width="1em" height="1em" fill="none" aria-hidden="true" style="display:inline-block;vertical-align:-0.14em;flex:none"><path d="M9.5 14.5l5-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M8.3 12.2l-2 2a3.6 3.6 0 005.1 5.1l2-2M15.7 11.8l2-2a3.6 3.6 0 00-5.1-5.1l-2 2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg> on-chain mint/burn · <b>Modern Treasury</b> ACH rails · fully reserved</div>
 
-  <div class="card" id="statusCard">
-    <div class="stat"><span class="k">Supply (on-chain)</span><span class="v" id="sSupply">…</span></div>
-    <div class="stat"><span class="k">Reserves (USD)</span><span class="v" id="sReserve">…</span></div>
-    <div class="stat"><span class="k">Fully backed</span><span class="v" id="sBacked">…</span></div>
-    <div class="stat"><span class="k">Status</span><span class="v" id="sStatus">…</span></div>
+  <div class="card status" id="statusCard">
+    <div class="seclabel">Proof of reserves</div>
+    <div class="tiles">
+      <div class="tile"><span class="tlabel">Supply (on-chain)</span><span class="v" id="sSupply">…</span></div>
+      <div class="tile"><span class="tlabel">Reserves (USD)</span><span class="v" id="sReserve">…</span></div>
+      <div class="tile"><span class="tlabel">Fully backed</span><span class="v" id="sBacked">…</span></div>
+      <div class="tile"><span class="tlabel">Status</span><span class="v" id="sStatus">…</span></div>
+    </div>
   </div>
 </main>
 
