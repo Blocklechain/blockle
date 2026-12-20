@@ -29,6 +29,7 @@ const {
 const { Ledger, paymentIdFromHeader } = require("./ledger");
 const { Registry } = require("./registry");
 const bf = require("./block_facilitator");
+const { quoteConvert } = require("./convert");
 const { loadKyc } = require("./kyc");
 const { quoteBuy, blockToBaseUnits, usdToMicroUsdc, microUsdcToUsd, isKnownCurve, reserveSourceFor } = require("./curve");
 const { readReserveUsd } = require("./reserve");
@@ -658,13 +659,47 @@ function createApp(overrides = {}) {
   app.get("/block/pay", blockPayHandler);
   app.post("/block/pay", blockPayHandler);
 
+  // ---- /convert — agent "I have no BLOCK" path (quote + route, non-custodial) -
+  const DEX_BASE = (process.env.X402_BLOCK_DEX || "https://blockle.org/api/dex").replace(/\/+$/, "");
+  let _poolCache = { at: 0, pools: [] };
+  const getPools = overrides.getPools || (async () => {
+    if (Date.now() - _poolCache.at < 15000) return _poolCache.pools;
+    const r = await fetch(`${DEX_BASE}/pools`);
+    if (!r.ok) throw new Error(`dex pools ${r.status}`);
+    const j = await r.json();
+    _poolCache = { at: Date.now(), pools: j.pools || [] };
+    return _poolCache.pools;
+  });
+  app.get("/convert", async (req, res) => {
+    res.set("Access-Control-Allow-Origin", "*");
+    const from = typeof req.query.from === "string" ? req.query.from : "";
+    if (!from) {
+      return res.json({
+        description: "Convert a listed asset into BLOCK via Blockle's own liquidity, then pay at /block/pay. Non-custodial: you sign + submit the swap yourself.",
+        usage: "GET /convert?from=<symbol|token|poolId>&amount=<decimal or base units>[&slippageBps=100]",
+        notes: "Native BLOCK<->token pools quote instantly (0.30% fee). Assets with no native pool are routed to the cross-chain swap. BLOCK in = no conversion needed.",
+        then: "Pay the service in BLOCK at POST /block/pay with the BLOCK you receive.",
+      });
+    }
+    try {
+      const q = await quoteConvert(getPools, {
+        from,
+        amount: req.query.amount,
+        slippageBps: Number(req.query.slippageBps || 100),
+      });
+      return res.json(q);
+    } catch (e) {
+      return res.status(400).json({ ok: false, error: String(e.message || e) });
+    }
+  });
+
   app.get("/", (_req, res) =>
     res.json({
       service: "blockle-x402-buy",
       resources: ["/x402/buy", "/x402/list", "/x402/pay", "/block/pay"],
       blockNative: { endpoint: "/block/pay", asset: "BLOCK", network: "blockle", payTo: blockPayTo() || null },
       discovery: ["/x402-resources.json", "/discovery/resources", "/discovery/listings"],
-      blockle402: ["/stats", "/registry/stats", "/registry/listings", "/registry/register", "/badge.svg", "/block/pay"],
+      blockle402: ["/stats", "/registry/stats", "/registry/listings", "/registry/register", "/badge.svg", "/block/pay", "/convert"],
     }),
   );
 
