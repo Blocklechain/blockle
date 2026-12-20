@@ -14,6 +14,11 @@ export function buildServer(engine: EscrowEngine, svcSecret: string): Express {
 
   app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
+  // The chains the relayer can settle RIGHT NOW (signer registered + policy
+  // permits). The app offers swap pairs only from this set; anything else is
+  // fail-closed (no deposit address is ever issued), so the UI must not show it.
+  app.get("/chains", (_req, res) => res.json({ chains: engine.liveChains() }));
+
   // Party-facing INSTANT swap: user deposits `from`, the relayer fills `to` from
   // float at a quoted rate (price − 0.40% fee − gas). Returns the deposit
   // instruction + the quoted receive. Fail-closed on unknown chains / no price.
