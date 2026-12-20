@@ -1050,6 +1050,7 @@ fn route(
                 else if p.ends_with(".svg") { "image/svg+xml" }
                 else if p.ends_with(".jpg") || p.ends_with(".jpeg") { "image/jpeg" }
                 else if p.ends_with(".webp") { "image/webp" }
+                else if p.ends_with(".woff2") { "font/woff2" }
                 else { "application/octet-stream" };
             serve_web_file(p.trim_start_matches('/'), ct)
         }
@@ -3047,7 +3048,10 @@ fn page_home() -> String {
 <link rel="icon" href="/favicon.ico">
 <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Organization","@id":"https://blockle.org/#org","name":"Blockle","url":"https://blockle.org/","logo":"https://blockle.org/logo.png","sameAs":["https://github.com/blocklechain/blockle","https://discord.gg/tx4MfyD9Vu","https://crates.io/crates/blockle"]},{"@type":"WebSite","@id":"https://blockle.org/#website","name":"Blockle","url":"https://blockle.org/","publisher":{"@id":"https://blockle.org/#org"},"potentialAction":{"@type":"SearchAction","target":{"@type":"EntryPoint","urlTemplate":"https://blockle.org/explorer/search?q={search_term_string}"},"query-input":"required name=search_term_string"}},{"@type":"SoftwareApplication","name":"Blockle Wallet","applicationCategory":"FinanceApplication","operatingSystem":"Web, Windows, macOS, Linux, Android, Chrome","description":"Non-custodial multichain crypto wallet with a post-quantum (ML-DSA) core. Holds Bitcoin, Ethereum and EVM chains, Solana, Litecoin, Dogecoin, BLOCK and tokens from a single seed, with cross-chain swaps and AI trading bots.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"isAccessibleForFree":true,"publisher":{"@id":"https://blockle.org/#org"}},{"@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Is Blockle a post-quantum wallet?","acceptedAnswer":{"@type":"Answer","text":"Blockle's own layer-1 (BLOCK) is post-quantum end to end, using NIST ML-DSA-44 (FIPS-204) signatures, and every external-chain account is derived from that post-quantum root key, so your master key and backup are quantum-resistant. Assets on Bitcoin, Ethereum and Solana are still secured by those networks' own classical signatures (secp256k1/ed25519) until those chains adopt post-quantum signatures — no wallet can change that."}},{"@type":"Question","name":"Which chains does the Blockle wallet support?","acceptedAnswer":{"@type":"Answer","text":"One seed holds BLOCK and BLOCK-20 tokens plus Bitcoin, Ethereum and EVM networks, Solana, Litecoin and Dogecoin, with cross-chain swaps and NFTs."}},{"@type":"Question","name":"Is Blockle non-custodial?","acceptedAnswer":{"@type":"Answer","text":"Yes. Keys are generated and sealed on your device and never sent to any server. The wallet and the native AMM never take custody of your funds."}}]}</script>
 <style>
-:root{--ground:#0a0d14;--surface:#111725;--surface-2:#0e1420;--line:#1d2535;--text:#e8ebf2;--muted:#8b93a6;--faint:#5a6577;--accent:#4d8bff;--accent-soft:#2a4a8f;--accent-ink:#0a0d14;--gain:#2fc08a;--loss:#ff5d6a;--mono:ui-monospace,"SF Mono","Cascadia Code","Roboto Mono",Menlo,Consolas,monospace;--sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;--maxw:1120px}
+@font-face{font-family:'Space Grotesk';src:url(/assets/fonts/space-grotesk.woff2) format('woff2');font-weight:300 700;font-style:normal;font-display:swap}
+@font-face{font-family:'Inter';src:url(/assets/fonts/inter.woff2) format('woff2');font-weight:100 900;font-style:normal;font-display:swap}
+@font-face{font-family:'JetBrains Mono';src:url(/assets/fonts/jetbrains-mono.woff2) format('woff2');font-weight:100 800;font-style:normal;font-display:swap}
+:root{--ground:#0a0d14;--surface:#111725;--surface-2:#0e1420;--line:#1d2535;--text:#e8ebf2;--muted:#8b93a6;--faint:#5a6577;--accent:#4d8bff;--accent-soft:#2a4a8f;--accent-ink:#0a0d14;--gain:#2fc08a;--loss:#ff5d6a;--display:'Space Grotesk','Inter',system-ui,-apple-system,sans-serif;--mono:'JetBrains Mono',ui-monospace,"SF Mono","Cascadia Code","Roboto Mono",Menlo,Consolas,monospace;--sans:'Inter',system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;--maxw:1120px}
 @media(prefers-color-scheme:light){:root{--ground:#eef1f7;--surface:#fff;--surface-2:#f4f6fb;--line:#dde3ee;--text:#0b0f1a;--muted:#56617a;--faint:#8a93a6;--accent:#2f6bf0;--accent-soft:#c7d7fb;--accent-ink:#fff;--gain:#12a06b;--loss:#e5424f}}
 :root[data-theme="dark"]{--ground:#0a0d14;--surface:#111725;--surface-2:#0e1420;--line:#1d2535;--text:#e8ebf2;--muted:#8b93a6;--faint:#5a6577;--accent:#4d8bff;--accent-ink:#0a0d14;--gain:#2fc08a;--loss:#ff5d6a}
 :root[data-theme="light"]{--ground:#eef1f7;--surface:#fff;--surface-2:#f4f6fb;--line:#dde3ee;--text:#0b0f1a;--muted:#56617a;--faint:#8a93a6;--accent:#2f6bf0;--accent-ink:#fff;--gain:#12a06b;--loss:#e5424f}
@@ -3060,7 +3064,7 @@ a{color:inherit;text-decoration:none}
 .gain{color:var(--gain)}.loss{color:var(--loss)}
 header.bar{position:sticky;top:0;z-index:40;background:color-mix(in srgb,var(--ground) 82%,transparent);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
 .bar .wrap{display:flex;align-items:center;gap:22px;height:60px}
-.brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.02em;font-size:17px}
+.brand{display:flex;align-items:center;gap:10px;font-family:var(--display);font-weight:700;letter-spacing:-.02em;font-size:17px}
 .brand .glyph{width:22px;height:22px;border-radius:6px;background:conic-gradient(from 210deg,var(--accent),#7db0ff 55%,var(--accent));box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 40%,transparent) inset;flex:none}
 .brand .mark{width:24px;height:24px;flex:none;vertical-align:middle;object-fit:contain}
 nav.top{display:flex;gap:16px;margin-left:12px;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;min-width:0}nav.top::-webkit-scrollbar{display:none}nav.top a{font-size:14px;color:var(--muted);font-weight:500;white-space:nowrap;flex:0 0 auto}nav.top a:hover{color:var(--text)}
@@ -3077,7 +3081,7 @@ nav.top{display:flex;gap:16px;margin-left:12px;overflow-x:auto;scrollbar-width:n
 .hero-fade{position:absolute;inset:0;z-index:1;pointer-events:none;background:radial-gradient(120% 90% at 18% 20%,transparent 40%,var(--ground) 82%)}
 .hero .wrap{position:relative;z-index:2;display:grid;gap:40px;padding-top:76px;padding-bottom:84px;grid-template-columns:1fr}
 @media(min-width:940px){.hero .wrap{grid-template-columns:1.05fr .95fr;align-items:center;padding-top:92px;padding-bottom:104px}}
-h1{font-size:clamp(40px,6.4vw,74px);line-height:.98;font-weight:850;letter-spacing:-.03em;margin:18px 0 0;text-wrap:balance}
+h1{font-family:var(--display);font-size:clamp(40px,6.4vw,74px);line-height:.98;font-weight:700;letter-spacing:-.03em;margin:18px 0 0;text-wrap:balance}
 h1 .thin{color:var(--muted);font-weight:450}
 .sub{margin:22px 0 0;font-size:clamp(16px,1.9vw,19px);color:var(--muted);max-width:34em}
 .hero-cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px;align-items:center}
@@ -3103,7 +3107,7 @@ h1 .thin{color:var(--muted);font-weight:450}
 .hold .fill{position:absolute;inset:0;background:var(--accent);width:0}.hold .fill.go{width:100%;transition:width 1.1s linear}.hold .lbl{position:relative;z-index:2;mix-blend-mode:difference;color:#fff}
 .answer{font-family:var(--mono);font-size:13px;color:var(--muted);line-height:1.7}.answer .big{color:var(--text);font-size:15px}
 section{padding:84px 0;border-bottom:1px solid var(--line)}
-.shead{max-width:40em}.shead h2{font-size:clamp(26px,3.6vw,38px);font-weight:800;letter-spacing:-.025em;margin:12px 0 0;text-wrap:balance}.shead p{color:var(--muted);margin:14px 0 0;font-size:17px}
+.shead{max-width:40em}.shead h2{font-family:var(--display);font-size:clamp(26px,3.6vw,38px);font-weight:700;letter-spacing:-.025em;margin:12px 0 0;text-wrap:balance}.shead p{color:var(--muted);margin:14px 0 0;font-size:17px}
 .pillars{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-top:40px}
 @media(min-width:720px){.pillars{grid-template-columns:1fr 1fr}}@media(min-width:980px){.pillars{grid-template-columns:repeat(4,1fr)}}
 .pillar{background:var(--surface);padding:26px 22px 28px;display:flex;flex-direction:column;gap:12px;min-height:220px;transition:background .18s}.pillar:hover{background:var(--surface-2)}
@@ -3133,36 +3137,6 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <a class="btn btn-ghost" id="nav-auth" href="/account/login">Sign in</a>
 <a class="btn btn-ghost" href="https://apps.apple.com/us/app/blockle-wallet/id6831456576">iOS app</a><a class="btn btn-primary" href="/wallet">Open Web Wallet</a>
 </div></header>
-<section id="botspro" style="padding:16px 0 0"><div class="wrap">
-<a href="https://the.blockle.org" target="_blank" rel="noopener" style="display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:linear-gradient(100deg,color-mix(in srgb,var(--accent) 18%,var(--surface)),var(--surface));border:1px solid color-mix(in srgb,var(--accent) 48%,var(--line));border-radius:14px;padding:18px 22px;text-decoration:none">
-<span style="color:var(--text);font-size:15.5px;max-width:64em"><span class="pill" style="border-color:var(--accent);color:var(--accent);margin-right:10px">New &middot; the.blockle.org</span><b>Blockle Bots Pro</b> &mdash; automated trading bots for <b>80+ centralized exchanges</b> (Binance, Coinbase, Kraken, OKX, Bybit&hellip;). Grid, DCA, rebalancing and TradingView-signal bots with <b>trade-only</b> keys: non-custodial, spot only, you hold your funds. Start free with paper trading.</span>
-<span style="background:var(--accent);color:var(--accent-ink);font-weight:700;padding:10px 18px;border-radius:9px;white-space:nowrap">Open the.blockle.org &rarr;</span>
-</a>
-</div></section>
-<section id="listcoin" style="padding:14px 0 0"><div class="wrap">
-<a href="/list-coin" style="display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:var(--surface);border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));border-radius:14px;padding:16px 20px;text-decoration:none">
-<span style="color:var(--text);font-size:15px"><span class="pill" style="border-color:var(--accent);color:var(--accent);margin-right:10px">Free</span><b>List your coin in the Blockle Wallet</b> &mdash; add your coin so your community can hold, send and receive it. Listing is <b>free</b>; fill out a short form and the Blockle team reviews every request.</span>
-<span style="background:var(--accent);color:var(--accent-ink);font-weight:700;padding:9px 16px;border-radius:9px;white-space:nowrap">List your coin &rarr;</span>
-</a>
-</div></section>
-<section id="business" style="padding:14px 0 0"><div class="wrap">
-<a href="/business" style="display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:var(--surface);border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));border-radius:14px;padding:16px 20px;text-decoration:none">
-<span style="color:var(--text);font-size:15px"><span class="pill" style="border-color:var(--accent);color:var(--accent);margin-right:10px">For merchants</span><b>Run a business? Sell in the Blockle wallet for crypto.</b> &mdash; Open a merchant store in a minute: price your products in plain dollars and customers pay you in crypto straight from their wallet, with the live amount resolved server-side. Accept shielded coins (ZKAS, Zcash, BLOCK) for private payments. You hold the keys &mdash; Blockle never takes custody. One flat 10% fee.</span>
-<span style="background:var(--accent);color:var(--accent-ink);font-weight:700;padding:9px 16px;border-radius:9px;white-space:nowrap">Open a store &rarr;</span>
-</a>
-<p style="margin:10px 2px 0;font-size:14px;color:var(--muted)">Not a merchant? <a href="/business/directory">Browse shops that take crypto &rarr;</a></p>
-</div></section>
-<section id="listed" style="padding:14px 0 0"><div class="wrap">
-<a href="https://xendris.com/trade/BLOCK-USDT" target="_blank" rel="noopener" style="display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:var(--surface);border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));border-radius:14px;padding:16px 20px;text-decoration:none">
-<span style="color:var(--text);font-size:15px"><span class="pill" style="border-color:var(--accent);color:var(--accent);margin-right:10px">Now listed</span><b>BLOCK/USDT on Xendris</b> &mdash; an order-book market for BLOCK on a third-party exchange. It is a brand-new pair, so the book is still filling. Xendris is custodial and is not operated by Blockle &mdash; for non-custodial trading use the Blockle <b>DEX</b>.</span>
-<span style="background:var(--accent);color:var(--accent-ink);font-weight:700;padding:9px 16px;border-radius:9px;white-space:nowrap">Trade on Xendris &rarr;</span>
-</a>
-</div></section>
-<!-- BEGIN AADS AD UNIT 2458805 -->
-<div id="aads-home-top" class="aads" style="width: 100%;margin: 14px auto;position: relative; z-index: 99998;">
-  <iframe data-aa='2458805' src='//acceptable.a-ads.com/2458805/?size=Adaptive' style='border:0; padding:0; width:70%; height:auto; overflow:hidden;display: block;margin: auto'></iframe>
-</div>
-<!-- END AADS AD UNIT 2458805 -->
 <main>
 <section class="hero" style="padding:0">
 <canvas id="candles" aria-hidden="true"></canvas><div class="hero-fade" aria-hidden="true"></div>
@@ -3191,6 +3165,53 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <div class="body"><div class="prompt"><span class="chev">&gt;</span><span class="txt" id="typed"></span><span class="caret" id="caret"></span></div><div id="stage"></div></div>
 </div></div>
 </section>
+<section id="promo" style="padding:34px 0 6px"><div class="wrap">
+<span class="eyebrow">Also in the ecosystem</span>
+<div class="promo-grid">
+<a id="botspro" class="pcard" href="https://the.blockle.org" target="_blank" rel="noopener">
+<span class="pill" style="border-color:var(--accent);color:var(--accent)">New &middot; the.blockle.org</span>
+<span class="pt">Blockle Bots Pro</span>
+<p>Automated trading bots for <b>80+ centralized exchanges</b> (Binance, Coinbase, Kraken, OKX, Bybit&hellip;). Grid, DCA, rebalancing &amp; TradingView-signal bots with <b>trade-only</b> keys — non-custodial, spot only. Start free with paper trading.</p>
+<span class="pgo">Open the.blockle.org &rarr;</span>
+</a>
+<a id="business" class="pcard" href="/business">
+<span class="pill" style="border-color:var(--accent);color:var(--accent)">For merchants</span>
+<span class="pt">Sell in the wallet for crypto</span>
+<p>Open a merchant store in a minute: price in plain dollars, customers pay in crypto straight from their wallet, resolved server-side. Accept shielded coins (ZKAS, Zcash, BLOCK). You hold the keys — Blockle never takes custody. One flat 10% fee.</p>
+<span class="pgo">Open a store &rarr;</span>
+</a>
+<a id="listcoin" class="pcard" href="/list-coin">
+<span class="pill" style="border-color:var(--accent);color:var(--accent)">Free</span>
+<span class="pt">List your coin in the wallet</span>
+<p>Add your coin so your community can hold, send and receive it. Listing is <b>free</b> — fill out a short form and the Blockle team reviews every request.</p>
+<span class="pgo">List your coin &rarr;</span>
+</a>
+<a id="listed" class="pcard" href="https://xendris.com/trade/BLOCK-USDT" target="_blank" rel="noopener">
+<span class="pill" style="border-color:var(--accent);color:var(--accent)">Now listed</span>
+<span class="pt">BLOCK/USDT on Xendris</span>
+<p>An order-book market for BLOCK on a third-party exchange — a brand-new pair, so the book is still filling. Xendris is custodial and is not operated by Blockle; for non-custodial trading use the Blockle <b>DEX</b>.</p>
+<span class="pgo">Trade on Xendris &rarr;</span>
+</a>
+</div>
+<p style="margin:14px 2px 0;font-size:13.5px;color:var(--muted)">Not a merchant? <a href="/business/directory" style="color:var(--accent)">Browse shops that take crypto &rarr;</a></p>
+</div>
+<style>
+#promo .promo-grid{display:grid;gap:14px;grid-template-columns:1fr;margin-top:18px}
+@media(min-width:620px){#promo .promo-grid{grid-template-columns:1fr 1fr}}
+@media(min-width:1000px){#promo .promo-grid{grid-template-columns:repeat(4,1fr)}}
+#promo .pcard{display:flex;flex-direction:column;gap:9px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 18px 16px;transition:border-color .16s,background .16s}
+#promo .pcard:hover{border-color:color-mix(in srgb,var(--accent) 55%,var(--line));background:var(--surface-2)}
+#promo .pcard .pill{align-self:flex-start}
+#promo .pcard .pt{font-family:var(--display);font-weight:700;font-size:16px;letter-spacing:-.01em;color:var(--text)}
+#promo .pcard p{margin:0;color:var(--muted);font-size:12.5px;line-height:1.55;flex:1}
+#promo .pcard .pgo{font-family:var(--mono);font-size:12px;color:var(--accent);font-weight:600;margin-top:2px}
+</style>
+</section>
+<!-- BEGIN AADS AD UNIT 2458805 -->
+<div id="aads-home-top" class="aads" style="width: 100%;margin: 20px auto 4px;position: relative; z-index: 99998;">
+  <iframe data-aa='2458805' src='//acceptable.a-ads.com/2458805/?size=Adaptive' style='border:0; padding:0; width:70%; height:auto; overflow:hidden;display: block;margin: auto'></iframe>
+</div>
+<!-- END AADS AD UNIT 2458805 -->
 <section id="blocklings-top" style="padding:28px 0 6px"><div class="wrap">
 <div class="blf">
 <div class="blf-copy">
