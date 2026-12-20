@@ -9,10 +9,10 @@
 - Pay in NATIVE BLOCK — GET https://402.blockle.org/block/pay returns an x402-style 402 challenge priced in BLOCK (scheme `blocknative`, network `blockle`, a `payTo` block1… address). Pay that BLOCK on the Blockle chain, then retry with header `X-PAYMENT: base64({"scheme":"blocknative","txid":"<your-tx>"})`; it's verified on-chain. No USDC/Base.
 - Need BLOCK first? GET https://402.blockle.org/convert?from=<asset>&amount=<n> quotes converting any listed asset → BLOCK via Blockle's own liquidity (native AMM or cross-chain) and returns a non-custodial swap spec you sign yourself. Then pay at /block/pay.
 - x402 discovery manifest at https://402.blockle.org/.well-known/x402; full reference at https://402.blockle.org/developers.
-- MCP: the `@blockle/mcp-blockle402` server exposes discover/list/convert/pay/stats as tools.
+- MCP: the `@blocklechain/mcp-blockle402` server (official registry: `org.blockle/blockle402`) exposes discover/list/convert/pay/stats as tools.
 
 ## How it works
-- The x402 payment leg settles in USDC via the x402 facilitator; the BLOCK delivery leg settles natively on the Blockle blockchain.
+- Payments settle in native BLOCK on the Blockle blockchain — no USDC, no Base in the path. A caller pays BLOCK on-chain and proves it with the txid in the X-PAYMENT header; the rail verifies on-chain.
 - A listing is self-reported and shown as `unverified` until the rail records real on-chain x402 activity for it — then it is marked active and ranks first on the leaderboard. Figures on the site are real, never estimated.
 
 ## Pages

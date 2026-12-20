@@ -14,7 +14,7 @@
 "description":"Monetize any API endpoint with the x402 standard and get paid per call in native BLOCK.",
 "step":[
  {"@type":"HowToStep","name":"Return a 402 challenge","text":"When a caller has no payment, respond 402 with the x402 payment requirements."},
- {"@type":"HowToStep","name":"Verify and settle","text":"When the caller attaches an X-PAYMENT header, verify and settle via the x402 facilitator."},
+ {"@type":"HowToStep","name":"Verify and settle","text":"When the caller attaches an X-PAYMENT header with the on-chain BLOCK txid, verify the payment on the Blockle chain."},
  {"@type":"HowToStep","name":"Serve and list","text":"Serve your response, then list your API free on the Blockle402 marketplace to get discovered."}]}
 </script>
 </head><body data-page="guides">
@@ -34,9 +34,9 @@
     <pre class="code"><span class="c"># your API, called with no payment</span>
 HTTP/1.1 <span class="k">402</span> Payment Required
 PAYMENT-REQUIRED: &lt;base64 challenge&gt;
-{ "accepts":[ { "scheme":"exact","network":"base",
-    "maxAmountRequired":"&lt;usdc-atomic&gt;","payTo":"0x…","resource":"/your/api" } ] }</pre>
-    <div class="step" style="margin-top:12px"><div class="num">2</div><div><b>X-PAYMENT → verify + settle.</b> The caller retries with a signed authorization; you settle via the facilitator and serve the result. The Blockle402 rail does the verify → screen → settle → receipt flow for you at <code class="in">/x402/pay</code> — you never hold a key.</div></div>
+{ "accepts":[ { "scheme":"blocknative","network":"blockle",
+    "maxAmountRequired":"&lt;BLOCK base units&gt;","payTo":"block1…","resource":"/your/api" } ] }</pre>
+    <div class="step" style="margin-top:12px"><div class="num">2</div><div><b>X-PAYMENT → verify on-chain.</b> The caller pays in native BLOCK and retries with the txid; you verify it on the Blockle chain and serve the result. The Blockle402 rail does the verify → screen → receipt flow for you at <code class="in">/block/pay</code> — you never hold a key. No USDC, no Base.</div></div>
     <div class="step" style="margin-top:12px"><div class="num">3</div><div><b>List it.</b> Add your API to the <a href="/marketplace" style="color:var(--acc)">marketplace</a> (free) so agents can find and pay it.</div></div>
   </section>
 
@@ -45,16 +45,16 @@ PAYMENT-REQUIRED: &lt;base64 challenge&gt;
     <p>Give an agent its own wallet and let it pay for services autonomously — keys stay in the agent's process.</p>
     <pre class="code"><span class="k">import</span> { X402Client } <span class="k">from</span> <span class="s">"@blockle/agent-sdk"</span>;
 
-<span class="k">const</span> x402 = <span class="k">new</span> X402Client({ payer: myUsdcSigner });
+<span class="k">const</span> x402 = <span class="k">new</span> X402Client({ key: myBlockKey });  <span class="c">// the agent's own BLOCK key</span>
 
 <span class="c">// 1) discover payable APIs on Blockle402</span>
 <span class="k">const</span> { listings } = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/discovery/listings"</span>).then(r =&gt; r.json());
 
-<span class="c">// 2) call one — it 402s, the SDK pays, you get the result</span>
+<span class="c">// 2) call one — it 402s, the SDK pays in native BLOCK on-chain, you get the result</span>
 <span class="k">const</span> res = <span class="k">await</span> x402.fetch(listings[0].endpoint);
 
-<span class="c">// 3) or buy BLOCK directly over the sqrt curve</span>
-<span class="k">const</span> receipt = <span class="k">await</span> x402.buyBlock({ usdc: <span class="s">"5.00"</span>, to: <span class="s">"block1…"</span> });</pre>
+<span class="c">// 3) no BLOCK yet? convert any listed asset → BLOCK (non-custodial)</span>
+<span class="k">const</span> quote = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/convert?from=SOL&amp;amount=1.0"</span>).then(r =&gt; r.json());</pre>
     <p class="muted" style="font-size:13.5px">Any MCP-capable agent can use the same buy / pay / list tools via the Blockle MCP server.</p>
   </section>
 

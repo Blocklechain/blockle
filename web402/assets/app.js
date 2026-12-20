@@ -175,7 +175,7 @@
         var st2 = p.status === "released" || p.status === "settled" ? "ok" : (p.status === "failed" ? "bad" : "unv");
         return "<tr><td class='mono'>" + BX.esc((p.id || "").slice(0, 12)) + "…</td>" +
           "<td><span class='chip kind'>" + BX.esc(p.kind || "") + "</span></td>" +
-          "<td class='mono'>" + (p.usdc_micro ? BX.usd(p.usdc_micro) : "—") + "</td>" +
+          "<td class='mono'>" + (p.block_out != null ? BX.blockBase(p.block_out) + " BLOCK" : "—") + "</td>" +
           "<td><span class='chip " + st2 + "'>" + BX.esc(p.status || "") + "</span></td>" +
           "<td class='mono faint'>" + BX.ago(p.created_at) + "</td></tr>";
       }).join("");

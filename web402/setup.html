@@ -23,29 +23,30 @@
   <section class="panel">
     <h2>① Monetize an API</h2>
     <p>Put any endpoint behind a paywall. When a caller has no payment, answer <span class="mono">402</span> with the x402 requirements; when they attach an <span class="mono">X-PAYMENT</span> header, verify + settle and serve the response.</p>
-    <pre class="code"><span class="c"># caller with no payment → you return the x402 challenge</span>
+    <pre class="code"><span class="c"># caller with no payment → you return the x402 challenge, priced in native BLOCK</span>
 HTTP/1.1 <span class="k">402</span> Payment Required
 PAYMENT-REQUIRED: &lt;base64 challenge&gt;
-{ "accepts": [ { "scheme":"exact", "network":"base",
-    "maxAmountRequired":"&lt;usdc-atomic&gt;", "payTo":"0x…", "resource":"/your/api" } ] }
+{ "accepts": [ { "scheme":"blocknative", "network":"blockle",
+    "maxAmountRequired":"&lt;BLOCK base units&gt;", "payTo":"block1…", "resource":"/your/api" } ] }
 
-<span class="c"># caller retries with a signed authorization</span>
+<span class="c"># caller pays that BLOCK on the Blockle chain, then retries with the txid</span>
 GET /your/api
-X-PAYMENT: &lt;base64 payload signed by the caller's USDC signer&gt;
-<span class="c"># you verify+settle via the facilitator, then 200 + your result</span></pre>
-    <p class="muted" style="font-size:13.5px">The Blockle402 rail already runs the verify → KYC/geo screen → settle → receipt flow for you at <span class="mono">/x402/pay</span> — point your priced actions at it and you never touch a key.</p>
+X-PAYMENT: &lt;base64 of {"scheme":"blocknative","txid":"…"}&gt;
+<span class="c"># you verify the tx on-chain, then 200 + your result — no USDC, no Base</span></pre>
+    <p class="muted" style="font-size:13.5px">The Blockle402 rail already runs the verify → screen → receipt flow for you at <span class="mono">/block/pay</span> — point your priced actions at it, it checks the BLOCK payment on-chain, and you never touch a key.</p>
   </section>
 
   <section class="panel">
     <h2>② Give an AI agent purchasing power</h2>
-    <p>Use the Blockle agent SDK. The agent supplies the <span class="mono">X-PAYMENT</span> header from <b>its own</b> USDC signer — keys never leave the agent — and gets back a receipt carrying the on-chain BLOCK delivery txid.</p>
+    <p>Use the Blockle agent SDK. The agent holds <b>its own</b> BLOCK key — keys never leave the agent — pays each 402 in native BLOCK on-chain, and gets back a receipt carrying the delivery txid. No USDC, no Base.</p>
     <pre class="code"><span class="k">import</span> { X402Client } <span class="k">from</span> <span class="s">"@blockle/agent-sdk"</span>;
 
-<span class="k">const</span> x402 = <span class="k">new</span> X402Client({ payer: myUsdcSigner });
-<span class="c">// buy BLOCK over the sqrt curve, paid in USDC via x402</span>
-<span class="k">const</span> receipt = <span class="k">await</span> x402.buyBlock({ usdc: <span class="s">"5.00"</span>, to: <span class="s">"block1…"</span> });
-console.log(receipt.blockOut, receipt.blockTxid);</pre>
-    <p class="muted" style="font-size:13.5px">Prefer MCP? The Blockle MCP server exposes the same buy / pay / list tools to any MCP-capable agent.</p>
+<span class="k">const</span> x402 = <span class="k">new</span> X402Client({ key: myBlockKey });  <span class="c">// the agent's own BLOCK key</span>
+<span class="c">// discover a service, then pay its 402 in native BLOCK — the SDK signs + submits on-chain</span>
+<span class="k">const</span> res = <span class="k">await</span> x402.fetch(<span class="s">"https://…/your/api"</span>);
+<span class="c">// no BLOCK yet? convert any listed asset → BLOCK via Blockle liquidity (non-custodial)</span>
+<span class="k">const</span> quote = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/convert?from=SOL&amp;amount=1.0"</span>).then(r =&gt; r.json());</pre>
+    <p class="muted" style="font-size:13.5px">Prefer MCP? The Blockle402 MCP server (<span class="mono">@blocklechain/mcp-blockle402</span>) exposes discover / convert / pay / list tools to any MCP-capable agent.</p>
   </section>
 
   <section class="panel">

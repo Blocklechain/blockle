@@ -24,8 +24,8 @@
     <p>Blockle402 speaks the open <b>x402</b> standard end to end.</p>
     <ol class="muted" style="font-size:14px;line-height:1.8;padding-left:20px">
       <li>Client calls a priced resource with no payment → <code class="in">402 Payment Required</code> + an <code class="in">accepts</code> list.</li>
-      <li>Client signs an EIP-3009 USDC authorization and retries with an <code class="in">X-PAYMENT</code> header.</li>
-      <li>The rail verifies, runs the compliance screen, settles the USDC via the facilitator, performs the action (releases BLOCK / signs a receipt), and returns <code class="in">200</code> + <code class="in">X-PAYMENT-RESPONSE</code>.</li>
+      <li>Client pays the amount in native BLOCK on the Blockle chain and retries with an <code class="in">X-PAYMENT</code> header carrying the txid (<code class="in">{"scheme":"blocknative","txid":"…"}</code>).</li>
+      <li>The rail verifies the payment on-chain, runs the compliance screen, performs the action / signs a receipt, and returns <code class="in">200</code> + <code class="in">X-PAYMENT-RESPONSE</code>. No USDC, no Base.</li>
     </ol>
   </section>
 
@@ -35,7 +35,6 @@
       <tr><td class="mono">POST /block/pay</td><td><span class="chip ok">BLOCK</span></td><td><b>Native BLOCK settlement</b> — 402 challenge in BLOCK, paid on the Blockle chain, verified on-chain (no USDC/Base)</td></tr>
       <tr><td class="mono">GET /convert</td><td><span class="chip ok">free</span></td><td>Quote any listed asset → BLOCK via Blockle liquidity (native AMM / cross-chain); non-custodial swap spec</td></tr>
       <tr><td class="mono">GET /discovery/listings</td><td><span class="chip ok">free</span></td><td>Machine-readable feed of payable agents/APIs (for agent discovery)</td></tr>
-      <tr><td class="mono">POST /x402/buy</td><td><span class="chip kind">paid</span></td><td>Buy BLOCK over the sqrt curve (USDC in → BLOCK out)</td></tr>
       <tr><td class="mono">POST /x402/pay</td><td><span class="chip kind">paid</span></td><td>Priced action → signed <span class="mono">action-paid</span> receipt</td></tr>
       <tr><td class="mono">POST /x402/list</td><td><span class="chip kind">paid</span></td><td>Pay a listing fee → signed <span class="mono">listing-paid</span> receipt</td></tr>
       <tr><td class="mono">GET /stats</td><td><span class="chip ok">free</span></td><td>Live dashboard snapshot (volume, counts, registry)</td></tr>
@@ -48,10 +47,11 @@
 
   <section class="panel">
     <h2>Agent SDK &amp; MCP</h2>
-    <p>The TypeScript <span class="mono">@blockle/agent-sdk</span> wraps the rail; the keys stay in your process. Any MCP-capable agent can drive the same buy / pay / list tools via the Blockle MCP server.</p>
-    <pre class="code"><span class="k">import</span> { X402Client } <span class="k">from</span> <span class="s">"@blockle/agent-sdk"</span>;
-<span class="k">const</span> x402 = <span class="k">new</span> X402Client({ payer: mySigner });
-<span class="k">const</span> { blockOut, blockTxid } = <span class="k">await</span> x402.buyBlock({ usdc: <span class="s">"5.00"</span>, to: <span class="s">"block1…"</span> });</pre>
+    <p>The TypeScript <span class="mono">@blockle/agent-sdk</span> wraps the rail; the keys stay in your process. Any MCP-capable agent can drive the same discover / convert / pay / list tools via the Blockle402 MCP server (<span class="mono">@blocklechain/mcp-blockle402</span>).</p>
+    <pre class="code"><span class="c"># discover a service, convert to BLOCK if needed, pay its 402 in native BLOCK</span>
+curl https://402.blockle.org/discovery/listings
+curl <span class="s">"https://402.blockle.org/convert?from=SOL&amp;amount=1.0"</span>
+curl https://402.blockle.org/block/pay   <span class="c"># 402 challenge priced in BLOCK (payTo block1…)</span></pre>
   </section>
 
   <section class="panel">
