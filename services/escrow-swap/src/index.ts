@@ -7,8 +7,6 @@ import { openDb } from "./db";
 import { EscrowEngine } from "./escrow";
 import { HotKeyChainOps, type ChainOps, type ChainSigner } from "./chainops";
 import { blockChainEnv, makeBlockHotSigner } from "./chains/block";
-import { kaspaChainEnv, makeKaspaHotSigner } from "./chains/kaspa";
-import { zkasChainEnv, makeZkasHotSigner } from "./chains/zkas";
 import { OrderBook } from "./orders";
 import { buildServer } from "./server";
 
@@ -32,29 +30,6 @@ function makeChainOps(): ChainOps {
     } catch (e) {
       // Never interpolate blockEnv (holds the key) into the log.
       console.warn(`[escrow-swap] BLOCK signer not enabled: ${(e as Error).message}`);
-    }
-  }
-
-  // KASPA relayer leg — LIVE only with ESCROW_HOTKEY_KASPA (32-byte secp256k1)
-  // + ESCROW_NODE_KASPA (REST indexer) + the kaspa-wasm adapter installed. The
-  // key is read inside chains/kaspa and NEVER logged.
-  const kaspaEnv = kaspaChainEnv(process.env);
-  if (kaspaEnv) {
-    try {
-      signers.set("kaspa", makeKaspaHotSigner(kaspaEnv));
-    } catch (e) {
-      console.warn(`[escrow-swap] KASPA signer not enabled: ${(e as Error).message}`);
-    }
-  }
-
-  // ZKAS relayer leg — LIVE only with ESCROW_WALLETD_ZKAS pointing at a loopback
-  // zkas-walletd (which holds the shielded seed; this process never sees it).
-  const zkasEnv = zkasChainEnv(process.env);
-  if (zkasEnv) {
-    try {
-      signers.set("zkas", makeZkasHotSigner(zkasEnv));
-    } catch (e) {
-      console.warn(`[escrow-swap] ZKAS signer not enabled: ${(e as Error).message}`);
     }
   }
 

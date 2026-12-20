@@ -95,7 +95,6 @@ function _defaultChains(): Record<string, ChainPolicy> {
     cardano: mk(15, "1000000000000", "180000"),
     block: mk(10, "100000000000", "100000"),
     kaspa: mk(20, "100000000000000", "2000"),
-    zkas: mk(10, "100000000000", "100000"),
   };
 }
 
