@@ -118,7 +118,7 @@
       setv("m-agents", BX.int((reg.agents || 0) + (reg.apis || 0)));
       setv("m-volall", hasBlock ? (BX.blockBase(x.blockVolumeAll) + " BLOCK") : BX.usd(x.volumeAllUsdcMicro));
       setv("m-listings", BX.int(reg.total || 0));
-      var a = document.getElementById("asof"); if (a) a.textContent = "live · x402 " + (d.network || "");
+      var a = document.getElementById("asof"); if (a) a.textContent = "live · x402 · BLOCK";
     }).catch(function () { var a = document.getElementById("asof"); if (a) a.textContent = "service unreachable"; });
     BX.fetchJSON("/api/explorer/stats").then(function (s) {
       var setv = function (id, v) { var e = document.getElementById(id); if (e) { e.textContent = v; e.classList.remove("pending"); } };
