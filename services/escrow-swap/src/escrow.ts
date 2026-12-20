@@ -193,17 +193,6 @@ export class EscrowEngine {
     return { swap, sides, ledger };
   }
 
-  /** The chains the relayer can actually SETTLE on right now: a chain is live
-   *  only when it has a registered hot-key signer AND its policy permits moving
-   *  funds (known policy + mainnet gate via [mayMoveFunds]). This is exactly the
-   *  set the app's `GET /chains` returns and gates swap pairs on — a chain
-   *  missing either half is fail-closed, so the app must not offer it. */
-  liveChains(): string[] {
-    const ops = this.ops as { configuredChains?: () => string[] };
-    const signed = typeof ops.configuredChains === "function" ? ops.configuredChains() : [];
-    return signed.filter((c) => mayMoveFunds(this.cfg, c)).sort();
-  }
-
   // ---- the watcher loop ----------------------------------------------------
 
   /** Advance every non-terminal swap: update deposit confirmations, settle when

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDb } from "../src/db";
 import { EscrowEngine, type MatchedSwap, type PriceFeed } from "../src/escrow";
-import { StubChainOps, HotKeyChainOps, type ChainSigner } from "../src/chainops";
+import { StubChainOps } from "../src/chainops";
 import { loadConfig, mayMoveFunds } from "../src/config";
 import { computePayout } from "../src/payout";
 import { computeQuote } from "../src/quote";
@@ -194,22 +194,4 @@ test("instant swap: no deposit by deadline → expired, NO fee taken, nothing se
   await e.tick();
   assert.equal(ops.sends.length, 0, "nothing paid, no fee taken");
   assert.equal(e.status("i2").swap.state, "expired");
-});
-
-test("liveChains = chains with a signer AND a permitting policy", () => {
-  const db = openDb(":memory:");
-  const sig: ChainSigner = {
-    depositAddress: async () => ({ address: "x" }),
-    depositStatus: async () => ({ confirmations: 0, amountBaseUnits: "0" }),
-    send: async () => ({ txid: "t" }),
-  };
-  // The test cfg's policy knows only chaina + chainb. "chaina" has a signer AND
-  // policy → live. "madeup" has a signer but NO policy → excluded. "chainb" has
-  // policy but NO signer → excluded. Result is the sorted intersection.
-  const ops = new HotKeyChainOps(
-    new Map<string, ChainSigner>([["chaina", sig], ["madeup", sig]]),
-  );
-  const e = new EscrowEngine(db, ops, cfg(), () => 1000);
-  assert.deepEqual(e.liveChains(), ["chaina"]);
-  db.close();
 });
