@@ -556,7 +556,7 @@ function createApp(overrides = {}) {
         url: l.url || null, blockAddress: l.blockAddress || null, tags: l.tags,
         verified: l.verified, badge: `/badge/${l.id}.svg`,
       }));
-    pub(res).json({ network: cfg.network, rail: "x402", count: items.length, listings: items });
+    pub(res).json({ network: "blockle", rail: "x402", count: items.length, listings: items });
   });
 
   // Embeddable "Accepts BLOCK · x402" badge (the advertise-you-accept-BLOCK

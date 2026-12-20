@@ -13,25 +13,33 @@ function buildOpenApi(cfg) {
   const r200 = (d) => ({ description: d, content: { "application/json": { schema: { type: "object" } } } });
 
   const guidance =
-    "Blockle Super Exchange x402 payment rail. Pay USDC over x402 (Base) to:\n" +
-    "- GET/POST /x402/buy?to=<block1…>&usdc=<amount> — buy BLOCK on the sqrt primary-sale curve; BLOCK is released to `to`.\n" +
-    "- POST /x402/list {asset,extraPairs} — pay the self-serve listing fee ($5 base incl. the mandatory BLOCK pair + $1 per extra pair); returns a signed listing-paid receipt the exchange relay accepts.\n" +
-    "- POST /x402/pay {actionId,usd} — settle an arbitrary priced action.\n" +
-    "Call with no payment to receive a 402 challenge (x402 v2) with the PaymentRequirements, then retry with the X-PAYMENT header. Non-custodial; testnet-first (Base Sepolia) with mainnet gated behind a recorded legal/compliance review.";
+    "Blockle402 — the x402 payment layer for AI, settled in native BLOCK (no USDC/Base in the path):\n" +
+    "- GET/POST /block/pay — receive an x402 402 challenge priced in native BLOCK (scheme blocknative, network blockle, payTo block1…). Pay that BLOCK on the Blockle chain, then retry with X-PAYMENT: base64({scheme:'blocknative',txid:'<your-tx>'}). Verified on-chain.\n" +
+    "- GET /convert?from=<asset>&amount=<n> — quote converting any listed asset into BLOCK via Blockle liquidity (native AMM or cross-chain); returns a non-custodial swap spec you sign yourself, then pay at /block/pay.\n" +
+    "- GET /discovery/listings — machine-readable feed of payable agents/APIs (name, endpoint, blockAddress, tags).\n" +
+    "- POST /registry/register — list your agent/API/merchant for free, no account.\n" +
+    "Non-custodial; keys never leave the agent. BLOCK only.";
 
   return {
     openapi: "3.1.0",
     info: {
-      title: "Blockle Super Exchange — x402 payment rail",
+      title: "Blockle402 — x402 payment layer for AI (native BLOCK)",
       description:
-        "Pay USDC over x402 to buy BLOCK, pay self-serve listing fees, or settle a priced action " +
-        "on the non-custodial Blockle exchange.",
+        "Pay for APIs and services in native BLOCK over x402 — discover, list, convert-to-BLOCK, " +
+        "and settle on the Blockle chain. No USDC/Base.",
       version: "1.0.0",
       "x-guidance": guidance,
-      contact: { name: "Blockle", email: "ai@3vdc.com", url: "https://blockle.org" },
+      contact: { name: "Blockle402", email: "alex@blockle.org", url: "https://402.blockle.org" },
     },
     servers: [{ url: base }],
     paths: {
+      "/block/pay": {
+        get: { operationId: "blockPayChallenge", summary: "Get a native-BLOCK x402 payment challenge (scheme blocknative).", tags: ["block"], responses: { 402: r402, 200: r200("402 challenge priced in native BLOCK (payTo block1…).") } },
+        post: { operationId: "blockPaySettle", summary: "Submit the on-chain BLOCK txid (X-PAYMENT) to settle.", tags: ["block"], responses: { 402: r402, 200: r200("Verified on-chain; action performed / signed receipt.") } },
+      },
+      "/convert": {
+        get: { operationId: "convertToBlock", summary: "Quote converting a listed asset into BLOCK (non-custodial swap spec).", tags: ["block"], parameters: [ { name: "from", in: "query", required: true, schema: { type: "string" }, example: "USDC" }, { name: "amount", in: "query", required: true, schema: { type: "string" }, example: "5.0" } ], responses: { 200: r200("Convert quote + non-custodial swap spec; then pay at /block/pay.") } },
+      },
       "/x402/buy": {
         get: {
           operationId: "buyBlockGet",
