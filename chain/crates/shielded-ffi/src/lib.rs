@@ -267,13 +267,16 @@ pub unsafe extern "C" fn blockle_shielded_build_transfer(
     pay_value: u64,
     fee: u64,
     leaves_hex: *const c_char,
+    dk_hex: *const c_char,
+    change_index: u64,
 ) -> *mut c_char {
-    let (Some(nf), Some(bl), Some(cm), Some(rcpt), Some(lv)) = (
+    let (Some(nf), Some(bl), Some(cm), Some(rcpt), Some(lv), Some(dkh)) = (
         cstr(nullifier_hex),
         cstr(blinding_hex),
         cstr(commitment_hex),
         cstr(recipient),
         cstr(leaves_hex),
+        cstr(dk_hex),
     ) else {
         return err_json("null arg");
     };
@@ -282,6 +285,7 @@ pub unsafe extern "C" fn blockle_shielded_build_transfer(
     else {
         return err_json("bad fixed-width hex");
     };
+    let Ok(dk) = hex::decode(dkh) else { return err_json("bad dk hex") };
     let recipient_ek = match sw::decode_address(rcpt) {
         Ok(ek) => ek,
         Err(e) => return err_json(&e.to_string()),
@@ -299,7 +303,7 @@ pub unsafe extern "C" fn blockle_shielded_build_transfer(
         })
         .collect();
     let spend = sw::NoteSecret { commitment, nullifier, blinding, value };
-    match sw::build_transfer(&spend, &recipient_ek, pay_value, fee, &leaves) {
+    match sw::build_transfer(&spend, &recipient_ek, pay_value, fee, &leaves, &dk, change_index) {
         Ok(b) => to_c(format!(
             "{{\"ok\":true,\"txHex\":\"{}\",\"txid\":\"{}\",\"payCommitment\":\"{}\",\"change\":{{\"commitment\":\"{}\",\"nullifier\":\"{}\",\"blinding\":\"{}\",\"value\":{}}}}}",
             b.tx_hex,
@@ -329,13 +333,16 @@ pub unsafe extern "C" fn blockle_shielded_build_unshield(
     amount: u64,
     fee: u64,
     leaves_hex: *const c_char,
+    dk_hex: *const c_char,
+    change_index: u64,
 ) -> *mut c_char {
-    let (Some(nf), Some(bl), Some(cm), Some(rcpt), Some(lv)) = (
+    let (Some(nf), Some(bl), Some(cm), Some(rcpt), Some(lv), Some(dkh)) = (
         cstr(nullifier_hex),
         cstr(blinding_hex),
         cstr(commitment_hex),
         cstr(recipient),
         cstr(leaves_hex),
+        cstr(dk_hex),
     ) else {
         return err_json("null arg");
     };
@@ -344,6 +351,7 @@ pub unsafe extern "C" fn blockle_shielded_build_unshield(
     else {
         return err_json("bad fixed-width hex");
     };
+    let Ok(dk) = hex::decode(dkh) else { return err_json("bad dk hex") };
     let Ok(leaf_bytes) = hex::decode(lv) else { return err_json("bad leaves hex") };
     if leaf_bytes.len() % 32 != 0 {
         return err_json("leaves not a multiple of 32 bytes");
@@ -357,7 +365,7 @@ pub unsafe extern "C" fn blockle_shielded_build_unshield(
         })
         .collect();
     let spend = sw::NoteSecret { commitment, nullifier, blinding, value };
-    match sw::build_unshield(&spend, rcpt, amount, fee, &leaves) {
+    match sw::build_unshield(&spend, rcpt, amount, fee, &leaves, &dk, change_index) {
         Ok(b) => to_c(format!(
             "{{\"ok\":true,\"txHex\":\"{}\",\"txid\":\"{}\",\"change\":{{\"commitment\":\"{}\",\"nullifier\":\"{}\",\"blinding\":\"{}\",\"value\":{}}}}}",
             b.tx_hex,
@@ -369,6 +377,32 @@ pub unsafe extern "C" fn blockle_shielded_build_unshield(
         )),
         Err(e) => err_json(&e.to_string()),
     }
+}
+
+/// Derive a self-owned note deterministically from the wallet's `dk_hex` and a
+/// per-note `index` (shield-to-self output or transfer/unshield change). Returns
+/// `{"ok":true,"commitment":hex,"nullifier":hex,"blinding":hex,"value":N}`. The
+/// secrets are reproducible from the seed, so persisting only `(index, value)`
+/// (both non-secret) is enough to rebuild and spend the note later.
+///
+/// # Safety
+/// `dk_hex` must be a valid C string; the result must be freed.
+#[no_mangle]
+pub unsafe extern "C" fn blockle_shielded_self_note(
+    dk_hex: *const c_char,
+    index: u64,
+    value: u64,
+) -> *mut c_char {
+    let Some(dk_hex) = cstr(dk_hex) else { return err_json("null dk") };
+    let Ok(dk) = hex::decode(dk_hex) else { return err_json("bad dk hex") };
+    let n = sw::self_note(&dk, index, value);
+    to_c(format!(
+        "{{\"ok\":true,\"commitment\":\"{}\",\"nullifier\":\"{}\",\"blinding\":\"{}\",\"value\":{}}}",
+        hex::encode(n.commitment),
+        hex::encode(n.nullifier),
+        hex::encode(n.blinding),
+        n.value
+    ))
 }
 
 #[cfg(test)]

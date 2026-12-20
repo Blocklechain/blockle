@@ -258,12 +258,32 @@ pub fn prove_note_spend(
     Ok(SpendProof { anchor: tree.root(), nullifier: note.nullifier, value: note.value, proof })
 }
 
-/// Create a fresh, randomly-keyed note of `value` base units (byte-identical to
-/// the node's `new_note`). The SENDER keeps this for a change note; the caller
-/// persists its secrets. Uses the OS RNG.
-fn new_note(value: u64) -> NoteSecret {
-    let nullifier = [zk::random_felt(), zk::random_felt()];
-    let blinding = zk::random_felt();
+/// Deterministically derive a self-owned note's secrets from the wallet's
+/// decapsulation key `dk` and a per-note `index`. Distinct personalization tags
+/// (`BlklSf*`) keep these from ever colliding with the KEM-shared-secret note
+/// derivation (`BlklNt*`). Because the inputs are the (secret) `dk` plus a small
+/// integer, the secrets are UNLINKABLE to outsiders yet always reproducible by
+/// the wallet — the fix for randomly-keyed notes whose secrets, once dropped,
+/// stranded the funds forever.
+fn derive_self_note_secrets(dk: &[u8], index: u64) -> ([BaseElement; 2], BaseElement) {
+    let mut seed = Vec::with_capacity(dk.len() + 8);
+    seed.extend_from_slice(dk);
+    seed.extend_from_slice(&index.to_le_bytes());
+    let kdf = |tag: &[u8]| -> BaseElement {
+        let h = blockle_core::hash::blake2b_256_personal(tag, &seed);
+        BaseElement::new(u128::from_le_bytes(h[..16].try_into().unwrap()))
+    };
+    ([kdf(b"BlklSfN0"), kdf(b"BlklSfN1")], kdf(b"BlklSfRr"))
+}
+
+/// Build a self-owned note of `value` base units with DETERMINISTIC secrets
+/// derived from (`dk`, `index`). Used for shield-to-self outputs and for
+/// transfer/unshield change — notes the wallet keeps but that carry no on-chain
+/// memo. The caller persists `(index, value)` (both non-secret) so the note can
+/// be re-derived from the seed alone; the raw secrets never need to be the sole
+/// copy. Replaces the old OsRng `new_note`.
+pub fn self_note(dk: &[u8], index: u64, value: u64) -> NoteSecret {
+    let (nullifier, blinding) = derive_self_note_secrets(dk, index);
     let commitment = zk::commitment(nullifier, value, blinding);
     note_secret(nullifier, blinding, commitment, value)
 }
@@ -312,6 +332,8 @@ pub fn build_transfer(
     pay_value: u64,
     fee: u64,
     leaves: &[[u8; 32]],
+    dk: &[u8],
+    change_index: u64,
 ) -> Result<BuiltTransfer, ShieldedError> {
     let change_value = spend
         .value
@@ -327,8 +349,10 @@ pub fn build_transfer(
     let branch = tree.branch(index).map_err(|_| ShieldedError::Tree)?;
 
     // Payment note (encrypted to the recipient) + change note (sender keeps).
+    // The change note's secrets are DETERMINISTIC from (dk, change_index) so a
+    // lost local record can be re-derived — it is never the sole copy.
     let (memo, pay_note) = encrypt_note_to(recipient_ek, pay_value)?;
-    let change_note = new_note(change_value);
+    let change_note = self_note(dk, change_index, change_value);
 
     let old = opening(spend)?;
     let pay = opening(&pay_note)?;
@@ -401,6 +425,8 @@ pub fn build_unshield(
     amount: u64,
     fee: u64,
     leaves: &[[u8; 32]],
+    dk: &[u8],
+    change_index: u64,
 ) -> Result<BuiltUnshield, ShieldedError> {
     let change_value = spend
         .value
@@ -416,8 +442,9 @@ pub fn build_unshield(
         .ok_or(ShieldedError::NoteNotFound)?;
     let branch = tree.branch(index).map_err(|_| ShieldedError::Tree)?;
 
-    // Any remainder stays private as a fresh self change note.
-    let change_note = new_note(change_value);
+    // Any remainder stays private as a change note with DETERMINISTIC secrets
+    // from (dk, change_index) — re-derivable from the seed, never stranded.
+    let change_note = self_note(dk, change_index, change_value);
     let mut z_outputs = vec![];
     if change_value > 0 {
         z_outputs.push(blockle_core::ShieldedOutput {
@@ -480,7 +507,7 @@ mod tests {
     #[test]
     fn build_transfer_is_consensus_valid_and_recipient_recovers_payment() {
         // Sender owns a 1000-unit note (its commitment is the only tree leaf).
-        let (sender_ek, _sender_dk) = keygen_from_root(b"sender seed").unwrap();
+        let (sender_ek, sender_dk) = keygen_from_root(b"sender seed").unwrap();
         let (sender_memo, spend) = encrypt_note_to(&sender_ek, 1000).unwrap();
         let _ = sender_memo; // the sender already holds `spend`
         let leaves = vec![spend.commitment];
@@ -488,10 +515,13 @@ mod tests {
         // Recipient's shielded key.
         let (recip_ek, recip_dk) = keygen_from_root(b"recipient seed").unwrap();
 
-        // Pay 600, fee 100 → change 300.
-        let built = build_transfer(&spend, &recip_ek, 600, 100, &leaves).unwrap();
+        // Pay 600, fee 100 → change 300. Change note is deterministic from dk+idx.
+        let built = build_transfer(&spend, &recip_ek, 600, 100, &leaves, &sender_dk, 0).unwrap();
         assert_eq!(built.change_note.value, 300);
         assert!(!built.tx_hex.is_empty());
+        // The change note is exactly what self_note re-derives — so it can be
+        // rebuilt from the seed alone given (index, value).
+        assert_eq!(built.change_note.commitment, self_note(&sender_dk, 0, 300).commitment);
 
         // Decode the raw tx exactly as a node would, and pull out the transfer.
         let raw = hex::decode(&built.tx_hex).unwrap();
@@ -536,14 +566,16 @@ mod tests {
     #[test]
     fn build_unshield_is_consensus_valid_and_conserves_value() {
         // Own a 1000-unit note (its commitment is the only tree leaf).
-        let (ek, _dk) = keygen_from_root(b"unshield seed").unwrap();
+        let (ek, dk) = keygen_from_root(b"unshield seed").unwrap();
         let (_memo, note) = encrypt_note_to(&ek, 1000).unwrap();
         let leaves = vec![note.commitment];
 
         // Withdraw 600 to a transparent block1… address, fee 100 → 300 stays shielded.
         let to = blockle_core::keys::encode_address(&[7u8; 32]);
-        let built = build_unshield(&note, &to, 600, 100, &leaves).unwrap();
+        let built = build_unshield(&note, &to, 600, 100, &leaves, &dk, 0).unwrap();
         assert_eq!(built.change_note.value, 300);
+        // The private change note is deterministic — re-derivable from the seed.
+        assert_eq!(built.change_note.commitment, self_note(&dk, 0, 300).commitment);
 
         let raw = hex::decode(&built.tx_hex).unwrap();
         let tx: blockle_core::Transaction = bincode::deserialize(&raw).unwrap();
@@ -600,6 +632,32 @@ mod tests {
         let (memo, sent) = encrypt_note_to(&ek1, 42).unwrap();
         let got = try_decrypt_memo(&dk1, &memo, &sent.commitment).expect("recover");
         assert_eq!(got.value, 42);
+    }
+
+    #[test]
+    fn self_note_is_deterministic_unlinkable_and_spendable() {
+        let (_ek, dk) = keygen_from_root(b"self-note seed").unwrap();
+
+        // Deterministic: same (dk, index, value) → identical secrets every time.
+        let a = self_note(&dk, 5, 1234);
+        let b = self_note(&dk, 5, 1234);
+        assert_eq!(a.commitment, b.commitment);
+        assert_eq!(a.nullifier, b.nullifier);
+        assert_eq!(a.blinding, b.blinding);
+
+        // Distinct index, distinct value, or distinct dk → distinct notes.
+        assert_ne!(a.nullifier, self_note(&dk, 6, 1234).nullifier);
+        assert_ne!(a.commitment, self_note(&dk, 5, 1235).commitment);
+        let (_ek2, dk2) = keygen_from_root(b"other seed").unwrap();
+        assert_ne!(a.nullifier, self_note(&dk2, 5, 1234).nullifier);
+
+        // Re-derivable from the seed alone (the recovery guarantee): rebuilding
+        // from (dk, index, value) reproduces a byte-identical, spendable note.
+        let rebuilt = self_note(&dk, 5, 1234);
+        let leaves = vec![rebuilt.commitment];
+        let sp = prove_note_spend(&rebuilt, &leaves, &[9u8; 32]).unwrap();
+        assert_eq!(sp.value, 1234);
+        assert!(!sp.proof.is_empty());
     }
 
     #[test]

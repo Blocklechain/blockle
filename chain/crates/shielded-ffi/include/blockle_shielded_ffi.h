@@ -68,7 +68,9 @@ char *blockle_shielded_build_transfer(const char *nullifier_hex,
                                       const char *recipient,
                                       uint64_t pay_value,
                                       uint64_t fee,
-                                      const char *leaves_hex);
+                                      const char *leaves_hex,
+                                      const char *dk_hex,
+                                      uint64_t change_index);
 
 char *blockle_shielded_build_unshield(const char *nullifier_hex,
                                       const char *blinding_hex,
@@ -77,7 +79,17 @@ char *blockle_shielded_build_unshield(const char *nullifier_hex,
                                       const char *recipient,
                                       uint64_t amount,
                                       uint64_t fee,
-                                      const char *leaves_hex);
+                                      const char *leaves_hex,
+                                      const char *dk_hex,
+                                      uint64_t change_index);
+
+/* Deterministically derive a self-owned note (shield-to-self output or change)
+ * from dk_hex + a per-note `index` ->
+ * {"ok":true,"commitment":hex,"nullifier":hex,"blinding":hex,"value":N}.
+ * Reproducible from the seed: persist only (index, value) to rebuild + spend. */
+char *blockle_shielded_self_note(const char *dk_hex,
+                                 uint64_t index,
+                                 uint64_t value);
 
 #ifdef __cplusplus
 }

@@ -48,10 +48,22 @@ typedef _ProveSpendC = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
 typedef _ProveSpendDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
     Pointer<Utf8>, int, Pointer<Utf8>, Pointer<Utf8>);
 
-typedef _BuildTransferC = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
-    Pointer<Utf8>, Uint64, Pointer<Utf8>, Uint64, Uint64, Pointer<Utf8>);
+typedef _BuildTransferC = Pointer<Utf8> Function(
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Uint64,
+    Pointer<Utf8>,
+    Uint64,
+    Uint64,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Uint64);
 typedef _BuildTransferDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>,
-    Pointer<Utf8>, int, Pointer<Utf8>, int, int, Pointer<Utf8>);
+    Pointer<Utf8>, int, Pointer<Utf8>, int, int, Pointer<Utf8>, Pointer<Utf8>, int);
+
+typedef _SelfNoteC = Pointer<Utf8> Function(Pointer<Utf8>, Uint64, Uint64);
+typedef _SelfNoteDart = Pointer<Utf8> Function(Pointer<Utf8>, int, int);
 
 /// A shielded keypair. `address` is the public `zblockpk…` string; `ek` is its
 /// hex; `dk` is the spend-critical decryption key the wallet MUST persist
@@ -163,7 +175,9 @@ class ShieldedFfi {
         _buildTransfer = lib.lookupFunction<_BuildTransferC, _BuildTransferDart>(
             'blockle_shielded_build_transfer'),
         _buildUnshield = lib.lookupFunction<_BuildTransferC, _BuildTransferDart>(
-            'blockle_shielded_build_unshield');
+            'blockle_shielded_build_unshield'),
+        _selfNote = lib.lookupFunction<_SelfNoteC, _SelfNoteDart>(
+            'blockle_shielded_self_note');
 
   final _FreeDart _free;
   final _KeygenDart _keygen;
@@ -174,8 +188,9 @@ class ShieldedFfi {
   final _ProveSpendDart _proveSpend;
   final _BuildTransferDart _buildTransfer;
   // Unshield (z→t) shares build_transfer's C signature (3 hex ptrs, u64, ptr,
-  // u64, u64, ptr), so it reuses the same Dart typedef.
+  // u64, u64, ptr, dk ptr, u64 change_index), so it reuses the same Dart typedef.
   final _BuildTransferDart _buildUnshield;
+  final _SelfNoteDart _selfNote;
 
   // ---- lifecycle ----------------------------------------------------------
 
@@ -374,15 +389,18 @@ class ShieldedFfi {
     required int payValue,
     required int fee,
     required String leavesHex,
+    required String dk,
+    required int changeIndex,
   }) {
     final cnf = note.nullifier.toNativeUtf8();
     final cbl = note.blinding.toNativeUtf8();
     final ccm = note.commitment.toNativeUtf8();
     final crc = recipient.toNativeUtf8();
     final clv = leavesHex.toNativeUtf8();
+    final cdk = dk.toNativeUtf8();
     try {
-      final m = _consume(_buildTransfer(
-          cnf, cbl, ccm, note.value, crc, payValue, fee, clv));
+      final m = _consume(_buildTransfer(cnf, cbl, ccm, note.value, crc, payValue,
+          fee, clv, cdk, changeIndex));
       final change = m['change'] as Map<String, dynamic>;
       return BuiltShieldedTransfer(
         txHex: m['txHex'] as String,
@@ -396,6 +414,25 @@ class ShieldedFfi {
       malloc.free(ccm);
       malloc.free(crc);
       malloc.free(clv);
+      malloc.free(cdk);
+    }
+  }
+
+  /// Deterministically derive a self-owned note from the wallet's [dk] and a
+  /// per-note [index] — the shield-to-self output and all change notes use this.
+  /// The secrets are reproducible from the seed, so persisting only (index,
+  /// value) is enough to rebuild and spend the note later (no raw-secret record
+  /// is the sole copy).
+  ShieldedNote selfNote({
+    required String dk,
+    required int index,
+    required int value,
+  }) {
+    final cdk = dk.toNativeUtf8();
+    try {
+      return _noteFrom(_consume(_selfNote(cdk, index, value)));
+    } finally {
+      malloc.free(cdk);
     }
   }
 
@@ -410,15 +447,18 @@ class ShieldedFfi {
     required int amount,
     required int fee,
     required String leavesHex,
+    required String dk,
+    required int changeIndex,
   }) {
     final cnf = note.nullifier.toNativeUtf8();
     final cbl = note.blinding.toNativeUtf8();
     final ccm = note.commitment.toNativeUtf8();
     final crc = recipient.toNativeUtf8();
     final clv = leavesHex.toNativeUtf8();
+    final cdk = dk.toNativeUtf8();
     try {
-      final m = _consume(
-          _buildUnshield(cnf, cbl, ccm, note.value, crc, amount, fee, clv));
+      final m = _consume(_buildUnshield(
+          cnf, cbl, ccm, note.value, crc, amount, fee, clv, cdk, changeIndex));
       return BuiltShieldedUnshield(
         txHex: m['txHex'] as String,
         txid: m['txid'] as String,
@@ -430,6 +470,7 @@ class ShieldedFfi {
       malloc.free(ccm);
       malloc.free(crc);
       malloc.free(clv);
+      malloc.free(cdk);
     }
   }
 }

@@ -266,6 +266,14 @@ void main() {
           orElse: () => <String, dynamic>{});
       expect(change.isNotEmpty, isTrue, reason: 'change note (300) must be kept');
 
+      // Seed-only recovery: the change note's secrets are DETERMINISTIC, so
+      // re-deriving from (dk, index, value) alone reproduces the exact same
+      // commitment — a dropped local record can never strand the funds.
+      final rebuilt = ffi.selfNote(
+          dk: me.dk, index: (change['index'] as num).toInt(), value: 300);
+      expect(rebuilt.commitment, change['commitment']);
+      expect(rebuilt.nullifier, change['nullifier']);
+
       // Once the change commitment confirms as a leaf, the balance reflects it:
       // value conserved (1000 → 600 out + 100 fee + 300 private change).
       final feed2 = ShieldedSyncFeed(

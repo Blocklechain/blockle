@@ -154,13 +154,25 @@ class ShieldedBlockService {
   String get _spentKey => 'shielded_block_spent_nullifiers';
   String get _pendingKey => 'shielded_block_pending_send';
 
-  /// Durable record of notes we SHIELDED to ourselves (t→z). A shield output
-  /// (`ShieldedOutput`) carries NO on-chain memo, so [scan] can never recover it
-  /// by trial-decryption — the secrets the wallet minted are the only handle on
-  /// it. We persist every one here (full secrets) so the balance can count it by
-  /// commitment and it stays spendable across restarts. Never pruned on spend —
-  /// the spent-nullifier set is what excludes it — so secrets are never dropped.
+  /// Durable record of notes we own that carry NO on-chain memo — shield-to-self
+  /// outputs (t→z) and transfer/unshield change. [scan] can never recover these
+  /// by trial-decryption, so we persist each one here and count it by commitment.
+  /// Secrets are DETERMINISTIC from (dk, index) (see [_nextIndex]), so the stored
+  /// `index`+`value` alone are enough to rebuild and spend the note from the seed
+  /// — the record is a convenience, not the only copy. Never pruned on spend (the
+  /// spent-nullifier set excludes spent notes).
   String get _selfNotesKey => 'shielded_block_self_notes';
+
+  /// Monotonic per-note index counter (durable). Every self/change note consumes
+  /// one, so its deterministic secrets (dk, index) are unique and reproducible.
+  String get _noteIndexKey => 'shielded_block_note_index';
+
+  Future<int> _nextIndex() async {
+    final raw = await store.read(_noteIndexKey);
+    final cur = int.tryParse(raw ?? '') ?? 0;
+    await store.write(_noteIndexKey, '${cur + 1}');
+    return cur;
+  }
 
   Future<Set<String>> _spent() async {
     final raw = await store.read(_spentKey);
@@ -195,21 +207,20 @@ class ShieldedBlockService {
   /// Persist a shielded-to-self note (idempotent by commitment). Called the
   /// instant a self-note is minted — BEFORE the shield tx is submitted — so its
   /// spend secrets survive even if the app dies between mint and confirm.
-  Future<void> _addSelfNote(ShieldedNote n) async {
-    final list = await _selfNotes();
-    if (list.any((e) => e.commitment == n.commitment)) return;
-    list.add(n);
-    await store.write(
-      _selfNotesKey,
-      jsonEncode(list
-          .map((e) => {
-                'commitment': e.commitment,
-                'nullifier': e.nullifier,
-                'blinding': e.blinding,
-                'value': e.value,
-              })
-          .toList()),
-    );
+  Future<void> _addSelfNote(ShieldedNote n, {int? index}) async {
+    final raw = await store.read(_selfNotesKey);
+    final list = (raw == null || raw.isEmpty)
+        ? <Map<String, dynamic>>[]
+        : (jsonDecode(raw) as List).map((e) => e as Map<String, dynamic>).toList();
+    if (list.any((e) => e['commitment'] == n.commitment)) return;
+    list.add({
+      'commitment': n.commitment,
+      'nullifier': n.nullifier,
+      'blinding': n.blinding,
+      'value': n.value,
+      if (index != null) 'index': index, // for seed-only re-derivation
+    });
+    await store.write(_selfNotesKey, jsonEncode(list));
   }
 
   /// Scan [feed] with our dk: recover every note addressed to us whose nullifier
@@ -309,10 +320,12 @@ class ShieldedBlockService {
           'no shielded balance yet, and transparent BLOCK shielding is '
           'unavailable on this wallet');
     }
-    final self = _ffi.encryptNoteTo(keys.address, need).note; // fresh self-note
-    // Persist the spend secrets BEFORE submitting the shield — a shield output
-    // has no on-chain memo, so this record is the only handle on the funds.
-    await _addSelfNote(self);
+    // Mint the shield's self-note with DETERMINISTIC secrets (dk, index) rather
+    // than a random, un-recoverable note. Persist (index) before submitting so
+    // the memo-less shield output can always be re-derived from the seed.
+    final idx = await _nextIndex();
+    final self = _ffi.selfNote(dk: keys.dk, index: idx, value: need);
+    await _addSelfNote(self, index: idx);
     final shieldTxid =
         await fund(commitmentHex: self.commitment, value: need, fee: fee);
     await _savePending(_PendingSend(
@@ -343,19 +356,22 @@ class ShieldedBlockService {
   /// The z→z transfer itself: assemble natively, submit, mark the note spent.
   Future<String> _transfer(ShieldedNote note, String recipient, int amount,
       int fee, ShieldedSyncFeed f) async {
+    final idx = await _nextIndex();
     final built = _ffi.buildTransfer(
       note: note,
       recipient: recipient,
       payValue: amount,
       fee: fee,
       leavesHex: f.leavesHex,
+      dk: keys.dk,
+      changeIndex: idx,
     );
-    // Persist the CHANGE note's secrets BEFORE submitting. Change is a fresh
-    // note with randomly-generated (OsRng) secrets returned only here — and it
-    // has no on-chain memo, so if we drop it the remainder is both invisible AND
-    // unspendable (stranded forever). A persisted change note whose tx never
-    // lands is harmless: its commitment just won't appear as a leaf.
-    if (built.change.value > 0) await _addSelfNote(built.change);
+    // Persist the CHANGE note BEFORE submitting. It has deterministic (dk, idx)
+    // secrets and no on-chain memo, so recording (index, value) keeps the
+    // remainder both visible (by commitment) and re-derivable from the seed —
+    // never stranded. A change note whose tx never lands is harmless (its
+    // commitment just won't appear as a leaf).
+    if (built.change.value > 0) await _addSelfNote(built.change, index: idx);
     await submitRaw(built.txHex);
     await _markSpent(note.nullifier);
     return built.txid;
@@ -387,17 +403,20 @@ class ShieldedBlockService {
           'confirmed shielded balance to withdraw (shield some BLOCK first)');
     }
     final note = usable.first;
+    final idx = await _nextIndex();
     final built = _ffi.buildUnshield(
       note: note,
       recipient: recipient,
       amount: amount,
       fee: fee,
       leavesHex: f.leavesHex,
+      dk: keys.dk,
+      changeIndex: idx,
     );
-    // Persist the private CHANGE note's secrets BEFORE submitting — same reason
-    // as _transfer: random (OsRng) secrets returned only here, no on-chain memo,
-    // so dropping it strands the remainder (this is the 1.0666→0.0666 bug).
-    if (built.change.value > 0) await _addSelfNote(built.change);
+    // Persist the private CHANGE note BEFORE submitting — deterministic (dk, idx)
+    // secrets + no on-chain memo, so recording (index, value) keeps the remainder
+    // visible and re-derivable from the seed (this is the 1.0666→0.0666 bug fix).
+    if (built.change.value > 0) await _addSelfNote(built.change, index: idx);
     await submitRaw(built.txHex);
     await _markSpent(note.nullifier);
     return built.txid;
