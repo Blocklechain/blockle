@@ -113,6 +113,56 @@ class Ledger {
       .prepare("SELECT * FROM payments ORDER BY created_at DESC LIMIT ?")
       .all(limit);
   }
+
+  /** Public, no-PII aggregate for the Blockle402 dashboard. All figures are
+   *  REAL (summed from the ledger), never estimated: a fresh ledger returns
+   *  zeros. "Volume" counts payments that actually settled/released. */
+  stats() {
+    const now = Date.now();
+    const since24h = now - 24 * 60 * 60 * 1000;
+    const settled = "('settled','released')";
+    const sumMicro = (sql, ...args) => {
+      let s = 0n;
+      for (const r of this.db.prepare(sql).all(...args)) {
+        if (r.usdc_micro) s += BigInt(r.usdc_micro);
+      }
+      return s;
+    };
+    const vol24 = sumMicro(
+      `SELECT usdc_micro FROM payments WHERE created_at >= ? AND status IN ${settled}`,
+      since24h,
+    );
+    const volAll = sumMicro(`SELECT usdc_micro FROM payments WHERE status IN ${settled}`);
+    const count = (sql, ...args) => this.db.prepare(sql).get(...args).c;
+    const tx24 = count(
+      `SELECT COUNT(*) c FROM payments WHERE created_at >= ? AND status IN ${settled}`,
+      since24h,
+    );
+    const txAll = count(`SELECT COUNT(*) c FROM payments WHERE status IN ${settled}`);
+    const byKind = {};
+    for (const r of this.db
+      .prepare(
+        `SELECT kind, COUNT(*) c FROM payments WHERE status IN ${settled} GROUP BY kind`,
+      )
+      .all()) {
+      byKind[r.kind] = r.c;
+    }
+    // Distinct paying agents (EVM payer addresses) seen, 24h + all-time.
+    const payers24 = count(
+      `SELECT COUNT(DISTINCT payer) c FROM payments WHERE created_at >= ? AND payer IS NOT NULL AND status IN ${settled}`,
+      since24h,
+    );
+    return {
+      // micro-USDC (1e6). Divide by 1e6 for USDC at the display edge.
+      volume24hUsdcMicro: vol24.toString(),
+      volumeAllUsdcMicro: volAll.toString(),
+      transactions24h: tx24,
+      transactionsAll: txAll,
+      distinctPayers24h: payers24,
+      byKind,
+      asOf: now,
+    };
+  }
 }
 
 module.exports = { Ledger, paymentIdFromHeader };

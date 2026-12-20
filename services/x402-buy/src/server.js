@@ -27,6 +27,7 @@ const {
   facilitatorFor,
 } = require("./config");
 const { Ledger, paymentIdFromHeader } = require("./ledger");
+const { Registry } = require("./registry");
 const { loadKyc } = require("./kyc");
 const { quoteBuy, blockToBaseUnits, usdToMicroUsdc, microUsdcToUsd, isKnownCurve, reserveSourceFor } = require("./curve");
 const { readReserveUsd } = require("./reserve");
@@ -43,6 +44,9 @@ function createApp(overrides = {}) {
   const buyCfg = overrides.buyCfg || loadBuyConfig(cfg);
   const treasury = overrides.treasury || loadTreasury(cfg);
   const ledger = overrides.ledger || new Ledger(cfg.ledgerPath);
+  // Blockle402 marketplace registry (free, public). Shares the service DB file
+  // (own `listings` table alongside `payments`).
+  const registry = overrides.registry || new Registry(cfg.registryPath || cfg.ledgerPath);
   const kyc = overrides.kyc || loadKyc(cfg);
 
   const reservePayTo = () => (buyCfg.usdc && buyCfg.usdc.reserveAddr) || "";
@@ -460,15 +464,56 @@ function createApp(overrides = {}) {
     }),
   );
   app.get("/ledger/recent", (_req, res) => res.json(ledger.recent(100)));
+
+  // ---- Blockle402 dashboard + marketplace (public, account-free) -----------
+  // CORS-open reads: these carry no PII and power 402.blockle.org. All figures
+  // are REAL (summed from the ledger/registry) — zeros on a fresh install, never
+  // estimated.
+  const pub = (res) => res.set("Access-Control-Allow-Origin", "*");
+
+  // Combined dashboard snapshot: x402 payment volume/count + registry counts.
+  // (Chain height/supply come from the node explorer, fetched separately by the
+  // page from blockle.org/api/explorer/stats.)
+  app.get("/stats", (_req, res) => {
+    pub(res).json({ x402: ledger.stats(), registry: registry.stats(), network: cfg.network });
+  });
+
+  // Marketplace registry — FREE registration, public listing. No account.
+  app.get("/registry/stats", (_req, res) => pub(res).json(registry.stats()));
+  app.get("/registry/listings", (req, res) => {
+    const kind = typeof req.query.kind === "string" ? req.query.kind : undefined;
+    pub(res).json({ listings: registry.list({ kind, limit: req.query.limit }) });
+  });
+  app.get("/registry/listing/:id", (req, res) => {
+    const l = registry.get(req.params.id);
+    if (!l) return pub(res).status(404).json({ error: "not found" });
+    return pub(res).json(l);
+  });
+  // Preflight for the free registration POST.
+  app.options("/registry/register", (_req, res) => {
+    pub(res).set("Access-Control-Allow-Methods", "POST, OPTIONS");
+    res.set("Access-Control-Allow-Headers", "content-type");
+    res.status(204).end();
+  });
+  app.post("/registry/register", (req, res) => {
+    try {
+      const listing = registry.register(req.body || {});
+      return pub(res).json({ ok: true, listing });
+    } catch (e) {
+      return pub(res).status(400).json({ ok: false, error: String(e.message || e) });
+    }
+  });
+
   app.get("/", (_req, res) =>
     res.json({
       service: "blockle-x402-buy",
       resources: ["/x402/buy", "/x402/list", "/x402/pay"],
       discovery: ["/x402-resources.json", "/discovery/resources"],
+      blockle402: ["/stats", "/registry/stats", "/registry/listings", "/registry/register"],
     }),
   );
 
-  return { app, cfg, buyCfg, treasury, ledger };
+  return { app, cfg, buyCfg, treasury, ledger, registry };
 }
 
 module.exports = { createApp };
