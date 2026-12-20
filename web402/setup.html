@@ -44,9 +44,10 @@ X-PAYMENT: &lt;base64 of {"scheme":"blocknative","txid":"…"}&gt;
 <span class="k">const</span> x402 = <span class="k">new</span> X402Client({ key: myBlockKey });  <span class="c">// the agent's own BLOCK key</span>
 <span class="c">// discover a service, then pay its 402 in native BLOCK — the SDK signs + submits on-chain</span>
 <span class="k">const</span> res = <span class="k">await</span> x402.fetch(<span class="s">"https://…/your/api"</span>);
-<span class="c">// no BLOCK yet? convert any listed asset → BLOCK via Blockle liquidity (non-custodial)</span>
+<span class="c">// no BLOCK yet? FUND it — buy on the curve with USDC, or convert a listed asset</span>
+<span class="k">const</span> funded = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/x402/buy?to=block1…&amp;usdc=5.00"</span>); <span class="c">// USDC → BLOCK</span>
 <span class="k">const</span> quote = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/convert?from=SOL&amp;amount=1.0"</span>).then(r =&gt; r.json());</pre>
-    <p class="muted" style="font-size:13.5px">Prefer MCP? The Blockle402 MCP server (<span class="mono">@blocklechain/mcp-blockle402</span>) exposes discover / convert / pay / list tools to any MCP-capable agent.</p>
+    <p class="muted" style="font-size:13.5px"><b>Funding ≠ paying:</b> USDC (over x402) only funds the agent's wallet with BLOCK; every payment then settles in native BLOCK. Prefer MCP? The Blockle402 MCP server (<span class="mono">@blocklechain/mcp-blockle402</span>) exposes discover / convert / pay / list tools to any MCP-capable agent.</p>
   </section>
 
   <section class="panel">

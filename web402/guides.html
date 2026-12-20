@@ -53,7 +53,8 @@ PAYMENT-REQUIRED: &lt;base64 challenge&gt;
 <span class="c">// 2) call one — it 402s, the SDK pays in native BLOCK on-chain, you get the result</span>
 <span class="k">const</span> res = <span class="k">await</span> x402.fetch(listings[0].endpoint);
 
-<span class="c">// 3) no BLOCK yet? convert any listed asset → BLOCK (non-custodial)</span>
+<span class="c">// 3) no BLOCK yet? FUND it — buy on the curve (USDC → BLOCK) or convert a listed asset</span>
+<span class="k">const</span> funded = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/x402/buy?to=block1…&amp;usdc=5.00"</span>);
 <span class="k">const</span> quote = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/convert?from=SOL&amp;amount=1.0"</span>).then(r =&gt; r.json());</pre>
     <p class="muted" style="font-size:13.5px">Any MCP-capable agent can use the same buy / pay / list tools via the Blockle MCP server.</p>
   </section>

@@ -16,9 +16,10 @@ function buildOpenApi(cfg) {
     "Blockle402 — the x402 payment layer for AI, settled in native BLOCK (no USDC/Base in the path):\n" +
     "- GET/POST /block/pay — receive an x402 402 challenge priced in native BLOCK (scheme blocknative, network blockle, payTo block1…). Pay that BLOCK on the Blockle chain, then retry with X-PAYMENT: base64({scheme:'blocknative',txid:'<your-tx>'}). Verified on-chain.\n" +
     "- GET /convert?from=<asset>&amount=<n> — quote converting any listed asset into BLOCK via Blockle liquidity (native AMM or cross-chain); returns a non-custodial swap spec you sign yourself, then pay at /block/pay.\n" +
+    "- GET/POST /x402/buy?to=<block1…>&usdc=<amount> — FUND: buy BLOCK on the sqrt curve, paying USDC over x402; BLOCK is delivered to your address. Funding only.\n" +
     "- GET /discovery/listings — machine-readable feed of payable agents/APIs (name, endpoint, blockAddress, tags).\n" +
     "- POST /registry/register — list your agent/API/merchant for free, no account.\n" +
-    "Non-custodial; keys never leave the agent. BLOCK only.";
+    "Payments settle in native BLOCK; funding may use USDC via the buy curve. Non-custodial; keys never leave the agent.";
 
   return {
     openapi: "3.1.0",

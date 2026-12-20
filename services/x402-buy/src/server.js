@@ -686,6 +686,7 @@ function createApp(overrides = {}) {
         usage: "GET /convert?from=<symbol|token|poolId>&amount=<decimal or base units>[&slippageBps=100]",
         notes: "Native BLOCK<->token pools quote instantly (0.30% fee). Assets with no native pool are routed to the cross-chain swap. BLOCK in = no conversion needed.",
         then: "Pay the service in BLOCK at POST /block/pay with the BLOCK you receive.",
+        buyWithUsdc: "Or buy BLOCK directly over the sqrt curve: GET/POST /x402/buy?to=<block1…>&usdc=<amount> (USDC over x402 -> BLOCK). Funding only; payments settle in native BLOCK.",
       });
     }
     try {
@@ -694,6 +695,9 @@ function createApp(overrides = {}) {
         amount: req.query.amount,
         slippageBps: Number(req.query.slippageBps || 100),
       });
+      if (q && (q.ok === false || q.supported === false)) {
+        q.buyWithUsdc = "No native BLOCK pool for this asset — you can instead buy BLOCK over the sqrt curve: GET/POST /x402/buy?to=<block1…>&usdc=<amount> (USDC over x402 -> BLOCK), then pay at /block/pay.";
+      }
       return res.json(q);
     } catch (e) {
       return res.status(400).json({ ok: false, error: String(e.message || e) });
