@@ -114,7 +114,16 @@ class Ledger {
     return sum;
   }
 
-  recent(limit = 100) {
+  recent(limit = 100, { statuses } = {}) {
+    // Optional status filter (e.g. ['settled','released']) so the public explorer
+    // can show only genuine settlements and not a wall of abandoned/failed verify
+    // attempts (malformed X-PAYMENT probes etc.).
+    if (Array.isArray(statuses) && statuses.length) {
+      const place = statuses.map(() => "?").join(",");
+      return this.db
+        .prepare(`SELECT * FROM payments WHERE status IN (${place}) ORDER BY created_at DESC LIMIT ?`)
+        .all(...statuses, limit);
+    }
     return this.db
       .prepare("SELECT * FROM payments ORDER BY created_at DESC LIMIT ?")
       .all(limit);

@@ -160,7 +160,8 @@
   PAGES.explorer = function () {
     var box = document.getElementById("ex-rows"); if (!box) return;
     Promise.all([
-      BX.fetchJSON("/ledger/recent").catch(function () { return []; }),
+      // Only genuine settlements — not abandoned/failed verify probes.
+      BX.fetchJSON("/ledger/recent?status=settled,released").catch(function () { return []; }),
       BX.fetchJSON("/stats").catch(function () { return {}; }),
     ]).then(function (res) {
       var rows = res[0] || [], st = res[1] || {};
@@ -169,7 +170,7 @@
       set("ex-tx", BX.int(x.transactionsAll || 0));
       set("ex-vol", x.blockVolumeAll != null ? BX.blockBase(x.blockVolumeAll) + " BLOCK" : BX.usd(x.volumeAllUsdcMicro));
       set("ex-24", BX.int(x.transactions24h || 0));
-      if (!rows.length) { box.innerHTML = '<tr><td colspan="5"><div class="empty"><div class="big">No x402 payments recorded yet.</div>When agents start paying over the rail, every settlement shows here — publicly, no account.</div></td></tr>'; return; }
+      if (!rows.length) { box.innerHTML = '<tr><td colspan="5"><div class="empty"><div class="big">No settled payments yet.</div>When agents start paying over the rail, every <b>settlement</b> shows here — publicly, no account. (Abandoned or failed verify attempts are not shown.)</div></td></tr>'; return; }
       box.innerHTML = rows.map(function (p) {
         var st2 = p.status === "released" || p.status === "settled" ? "ok" : (p.status === "failed" ? "bad" : "unv");
         return "<tr><td class='mono'>" + BX.esc((p.id || "").slice(0, 12)) + "…</td>" +

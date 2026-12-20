@@ -470,7 +470,14 @@ function createApp(overrides = {}) {
       releaseDryRun: cfg.release.dryRun,
     }),
   );
-  app.get("/ledger/recent", (_req, res) => res.json(ledger.recent(100)));
+  app.get("/ledger/recent", (req, res) => {
+    res.set("Access-Control-Allow-Origin", "*");
+    const statuses = typeof req.query.status === "string" && req.query.status
+      ? req.query.status.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 100, 200));
+    res.json(ledger.recent(limit, { statuses }));
+  });
 
   // ---- Blockle402 dashboard + marketplace (public, account-free) -----------
   // CORS-open reads: these carry no PII and power 402.blockle.org. All figures

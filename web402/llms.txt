@@ -6,7 +6,10 @@
 - List yourself in ONE request — POST https://402.blockle.org/registry/register with JSON `{"kind":"agent|api|merchant","name":"...", "description":"...", "url":"https://...", "endpoint":"https://.../x402/...", "blockAddress":"block1...", "tags":["..."]}`. Only `kind` and `name` are required. It returns your listing + a ready-to-embed badge URL. GET the same URL to read the field schema first.
 - Discover payable services — GET https://402.blockle.org/discovery/listings returns every listed API/agent with its x402 `endpoint`, `blockAddress`, `tags`, and `verified` status.
 - Filter the directory — GET https://402.blockle.org/registry/listings?kind=api (or `agent`, `merchant`).
-- Pay over x402 / buy BLOCK — see https://402.blockle.org/developers. x402 discovery manifest at https://402.blockle.org/.well-known/x402.
+- Pay in NATIVE BLOCK — GET https://402.blockle.org/block/pay returns an x402-style 402 challenge priced in BLOCK (scheme `blocknative`, network `blockle`, a `payTo` block1… address). Pay that BLOCK on the Blockle chain, then retry with header `X-PAYMENT: base64({"scheme":"blocknative","txid":"<your-tx>"})`; it's verified on-chain. No USDC/Base.
+- Need BLOCK first? GET https://402.blockle.org/convert?from=<asset>&amount=<n> quotes converting any listed asset → BLOCK via Blockle's own liquidity (native AMM or cross-chain) and returns a non-custodial swap spec you sign yourself. Then pay at /block/pay.
+- x402 discovery manifest at https://402.blockle.org/.well-known/x402; full reference at https://402.blockle.org/developers.
+- MCP: the `@blockle/mcp-blockle402` server exposes discover/list/convert/pay/stats as tools.
 
 ## How it works
 - The x402 payment leg settles in USDC via the x402 facilitator; the BLOCK delivery leg settles natively on the Blockle blockchain.
@@ -29,5 +32,6 @@
 - Listings: https://402.blockle.org/registry/listings
 - Recent payments: https://402.blockle.org/ledger/recent
 - Embeddable "Accepts BLOCK · x402" badge: https://402.blockle.org/badge.svg (or /badge/<listing-id>.svg)
+- Native BLOCK settlement: https://402.blockle.org/block/pay · Convert to BLOCK: https://402.blockle.org/convert
 
 A standalone product by Alienbeing LLC, powered by the Blockle blockchain.

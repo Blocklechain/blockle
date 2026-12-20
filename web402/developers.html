@@ -32,6 +32,9 @@
   <section class="panel">
     <h2>Endpoints</h2>
     <div class="scrollx"><table class="tbl"><thead><tr><th>Endpoint</th><th>Type</th><th>Purpose</th></tr></thead><tbody>
+      <tr><td class="mono">POST /block/pay</td><td><span class="chip ok">BLOCK</span></td><td><b>Native BLOCK settlement</b> — 402 challenge in BLOCK, paid on the Blockle chain, verified on-chain (no USDC/Base)</td></tr>
+      <tr><td class="mono">GET /convert</td><td><span class="chip ok">free</span></td><td>Quote any listed asset → BLOCK via Blockle liquidity (native AMM / cross-chain); non-custodial swap spec</td></tr>
+      <tr><td class="mono">GET /discovery/listings</td><td><span class="chip ok">free</span></td><td>Machine-readable feed of payable agents/APIs (for agent discovery)</td></tr>
       <tr><td class="mono">POST /x402/buy</td><td><span class="chip kind">paid</span></td><td>Buy BLOCK over the sqrt curve (USDC in → BLOCK out)</td></tr>
       <tr><td class="mono">POST /x402/pay</td><td><span class="chip kind">paid</span></td><td>Priced action → signed <span class="mono">action-paid</span> receipt</td></tr>
       <tr><td class="mono">POST /x402/list</td><td><span class="chip kind">paid</span></td><td>Pay a listing fee → signed <span class="mono">listing-paid</span> receipt</td></tr>
