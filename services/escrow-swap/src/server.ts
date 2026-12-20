@@ -7,9 +7,8 @@
 import * as crypto from "crypto";
 import express, { type Express, type Request, type Response } from "express";
 import type { EscrowEngine, MatchedSwap, InstantRequest } from "./escrow";
-import type { OrderBook } from "./orders";
 
-export function buildServer(engine: EscrowEngine, svcSecret: string, book?: OrderBook): Express {
+export function buildServer(engine: EscrowEngine, svcSecret: string): Express {
   const app = express();
   app.use(express.json({ limit: "64kb" }));
 
@@ -19,8 +18,6 @@ export function buildServer(engine: EscrowEngine, svcSecret: string, book?: Orde
   // permits). The app offers swap pairs only from this set; anything else is
   // fail-closed (no deposit address is ever issued), so the UI must not show it.
   app.get("/chains", (_req, res) => res.json({ chains: engine.liveChains() }));
-
-  if (book) registerOrderBook(app, book);
 
   // Party-facing INSTANT swap: user deposits `from`, the relayer fills `to` from
   // float at a quoted rate (price − 0.40% fee − gas). Returns the deposit
@@ -103,85 +100,6 @@ export function buildServer(engine: EscrowEngine, svcSecret: string, book?: Orde
   });
 
   return app;
-}
-
-// P2P ORDER-BOOK endpoints (unauthenticated: the on-chain deposit is the
-// commitment, exactly like the instant path). Settlement/refunds run through the
-// escrow engine's audited ledger — these endpoints only post/list/report.
-function registerOrderBook(app: Express, book: OrderBook): void {
-  // NOTE: /orders/for and /orders/all are registered BEFORE /orders/:id so the
-  // literal paths win over the :id param route.
-  app.get("/orders/for", (req: Request, res: Response) => {
-    const { fromChain, fromAsset, toChain, toAsset } = req.query as Record<string, string>;
-    if (!fromChain || !fromAsset || !toChain || !toAsset) {
-      return res.status(400).json({ error: "fromChain, fromAsset, toChain, toAsset required" });
-    }
-    return res.json({ orders: book.ordersFor({ fromChain, fromAsset, toChain, toAsset }) });
-  });
-
-  app.get("/orders/all", (req: Request, res: Response) => {
-    const limit = Number((req.query.limit as string) ?? "200");
-    return res.json({ orders: book.ordersAll(Number.isFinite(limit) ? limit : 200) });
-  });
-
-  app.post("/orders", async (req: Request, res: Response) => {
-    try {
-      const b = req.body ?? {};
-      const required = ["maker", "fromChain", "fromAsset", "giveAmount", "toChain", "toAsset", "wantAmount", "receiveTo", "refundTo"];
-      for (const k of required) if (!b[k]) return res.status(400).json({ error: `missing ${k}` });
-      const r = await book.createOrder({
-        maker: `${b.maker}`,
-        fromChain: `${b.fromChain}`,
-        fromAsset: `${b.fromAsset}`,
-        giveAmount: `${b.giveAmount}`,
-        toChain: `${b.toChain}`,
-        toAsset: `${b.toAsset}`,
-        wantAmount: `${b.wantAmount}`,
-        receiveTo: `${b.receiveTo}`,
-        refundTo: `${b.refundTo}`,
-        expirySec: Number(b.expirySec ?? 3600),
-      });
-      return res.json(r);
-    } catch (e) {
-      return res.status(400).json({ error: String((e as Error).message ?? e) });
-    }
-  });
-
-  app.post("/orders/:id/fill", async (req: Request, res: Response) => {
-    try {
-      const b = req.body ?? {};
-      for (const k of ["taker", "giveAmount", "receiveTo", "refundTo"]) {
-        if (!b[k]) return res.status(400).json({ error: `missing ${k}` });
-      }
-      const r = await book.fillOrder(req.params.id, {
-        taker: `${b.taker}`,
-        giveAmount: `${b.giveAmount}`,
-        receiveTo: `${b.receiveTo}`,
-        refundTo: `${b.refundTo}`,
-      });
-      return res.json(r);
-    } catch (e) {
-      return res.status(400).json({ error: String((e as Error).message ?? e) });
-    }
-  });
-
-  app.post("/orders/:id/deposited", (req: Request, res: Response) => {
-    const txid = (req.body ?? {}).txid;
-    if (!txid) return res.status(400).json({ error: "txid required" });
-    return res.json(book.reportOrderDeposit(req.params.id, `${txid}`));
-  });
-
-  app.post("/fills/:id/deposited", (req: Request, res: Response) => {
-    const txid = (req.body ?? {}).txid;
-    if (!txid) return res.status(400).json({ error: "txid required" });
-    return res.json(book.reportFillDeposit(req.params.id, `${txid}`));
-  });
-
-  app.get("/orders/:id", (req: Request, res: Response) => {
-    const s = book.orderStatus(req.params.id);
-    if (!s) return res.status(404).json({ error: "not found" });
-    return res.json(s);
-  });
 }
 
 function _sideInstruction(x: any) {

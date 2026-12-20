@@ -7,7 +7,6 @@ import { openDb } from "./db";
 import { EscrowEngine } from "./escrow";
 import { HotKeyChainOps, type ChainOps, type ChainSigner } from "./chainops";
 import { blockChainEnv, makeBlockHotSigner } from "./chains/block";
-import { OrderBook } from "./orders";
 import { buildServer } from "./server";
 
 function makeChainOps(): ChainOps {
@@ -41,7 +40,6 @@ function main(): void {
   const db = openDb(cfg.dbPath);
   const ops = makeChainOps();
   const engine = new EscrowEngine(db, ops, cfg);
-  const book = new OrderBook(db, ops, cfg, engine);
 
   const configured = ops instanceof HotKeyChainOps ? ops.configuredChains() : [];
   if (configured.length === 0) {
@@ -59,14 +57,11 @@ function main(): void {
 
   const tickMs = Number(process.env.ESCROW_TICK_MS || 15000);
   const timer = setInterval(() => {
-    engine
-      .tick()
-      .then(() => book.tick())
-      .catch((e) => console.error("[escrow-swap] tick error", e));
+    engine.tick().catch((e) => console.error("[escrow-swap] tick error", e));
   }, tickMs);
   timer.unref?.();
 
-  const app = buildServer(engine, cfg.svcSecret, book);
+  const app = buildServer(engine, cfg.svcSecret);
   const port = Number(process.env.ESCROW_PORT || 8950);
   app.listen(port, "127.0.0.1", () => {
     console.warn(`[escrow-swap] listening on 127.0.0.1:${port}`);

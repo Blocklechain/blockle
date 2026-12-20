@@ -387,24 +387,6 @@ export class EscrowEngine {
     }
   }
 
-  /** Refund a STANDALONE deposit that never became a two-sided swap — e.g. an
-   *  order-book maker whose order expired with no taker. Reuses the exact same
-   *  gas math, daily cap, and write-before-send dedup as a swap-side refund, so
-   *  there is only one money-movement code path. Idempotent by [id]
-   *  (ledger id `refund:<id>:0`). */
-  async refundStandalone(
-    id: string,
-    r: { chain: string; asset: string; depositAmount: string; refundTo: string },
-  ): Promise<void> {
-    await this.refund(id, {
-      idx: 0,
-      deposit_chain: r.chain,
-      deposit_asset: r.asset,
-      deposit_amount: r.depositAmount,
-      refund_to: r.refundTo,
-    });
-  }
-
   private async refund(swapId: string, side: any): Promise<void> {
     const ledgerId = `refund:${swapId}:${side.idx}`;
     if (this.alreadyHandled(ledgerId)) return;

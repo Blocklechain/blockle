@@ -86,36 +86,6 @@ function migrate(db: DB): void {
       detail  TEXT
     );
 
-    -- P2P ORDER BOOK. A maker posts an order (gives give_asset, wants want_asset)
-    -- and deposits give_amount to deposit_address. Once that deposit confirms the
-    -- order is 'open' and advertised. A taker fill creates a matched swap (id =
-    -- order id) in the swaps/ledger tables above, which drives settlement; if the
-    -- order expires funded-but-unfilled the maker is refunded. give_remaining is
-    -- for future partial fills (v1 is full-fill only).
-    CREATE TABLE IF NOT EXISTS orders (
-      id              TEXT PRIMARY KEY,
-      maker           TEXT NOT NULL,
-      give_chain      TEXT NOT NULL,
-      give_asset      TEXT NOT NULL,
-      give_amount     TEXT NOT NULL,
-      give_remaining  TEXT NOT NULL,
-      want_chain      TEXT NOT NULL,
-      want_asset      TEXT NOT NULL,
-      want_amount     TEXT NOT NULL,
-      receive_to      TEXT NOT NULL,   -- maker payout addr (on want_chain)
-      refund_to       TEXT NOT NULL,   -- maker refund addr (on give_chain)
-      deposit_address TEXT NOT NULL,   -- where the maker deposits give_asset
-      memo            TEXT,
-      deposit_txid    TEXT,            -- maker-reported deposit hint
-      created         INTEGER NOT NULL,
-      expiry          INTEGER NOT NULL,
-      funded          INTEGER NOT NULL DEFAULT 0,  -- maker deposit confirmed
-      state           TEXT NOT NULL,   -- open | matched | expired | refunding | refunded
-      fill_id         TEXT,            -- the matched swap id (= order id)
-      taker           TEXT
-    );
-    CREATE INDEX IF NOT EXISTS orders_book ON orders (state, give_chain, give_asset, want_chain, want_asset);
-
     CREATE TABLE IF NOT EXISTS nonces (
       nonce   TEXT PRIMARY KEY,
       address TEXT NOT NULL,
