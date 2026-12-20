@@ -144,13 +144,23 @@ class _SwapCrossChainScreenState extends State<SwapCrossChainScreen> {
                     })),
                 if (swap.liveChains.isNotEmpty) ...[
                   BkSpace.gapSm,
-                  Text(
-                    'The relayer can settle ${swap.liveChains.length} chains right '
-                    'now. Blockle-family coins (BLOCK, ZKAS, KAS, ZEC) are listed '
-                    'too so you can see rates — move those with Send until their '
-                    'settlement goes live.',
-                    style: BkType.caption,
-                  ),
+                  Builder(builder: (_) {
+                    // Name only the always-offered coins NOT yet settleable, so
+                    // the caveat disappears for each one as its signer goes live.
+                    const names = {'block': 'BLOCK', 'zkas': 'ZKAS', 'kaspa': 'KAS', 'zcash': 'ZEC'};
+                    final notLive = kAlwaysOfferChains
+                        .where((c) => !swap.liveChains.contains(c))
+                        .map((c) => names[c] ?? c.toUpperCase())
+                        .toList();
+                    final base = 'The relayer can settle ${swap.liveChains.length} '
+                        'chain${swap.liveChains.length == 1 ? '' : 's'} right now.';
+                    final msg = notLive.isEmpty
+                        ? base
+                        : '$base ${notLive.join(', ')} ${notLive.length == 1 ? 'is' : 'are'} '
+                            'listed too so you can see rates — move ${notLive.length == 1 ? 'it' : 'those'} '
+                            'with Send until settlement goes live.';
+                    return Text(msg, style: BkType.caption);
+                  }),
                 ],
               ],
             ),
