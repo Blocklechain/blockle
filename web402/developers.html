@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Developers — Blockle402</title>
+<meta name="description" content="Blockle402 documentation and SDKs — the x402 payment flow, endpoint reference, agent SDK, MCP, and the public data API." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' font-weight='700' text-anchor='middle' fill='%2322e39a'%3E402%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/assets/app.css" />
+<style>
+  pre.code{background:#0c0e12;border:1px solid var(--line);border-radius:12px;padding:15px 16px;overflow-x:auto;font-family:var(--mono);font-size:12.5px;line-height:1.6;color:#cdd3db;margin:12px 0}
+  pre.code .c{color:var(--faint)} pre.code .k{color:var(--acc)} pre.code .s{color:#ffd291}
+  code.in{font-family:var(--mono);font-size:12.5px;background:#0c0e12;border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+</style>
+</head><body data-page="developers">
+<div id="app-header"></div>
+<main class="wrap">
+  <section class="phead">
+    <span class="eyebrow">Developers</span>
+    <h1>Docs &amp; SDKs</h1>
+    <p class="lede">Blockle402 is the x402 payment layer for AI on native BLOCK. Below: the payment flow, the endpoint reference, the agent SDK / MCP, and the public data API that powers this site.</p>
+  </section>
+
+  <section class="panel">
+    <h2>The x402 flow</h2>
+    <p>Blockle402 speaks the open <b>x402</b> standard end to end.</p>
+    <ol class="muted" style="font-size:14px;line-height:1.8;padding-left:20px">
+      <li>Client calls a priced resource with no payment → <code class="in">402 Payment Required</code> + an <code class="in">accepts</code> list.</li>
+      <li>Client signs an EIP-3009 USDC authorization and retries with an <code class="in">X-PAYMENT</code> header.</li>
+      <li>The rail verifies, runs the compliance screen, settles the USDC via the facilitator, performs the action (releases BLOCK / signs a receipt), and returns <code class="in">200</code> + <code class="in">X-PAYMENT-RESPONSE</code>.</li>
+    </ol>
+  </section>
+
+  <section class="panel">
+    <h2>Endpoints</h2>
+    <div class="scrollx"><table class="tbl"><thead><tr><th>Endpoint</th><th>Type</th><th>Purpose</th></tr></thead><tbody>
+      <tr><td class="mono">POST /x402/buy</td><td><span class="chip kind">paid</span></td><td>Buy BLOCK over the sqrt curve (USDC in → BLOCK out)</td></tr>
+      <tr><td class="mono">POST /x402/pay</td><td><span class="chip kind">paid</span></td><td>Priced action → signed <span class="mono">action-paid</span> receipt</td></tr>
+      <tr><td class="mono">POST /x402/list</td><td><span class="chip kind">paid</span></td><td>Pay a listing fee → signed <span class="mono">listing-paid</span> receipt</td></tr>
+      <tr><td class="mono">GET /stats</td><td><span class="chip ok">free</span></td><td>Live dashboard snapshot (volume, counts, registry)</td></tr>
+      <tr><td class="mono">GET /ledger/recent</td><td><span class="chip ok">free</span></td><td>Recent settlements (powers the explorer)</td></tr>
+      <tr><td class="mono">POST /registry/register</td><td><span class="chip ok">free</span></td><td>List an agent / API / merchant (no account)</td></tr>
+      <tr><td class="mono">GET /registry/listings</td><td><span class="chip ok">free</span></td><td>Public directory (filter <span class="mono">?kind=agent|api|merchant</span>)</td></tr>
+      <tr><td class="mono">GET /.well-known/x402</td><td><span class="chip ok">free</span></td><td>x402 discovery manifest (OpenAPI)</td></tr>
+    </tbody></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>Agent SDK &amp; MCP</h2>
+    <p>The TypeScript <span class="mono">@blockle/agent-sdk</span> wraps the rail; the keys stay in your process. Any MCP-capable agent can drive the same buy / pay / list tools via the Blockle MCP server.</p>
+    <pre class="code"><span class="k">import</span> { X402Client } <span class="k">from</span> <span class="s">"@blockle/agent-sdk"</span>;
+<span class="k">const</span> x402 = <span class="k">new</span> X402Client({ payer: mySigner });
+<span class="k">const</span> { blockOut, blockTxid } = <span class="k">await</span> x402.buyBlock({ usdc: <span class="s">"5.00"</span>, to: <span class="s">"block1…"</span> });</pre>
+  </section>
+
+  <section class="panel">
+    <h2>Public data API</h2>
+    <p>Everything on this site is driven by free, account-free, CORS-open reads — build your own dashboards on them.</p>
+    <pre class="code">curl https://402.blockle.org/stats
+curl https://402.blockle.org/registry/listings?kind=agent
+curl https://402.blockle.org/ledger/recent</pre>
+    <div class="btnrow"><a class="btn primary" href="/setup">Setup guide →</a><a class="btn ghost" href="/explorer">Explorer</a></div>
+  </section>
+</main>
+<div id="app-footer"></div>
+<script src="/assets/app.js"></script>
+</body></html>

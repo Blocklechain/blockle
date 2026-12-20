@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Volume — Blockle402</title>
+<meta name="description" content="BLOCK payment volume analytics for the Blockle402 x402 rail — real figures from the payment ledger." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' font-weight='700' text-anchor='middle' fill='%2322e39a'%3E402%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/assets/app.css" />
+</head><body data-page="volume">
+<div id="app-header"></div>
+<main class="wrap">
+  <section class="phead">
+    <span class="eyebrow">Volume</span>
+    <h1>BLOCK payment volume</h1>
+    <p class="lede">Real settlement figures from the x402 payment ledger — the source of truth for Blockle402 volume. Zeros are honest, not placeholders.</p>
+  </section>
+  <section class="grid c4" style="margin-top:8px">
+    <div class="tile"><div class="label">24H volume</div><div class="val" id="v-24">—</div><div class="meta">settled, last 24h</div></div>
+    <div class="tile"><div class="label">All-time volume</div><div class="val" id="v-all">—</div><div class="meta">since launch</div></div>
+    <div class="tile blue"><div class="label">Total payments</div><div class="val" id="v-tx">—</div><div class="meta">all-time, settled</div></div>
+    <div class="tile blue"><div class="label">Distinct payers</div><div class="val" id="v-payers">—</div><div class="meta">unique agents, 24h</div></div>
+  </section>
+  <section class="panel">
+    <h2>By resource</h2>
+    <p>x402 settlements split by resource kind — <span class="mono">buy</span> (BLOCK delivered), <span class="mono">pay</span> (priced actions), <span class="mono">list</span> (listings).</p>
+    <div class="scrollx"><table class="tbl"><thead><tr><th>Resource</th><th>Settled payments</th></tr></thead><tbody id="v-kind"><tr><td colspan="2"><div class="empty">Loading…</div></td></tr></tbody></table></div>
+  </section>
+</main>
+<div id="app-footer"></div>
+<script src="/assets/app.js"></script>
+</body></html>

@@ -47,6 +47,12 @@ class Ledger {
       CREATE INDEX IF NOT EXISTS idx_payments_created ON payments(created_at);
       CREATE INDEX IF NOT EXISTS idx_payments_kind ON payments(kind);
     `);
+    // Additive migration: `block_out` (BLOCK base units delivered by a buy) lets
+    // the dashboard show a REAL BLOCK-denominated volume. Older rows are null.
+    const hasCol = this.db
+      .prepare("SELECT 1 FROM pragma_table_info('payments') WHERE name='block_out'")
+      .get();
+    if (!hasCol) this.db.exec("ALTER TABLE payments ADD COLUMN block_out TEXT");
   }
 
   get(id) {
@@ -76,12 +82,12 @@ class Ledger {
     return this.get(id);
   }
 
-  markReleased(id, { resultTxid, receipt }) {
+  markReleased(id, { resultTxid, receipt, blockOut }) {
     this.db
       .prepare(
-        `UPDATE payments SET status='released', result_txid=?, receipt_json=?, updated_at=? WHERE id=?`,
+        `UPDATE payments SET status='released', result_txid=?, receipt_json=?, block_out=?, updated_at=? WHERE id=?`,
       )
-      .run(resultTxid || null, receipt ? JSON.stringify(receipt) : null, Date.now(), id);
+      .run(resultTxid || null, receipt ? JSON.stringify(receipt) : null, blockOut != null ? String(blockOut) : null, Date.now(), id);
     return this.get(id);
   }
 
@@ -152,10 +158,28 @@ class Ledger {
       `SELECT COUNT(DISTINCT payer) c FROM payments WHERE created_at >= ? AND payer IS NOT NULL AND status IN ${settled}`,
       since24h,
     );
+    // BLOCK delivered (base units, 1e8) — the real BLOCK-denominated volume.
+    const blockSum = (sql, ...a) => {
+      let s = 0n;
+      for (const r of this.db.prepare(sql).all(...a)) {
+        if (r.block_out) { try { s += BigInt(r.block_out); } catch (_) {} }
+      }
+      return s;
+    };
+    const bv24 = blockSum(
+      `SELECT block_out FROM payments WHERE created_at >= ? AND status IN ${settled} AND block_out IS NOT NULL`,
+      since24h,
+    );
+    const bvAll = blockSum(`SELECT block_out FROM payments WHERE status IN ${settled} AND block_out IS NOT NULL`);
     return {
       // micro-USDC (1e6). Divide by 1e6 for USDC at the display edge.
       volume24hUsdcMicro: vol24.toString(),
       volumeAllUsdcMicro: volAll.toString(),
+      // BLOCK base units (1e8) actually delivered over the rail — the headline
+      // "BLOCK volume". Always present (0 on a fresh ledger), so the dashboard
+      // shows real BLOCK figures, not a USDC conversion.
+      blockVolume24h: bv24.toString(),
+      blockVolumeAll: bvAll.toString(),
       transactions24h: tx24,
       transactionsAll: txAll,
       distinctPayers24h: payers24,

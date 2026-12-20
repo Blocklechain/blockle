@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Explorer — Blockle402</title>
+<meta name="description" content="A public explorer of Blockle402 x402 payments — settlements and BLOCK delivery. No account required to view." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' font-weight='700' text-anchor='middle' fill='%2322e39a'%3E402%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/assets/app.css" />
+</head><body data-page="explorer">
+<div id="app-header"></div>
+<main class="wrap">
+  <section class="phead">
+    <span class="eyebrow">Explorer</span>
+    <h1>Blockle402 payment explorer</h1>
+    <p class="lede">Every x402 settlement on the rail, public and account-free. Figures are read straight from the payment ledger — nothing estimated.</p>
+  </section>
+  <section class="grid c3" style="margin-top:8px">
+    <div class="tile"><div class="label">Total x402 payments</div><div class="val" id="ex-tx">—</div><div class="meta">all-time, settled</div></div>
+    <div class="tile"><div class="label">Total volume</div><div class="val" id="ex-vol">—</div><div class="meta">delivered over the rail</div></div>
+    <div class="tile blue"><div class="label">Last 24h</div><div class="val" id="ex-24">—</div><div class="meta">settled payments</div></div>
+  </section>
+  <section class="panel" style="padding:8px 0 0;background:none;border:none">
+    <div class="section-label" style="margin:16px 0 10px">Recent payments</div>
+    <div class="scrollx panel" style="padding:4px 4px">
+      <table class="tbl"><thead><tr><th>Payment</th><th>Kind</th><th>Amount</th><th>Status</th><th>When</th></tr></thead>
+      <tbody id="ex-rows"><tr><td colspan="5"><div class="empty">Loading…</div></td></tr></tbody></table>
+    </div>
+    <p class="faint" style="font-size:12px;margin-top:10px">The USDC leg settles on Base via the x402 facilitator; the BLOCK delivery leg settles on the Blockle chain. The chain itself can't tag x402 payments, so this view is sourced from the rail's signed payment ledger.</p>
+  </section>
+</main>
+<div id="app-footer"></div>
+<script src="/assets/app.js"></script>
+</body></html>

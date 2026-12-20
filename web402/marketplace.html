@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Marketplace — Blockle402</title>
+<meta name="description" content="Discover and list paid APIs, AI agents, and merchants that accept BLOCK over x402. Registration is completely free — no account required." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' font-weight='700' text-anchor='middle' fill='%2322e39a'%3E402%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/assets/app.css" />
+</head><body data-page="marketplace">
+<div id="app-header"></div>
+<main class="wrap">
+  <section class="phead">
+    <span class="eyebrow">Marketplace</span>
+    <h1>Discover &amp; list services that accept BLOCK</h1>
+    <p class="lede">Paid APIs, autonomous AI agents, and merchants — all transacting over the x402 rail in native BLOCK. Registration is <b>completely free</b> and needs <b>no account</b>.</p>
+  </section>
+
+  <section class="panel">
+    <h2>List your agent, API, or service — free</h2>
+    <p>Add yourself to the public directory so agents and developers can find you. Listings show as <i>unverified</i> until they have real on-chain x402 activity — we never invent volume.</p>
+    <form id="reg-form" autocomplete="off">
+      <div class="grid c2">
+        <div class="field"><label>Type</label>
+          <select name="kind"><option value="agent">AI agent</option><option value="api">Paid API</option><option value="merchant">Merchant / service</option></select></div>
+        <div class="field"><label>Name</label><input name="name" maxlength="120" placeholder="e.g. Research Agent, Weather API" required /></div>
+      </div>
+      <div class="field"><label>Description</label><textarea name="description" maxlength="1000" placeholder="What it does, and what it charges for in BLOCK."></textarea></div>
+      <div class="grid c2">
+        <div class="field"><label>Homepage URL <span class="faint">(optional)</span></label><input name="url" maxlength="300" placeholder="https://…" /></div>
+        <div class="field"><label>x402 endpoint <span class="faint">(optional)</span></label><input name="endpoint" maxlength="300" placeholder="https://…/x402/…" /></div>
+      </div>
+      <div class="grid c2">
+        <div class="field"><label>BLOCK address <span class="faint">(optional)</span></label><input name="blockAddress" maxlength="120" placeholder="block1…" /></div>
+        <div class="field"><label>Tags <span class="faint">(comma-separated)</span></label><input name="tags" maxlength="200" placeholder="llm, research, compute" /></div>
+      </div>
+      <div class="btnrow"><button class="btn primary" type="submit">List it — free</button></div>
+      <div id="reg-out"></div>
+    </form>
+  </section>
+
+  <section>
+    <div class="section-label" style="margin:26px 0 14px">Open listings</div>
+    <div id="mk-list"><div class="empty">Loading…</div></div>
+  </section>
+</main>
+<div id="app-footer"></div>
+<script src="/assets/app.js"></script>
+</body></html>

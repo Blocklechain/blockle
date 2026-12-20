@@ -217,7 +217,12 @@ function createApp(overrides = {}) {
       });
     }
 
-    ledger.markReleased(id, { resultTxid: result.txid || null, receipt: result.body });
+    ledger.markReleased(id, {
+      resultTxid: result.txid || null,
+      receipt: result.body,
+      // BLOCK base units delivered by a buy (absent for list/pay) → real volume.
+      blockOut: result.body && result.body.blockOut,
+    });
     return res.status(200).json(result.body);
   }
 
