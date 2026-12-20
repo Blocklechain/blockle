@@ -43,11 +43,11 @@ https://getleadwave.io/list-of-ai-agent-directories. (Skip any that charge or
 require low-value backlinks.)
 
 ## E. MCP registry — MCP SERVER BUILT ✅ (ready to publish; awaiting go)
-The **blockle402 MCP server is built** at `mcp-blockle402/` (`@blockle/mcp-blockle402`)
+The **blockle402 MCP server is built** at `mcp-blockle402/` (`@blocklechain/mcp-blockle402`)
 — tools `discover_services`, `list_service`, `convert_quote`, `get_pay_challenge`,
 `submit_block_payment`, `get_stats`. Smoke-tested against live production; MCP SDK
 API validated. `server.json` is included. To publish:
-1. `npm publish` `@blockle/mcp-blockle402` (public).
+1. `npm publish` `@blocklechain/mcp-blockle402` (public).
 2. Register with the official registry (https://registry.modelcontextprotocol.io)
    via `mcp-publisher` + the included `server.json`; verify the `io.blockle`
    namespace (GitHub/DNS). Glama / mcp.directory ingest automatically; Smithery via
@@ -73,7 +73,7 @@ not a blast. I will NOT send any of these without your explicit go.
 > - x402-compatible — `/.well-known/x402`; BLOCK-native settlement at `/block/pay`
 > - Free, account-free agent/API marketplace + public explorer
 > - Agents self-list in one call (`POST /registry/register`) and discover via `/discovery/listings`
-> - MCP server: `@blockle/mcp-blockle402`
+> - MCP server: `@blocklechain/mcp-blockle402`
 > - Agent/LLM discovery doc: https://402.blockle.org/llms.txt
 >
 > Happy to send anything you need. Thanks!

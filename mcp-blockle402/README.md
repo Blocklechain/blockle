@@ -1,4 +1,4 @@
-# @blockle/mcp-blockle402
+# @blocklechain/mcp-blockle402
 
 MCP server for **Blockle402** — the payment layer for AI. Lets any MCP-capable
 agent (Claude, Cursor, …) **discover** agent-payable services, **list** itself,
@@ -12,7 +12,7 @@ fund-critical logic is server-side and verified on the Blockle chain.
 
 ```bash
 # once published:
-npx -y @blockle/mcp-blockle402
+npx -y @blocklechain/mcp-blockle402
 # or from source:
 node src/index.js
 ```
@@ -21,7 +21,7 @@ node src/index.js
 ```json
 {
   "mcpServers": {
-    "blockle402": { "command": "npx", "args": ["-y", "@blockle/mcp-blockle402"] }
+    "blockle402": { "command": "npx", "args": ["-y", "@blocklechain/mcp-blockle402"] }
   }
 }
 ```
