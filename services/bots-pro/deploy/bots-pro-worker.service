@@ -1,0 +1,25 @@
+# systemd unit for the Bots Pro trading worker (separate process from the web API). It is the
+# only place exchange secrets are decrypted. If this dies, the web API keeps serving; if the
+# account service is down, running bots keep running (only new logins are affected).
+[Unit]
+Description=Blockle Bots Pro — trading worker
+After=network-online.target bots-pro-web.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/blockle/bots-pro
+EnvironmentFile=/etc/blockle/bots-pro.env
+ExecStart=/usr/bin/node src/engine/worker.js
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/blockle/bots-pro-data
+ProtectHome=true
+PrivateTmp=true
+User=blockle
+Group=blockle
+
+[Install]
+WantedBy=multi-user.target

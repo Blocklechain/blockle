@@ -1,0 +1,107 @@
+DRAFT — PENDING LEGAL REVIEW. Not legal advice.
+
+BLOCKLE BOTS PRO — PRIVACY POLICY
+
+Effective date: [effective date — pending]
+Operator: Alienbeing LLC ("Alienbeing", "we", "us")
+Service: Blockle Bots Pro at https://bots.blockle.org
+Contact: [Alienbeing LLC privacy contact — pending]
+
+This Privacy Policy explains what we collect, how we use it, and how we protect it —
+with specific detail on exchange API keys. It is US-oriented and is not legal advice.
+
+1. IDENTITY — NO SEPARATE PASSWORD HERE
+1.1 You access Bots Pro using your existing Blockle account. We do NOT create or
+    store a separate Bots Pro password. Authentication relies on your Blockle
+    account; we receive only the account identifier and session information needed to
+    recognize you and link your subscription and settings.
+
+2. WHAT WE COLLECT
+2.1 Account/identity: your Blockle account identifier and basic contact email.
+2.2 Subscription/billing: your PayPal subscription status and transaction references.
+    Payment card details are handled by PayPal, not by us; we do not store full card
+    numbers.
+2.3 Exchange connection data: the exchange API keys you connect (see Section 3), the
+    exchange name, and the trading data needed to run your bots (balances, open
+    orders, order history, market data).
+2.4 Bot configuration: the strategies, pairs, and parameters you set, and the orders
+    the Service places for you.
+2.5 Technical/usage: IP address, device/browser info, logs, and diagnostics used to
+    operate and secure the Service.
+
+3. EXCHANGE API KEYS — HOW WE HANDLE THEM
+3.1 Scope: we accept trade-only API keys. We never request or use withdrawal or
+    transfer permissions.
+3.2 Encryption at rest: API keys are encrypted at rest using envelope encryption
+    (each key is encrypted with a data key, which is itself protected by a master key
+    held in our key-management system). They are not stored in plaintext.
+3.3 Transient decryption: a key is decrypted only transiently, in memory, inside the
+    trading worker, at the moment it is needed to submit or manage your orders. It is
+    not persisted in decrypted form.
+3.4 Never logged: API keys are never written to logs, error reports, analytics, or
+    support tooling.
+3.5 Masked display: a connected key is never shown back to you in full; at most the
+    last 4 characters are displayed so you can identify it.
+3.6 Where stored: API keys are stored only within Bots Pro systems operated for this
+    Service. We do not sell them, and we do not share them with partners, advertisers,
+    or the affiliate platform.
+3.7 Deletion: you can remove a connected key at any time; removal deletes the stored
+    encrypted key from active systems, subject to routine backup expiry. We also
+    recommend you revoke the key at your exchange.
+
+4. HOW WE USE INFORMATION
+4.1 To authenticate you, run and monitor your bots, place the trade orders you
+    configure, provide support, bill your subscription via PayPal, secure the
+    Service, prevent fraud and abuse, and meet legal obligations.
+4.2 We do not use your exchange keys or trading data for advertising, and we do not
+    sell personal information.
+
+5. SHARING
+5.1 Service providers/subprocessors: we share limited data with providers who help us
+    run the Service (for example, hosting/infrastructure, our key-management system,
+    and PayPal for billing), under contracts limiting their use of the data.
+5.2 Affiliate program: our referral/affiliate program is operated through Dub
+    Partners (dub.co). If you arrive via a referral link, Dub processes referral and
+    conversion data under its own privacy terms. We do NOT share your exchange API
+    keys or trading data with Dub or with partners.
+5.3 Legal/safety: we may disclose information if required by law or to protect rights,
+    safety, or the integrity of the Service.
+5.4 Business transfer: information may transfer as part of a merger, acquisition, or
+    asset sale, subject to this Policy.
+
+6. SECURITY
+6.1 We use technical and organizational measures — including the envelope encryption,
+    transient-decryption, no-logging, and masking practices in Section 3 — to protect
+    your data. No method of transmission or storage is perfectly secure, and you are
+    responsible for keeping your Blockle account and devices secure.
+
+7. RETENTION
+7.1 We keep information for as long as your account/subscription is active and as
+    needed for the purposes above or as required by law, then delete or de-identify
+    it. Encrypted API keys are removed when you disconnect them, subject to backup
+    expiry.
+
+8. YOUR CHOICES AND RIGHTS
+8.1 You may disconnect API keys, update your settings, cancel your subscription, and
+    request access to or deletion of your personal information, subject to legal
+    limits. Depending on where you live, you may have additional rights under
+    applicable state privacy laws; to exercise them, contact us.
+
+9. CHILDREN
+9.1 The Service is not directed to anyone under 18, and we do not knowingly collect
+    their information.
+
+10. INTERNATIONAL USERS
+10.1 The Service is operated from the United States, and information may be processed
+     there. By using the Service you understand your information may be processed in
+     the U.S.
+
+11. CHANGES
+11.1 We may update this Policy; material changes will be noticed, and the effective
+     date above will be revised.
+
+12. CONTACT
+12.1 Privacy questions: [Alienbeing LLC privacy contact — pending],
+     [Alienbeing LLC mailing address — pending].
+
+Trading involves risk of loss. Blockle does not provide financial advice and does not hold customer funds.

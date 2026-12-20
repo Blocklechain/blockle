@@ -1,0 +1,26 @@
+# systemd unit for the Bots Pro web API. Independent failure domain from blockle.org.
+[Unit]
+Description=Blockle Bots Pro — web API (the.blockle.org)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/blockle/bots-pro
+# Secrets come from an EnvironmentFile that is root-only (chmod 600), NOT from the repo and
+# NOT from inline Environment= (which would leak to any local user via `systemctl show`).
+EnvironmentFile=/etc/blockle/bots-pro.env
+ExecStart=/usr/bin/node src/server.js
+Restart=on-failure
+RestartSec=2
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/blockle/bots-pro-data
+ProtectHome=true
+PrivateTmp=true
+User=blockle
+Group=blockle
+
+[Install]
+WantedBy=multi-user.target

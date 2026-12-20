@@ -1,0 +1,26 @@
+# Bots Pro's OWN CI — runs independently of the rest of the monorepo. Lints + tests on every
+# push/PR that touches services/bots-pro/**. It does not build or test blockle.org.
+name: bots-pro-ci
+on:
+  push: { paths: ['services/bots-pro/**'] }
+  pull_request: { paths: ['services/bots-pro/**'] }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: services/bots-pro } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      # Links the shared @blockle/bot-core (file:../bot-core); ccxt is optional and skipped.
+      # Tests also pass without this via the monorepo-relative fallback in src/botcore.js.
+      - name: Install (link shared bot-core)
+        run: npm install --omit=optional --no-audit --no-fund
+      - name: Syntax check
+        run: node --check src/server.js && node --check src/engine/worker.js && node --check ../bot-core/index.js
+      - name: Test (offline, paper mode)
+        env:
+          BOTS_PAPER_ONLY: '1'
+          BOTS_SESSION_SECRET: ci-secret
+          BOTS_ENTITLEMENT_SECRET: ci-ent
+        run: node --test

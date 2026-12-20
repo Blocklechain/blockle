@@ -1,0 +1,22 @@
+{
+  "name": "blockle-bots-pro",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Blockle Bots Pro: paid CEX trading bots (non-custodial, spot only). Standalone; shares only Blockle identity. Affiliates via Dub Partners.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "worker": "node src/engine/worker.js",
+    "seed": "node seed.js",
+    "test": "node --test"
+  },
+  "optionalDependencies": {
+    "ccxt": "^4.5.97"
+  },
+  "dependencies": {
+    "@blockle/bot-core": "file:../bot-core"
+  }
+}

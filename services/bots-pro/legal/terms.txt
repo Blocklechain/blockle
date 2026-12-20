@@ -1,0 +1,120 @@
+DRAFT — PENDING LEGAL REVIEW. Not legal advice.
+
+BLOCKLE BOTS PRO — TERMS OF SERVICE
+
+Effective date: [effective date — pending]
+Operator: Alienbeing LLC ("Alienbeing", "we", "us", "our")
+Service: Blockle Bots Pro, a trading-automation service at https://bots.blockle.org (the "Service")
+Contact: [Alienbeing LLC mailing address — pending]
+
+By creating an account, subscribing to, or using the Service, you agree to these
+Terms of Service (the "Terms"). If you do not agree, do not use the Service.
+
+1. WHAT THE SERVICE IS
+1.1 Blockle Bots Pro is a software subscription that lets you configure automated
+    trading strategies ("bots") that place spot trade orders on cryptocurrency
+    exchanges where YOU hold your own account.
+1.2 The Service is software only. It is not a broker, dealer, exchange, investment
+    adviser, custodian, or money transmitter. We do not give financial, investment,
+    legal, or tax advice, and nothing in the Service is a recommendation to buy,
+    sell, or hold any asset.
+
+2. NON-CUSTODIAL — WE NEVER HOLD YOUR FUNDS
+2.1 The Service is strictly non-custodial. Alienbeing never holds, receives, moves,
+    deposits, withdraws, or takes control of your funds or crypto-assets at any time.
+2.2 You connect your own exchange account by providing an exchange API key. The
+    Service uses that key only to read market/account data and to submit trade
+    orders you have configured, on your behalf.
+2.3 Your funds remain in your own exchange account at all times, under your control
+    and subject to that exchange's terms. We are not a party to, and are not
+    responsible for, your relationship with any exchange.
+
+3. TRADE-ONLY API KEYS
+3.1 You must provide API keys scoped to trading and data access only.
+3.2 We never request, require, or use withdrawal or transfer permissions. If an API
+    key you supply carries withdrawal/transfer rights, we still will not use them,
+    and you are responsible for scoping your keys correctly. We strongly recommend
+    you disable withdrawal permissions on any key you connect.
+
+4. SPOT MARKETS ONLY
+4.1 The Service places spot-market orders only. It does not offer or operate
+    futures, margin, leverage, options, perpetuals, derivatives, lending, or
+    borrowing features. You must not attempt to use the Service to trade such
+    products.
+
+5. NO EARNINGS CLAIMS; RISK OF LOSS
+5.1 We make no promise, projection, or guarantee of profit, income, yield, or
+    return. The Service is not "passive income" and nothing we publish should be
+    read as a predicted or expected return.
+5.2 Trading cryptocurrency involves substantial risk, including the risk of losing
+    some or all of the value you trade. Automated strategies can lose money,
+    including in ways you did not anticipate. You trade at your own risk. Please
+    read the Risk Disclosure.
+
+6. YOUR RESPONSIBILITIES
+6.1 You are solely responsible for: the strategies and parameters you configure; the
+    orders the Service places under your configuration; maintaining your exchange
+    account in good standing; complying with the laws, taxes, and exchange rules
+    that apply to you; and keeping your Blockle account credentials secure.
+6.2 You represent that you are at least 18 and legally able to enter this agreement,
+    and that your use does not violate any sanctions, embargo, or law applicable to
+    you.
+
+7. ACCOUNTS AND IDENTITY
+7.1 Access uses your existing Blockle account. We do not create or store a separate
+    password for Bots Pro. You are responsible for activity under your account.
+
+8. SUBSCRIPTION, BILLING, LAPSE, AND GRACE PERIOD
+8.1 The Service is a recurring USD subscription billed through PayPal and paid to
+    Alienbeing LLC. Fees, billing interval, and any applicable taxes are shown at
+    sign-up. By subscribing you authorize recurring charges until you cancel.
+8.2 You may cancel at any time; your subscription then remains active through the end
+    of the paid period and does not renew. See the Refund Policy for refunds.
+8.3 Grace period on a lapsed payment: if a renewal fails or your subscription lapses,
+    the Service will stop opening NEW positions immediately. Your existing open
+    orders remain in place for 3 days, and we will give you notice. If the lapse is
+    not cured within those 3 days, your bots are paused and open orders placed by the
+    Service are cancelled. The Service NEVER automatically sells, liquidates, or
+    otherwise disposes of your holdings. Your assets stay in your exchange account.
+
+9. CHANGES AND AVAILABILITY
+9.1 We may modify, suspend, or discontinue features, and we may update these Terms;
+    material changes will be noticed, and continued use after they take effect means
+    you accept them.
+9.2 The Service is provided on an "as available" basis. We do not guarantee
+    uninterrupted operation, and exchange outages, latency, API changes, or rate
+    limits may delay or prevent orders.
+
+10. DISCLAIMER OF WARRANTIES
+10.1 TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE SERVICE IS PROVIDED "AS IS" AND "AS
+     AVAILABLE" WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+     MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+11. LIMITATION OF LIABILITY
+11.1 TO THE MAXIMUM EXTENT PERMITTED BY LAW, ALIENBEING WILL NOT BE LIABLE FOR
+     TRADING LOSSES OR FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR
+     EXEMPLARY DAMAGES. OUR TOTAL LIABILITY FOR ANY CLAIM RELATING TO THE SERVICE
+     WILL NOT EXCEED THE SUBSCRIPTION FEES YOU PAID US IN THE 3 MONTHS BEFORE THE
+     EVENT GIVING RISE TO THE CLAIM.
+
+12. INDEMNIFICATION
+12.1 You agree to indemnify and hold Alienbeing harmless from claims arising out of
+     your use of the Service, your trading activity, or your breach of these Terms.
+
+13. TERMINATION
+13.1 You may stop using the Service and cancel at any time. We may suspend or
+     terminate access for breach of these Terms or to comply with law. On
+     termination the non-custodial principle still applies: your funds remain yours
+     in your exchange account.
+
+14. GOVERNING LAW AND DISPUTES
+14.1 These Terms are governed by the laws of [governing-law state — pending], without
+     regard to conflict-of-laws rules. [Dispute-resolution / venue terms — pending
+     legal review.]
+
+15. MISCELLANEOUS
+15.1 These Terms are the entire agreement between you and Alienbeing regarding the
+     Service. If any provision is unenforceable, the rest remains in effect. Our
+     failure to enforce a provision is not a waiver.
+
+Trading involves risk of loss. Blockle does not provide financial advice and does not hold customer funds.

@@ -1,0 +1,9 @@
+# Secrets & local state — never commit.
+.env
+.env.*
+!.env.example
+node_modules/
+*-data/
+bots-pro-data/
+*.log
+.DS_Store

@@ -1,0 +1,81 @@
+DRAFT — PENDING LEGAL REVIEW. Not legal advice.
+
+BLOCKLE BOTS PRO — RISK DISCLOSURE
+
+Effective date: [effective date — pending]
+Operator: Alienbeing LLC
+
+Please read this disclosure carefully before using Blockle Bots Pro (the
+"Service"). It describes material risks of automated spot trading. It is not
+exhaustive, and it is not financial, investment, legal, or tax advice.
+
+1. YOU CAN LOSE MONEY
+1.1 Trading cryptocurrency involves substantial risk, including the risk of losing
+    some or all of the value you trade. Prices can move sharply and without warning.
+    Past performance of any strategy does not indicate future results.
+1.2 We make NO promise, projection, or guarantee of profit, income, yield, or
+    return. The Service is not a source of "passive income" and nothing we publish
+    should be read as an expected or predicted return.
+
+2. NO ADVICE; YOUR DECISIONS
+2.1 The Service is software that executes the strategies and parameters YOU choose.
+    It does not recommend assets, strategies, or trade sizes, and it does not assess
+    whether any strategy is suitable for you. You are responsible for your own
+    decisions and should consider seeking independent professional advice.
+
+3. SPOT ONLY — BUT STILL RISKY
+3.1 The Service places spot-market orders only (no futures, margin, leverage,
+    options, or lending). Spot trading avoids liquidation from borrowed funds, but
+    it is still fully exposed to market price risk and can result in significant
+    loss.
+
+4. AUTOMATION-SPECIFIC RISKS
+4.1 Automated bots act on rules without human judgment. They can place many orders
+    quickly, react to bad or stale data, or behave unexpectedly in volatile or
+    illiquid conditions.
+4.2 A misconfiguration (wrong pair, size, threshold, or interval) can cause
+    unintended trades. You are responsible for reviewing your configuration.
+4.3 Strategy logic that performed one way in the past may perform very differently
+    going forward.
+
+5. TECHNOLOGY, CONNECTIVITY, AND EXECUTION RISK
+5.1 The Service depends on your exchange's API. Exchange outages, maintenance,
+    latency, rate limits, API changes, partial fills, slippage, order rejections,
+    and price gaps can delay, prevent, or alter orders.
+5.2 Internet, server, or software failures on any side may cause missed or duplicate
+    actions. Orders are not guaranteed to execute at a particular time or price.
+
+6. EXCHANGE AND COUNTERPARTY RISK
+6.1 Your funds stay in your own exchange account. The exchange — not Alienbeing — is
+    the custodian and counterparty for your account. Exchange insolvency, freezes,
+    hacks, delistings, or account actions are outside our control and may affect your
+    assets regardless of the Service.
+
+7. API KEY AND SECURITY RISK
+7.1 You connect trade-only API keys. We never request or use withdrawal/transfer
+    permissions. Even so, any credential carries risk if your own systems are
+    compromised. Keep withdrawal permissions disabled and keep your Blockle account
+    secure.
+
+8. LIQUIDITY AND MARKET-STRUCTURE RISK
+8.1 Thin order books can cause large slippage and incomplete fills. Some assets are
+    volatile, manipulated, or may lose essentially all value. Trading pairs can be
+    delisted or halted.
+
+9. REGULATORY AND TAX RISK
+9.1 Laws and regulations affecting crypto trading vary by location and change over
+    time. Trades may have tax consequences. You are solely responsible for
+    determining and meeting your legal and tax obligations.
+
+10. NON-CUSTODIAL; LIMITED ROLE
+10.1 Alienbeing never holds, moves, deposits, or withdraws your funds. Our role is
+     limited to sending trade orders on your behalf under your configuration. We are
+     not responsible for trading losses.
+
+11. ONLY TRADE WHAT YOU CAN AFFORD TO LOSE
+11.1 Do not commit funds you cannot afford to lose. Consider starting small and
+     monitoring results before scaling any strategy.
+
+By using the Service you acknowledge that you have read and understood these risks.
+
+Trading involves risk of loss. Blockle does not provide financial advice and does not hold customer funds.

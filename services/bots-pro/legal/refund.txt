@@ -1,0 +1,66 @@
+DRAFT — PENDING LEGAL REVIEW. Not legal advice.
+
+BLOCKLE BOTS PRO — REFUND POLICY
+
+Effective date: [effective date — pending]
+Operator: Alienbeing LLC
+
+This Refund Policy explains how subscription billing, cancellation, and refunds
+work for Blockle Bots Pro (the "Service"). It is part of our Terms of Service.
+
+1. WHAT YOU ARE PAYING FOR
+1.1 Blockle Bots Pro is a recurring USD software subscription billed through PayPal
+    and paid to Alienbeing LLC. The fee is for access to the software during the
+    billing period. It is not a deposit, an investment, or funds we hold for you.
+1.2 Alienbeing is non-custodial. We never hold your trading funds. Any losses or
+    gains from trading occur in your own exchange account and are not refundable by
+    us.
+
+2. CANCELLATION
+2.1 You may cancel at any time from your account or by contacting us.
+2.2 When you cancel, your subscription stays active through the end of the current
+    paid period and then does not renew. Cancelling stops future charges; it does not
+    , by itself, trigger a refund of the current period.
+
+3. REFUND STANCE
+3.1 Subscription fees are generally non-refundable, including for partial periods,
+    unused time, or periods in which you did not run or profit from a bot.
+3.2 We may, at our discretion, grant a refund or credit — for example, a prompt
+    request shortly after a first charge, a duplicate or clearly erroneous charge, or
+    a billing error on our side. Discretionary refunds are not a waiver of this
+    policy.
+3.3 Where a non-waivable consumer-protection law gives you a refund right, this
+    policy does not limit that right.
+
+4. NO REFUNDS FOR TRADING OUTCOMES
+4.1 We do not refund, reimburse, or compensate for trading losses, slippage, missed
+    trades, exchange outages, API errors, or strategy results. The Service is
+    software that executes your configuration; it does not guarantee any outcome, and
+    we make no earnings claims.
+
+5. LAPSED PAYMENT, GRACE PERIOD, AND YOUR HOLDINGS
+5.1 If a renewal fails or your subscription lapses, the Service stops opening NEW
+    positions immediately.
+5.2 Your existing open orders remain in place for 3 days, and we will give you
+    notice.
+5.3 If the lapse is not cured within those 3 days, your bots are paused and open
+    orders placed by the Service are cancelled.
+5.4 The Service NEVER automatically sells, liquidates, or disposes of your holdings.
+    Your assets remain in your own exchange account under your control. A lapse
+    affects software access only.
+
+6. CHARGEBACKS
+6.1 If you believe a charge is wrong, please contact us first so we can resolve it. A
+    chargeback filed without contacting us may result in suspension of the Service
+    while the dispute is reviewed.
+
+7. HOW TO REQUEST A REFUND
+7.1 Contact us at [Alienbeing LLC support contact — pending] with your account email
+    and the charge in question. We aim to respond within [refund response window —
+    pending].
+
+8. CHANGES
+8.1 We may update this policy; material changes will be noticed and apply to charges
+    made after they take effect.
+
+Trading involves risk of loss. Blockle does not provide financial advice and does not hold customer funds.
