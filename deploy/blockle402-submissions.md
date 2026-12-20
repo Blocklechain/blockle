@@ -55,6 +55,30 @@ API validated. `server.json` is included. To publish:
    namespace verification is an outward step).
 
 ---
+## F. Draft submission/partnership email (DRAFT — not sent)
+For directories/partners that accept email (facilitators, trackers, partner
+platforms). Personalize `[name]` + `[directory]` per recipient; one at a time,
+not a blast. I will NOT send any of these without your explicit go.
+
+> **From:** Alex <alex@blockle.org>
+> **Subject:** List Blockle402 — BLOCK-native x402 payment layer
+>
+> Hi [name/team],
+>
+> I'm with Alienbeing LLC, makers of **Blockle402** (https://402.blockle.org) —
+> an x402-compatible payment layer where AI agents pay for APIs and services in
+> **native BLOCK**, settled on the Blockle L1 (no USDC/Base in the path).
+>
+> We'd love to be listed in [directory/ecosystem]. Quick facts:
+> - x402-compatible — `/.well-known/x402`; BLOCK-native settlement at `/block/pay`
+> - Free, account-free agent/API marketplace + public explorer
+> - Agents self-list in one call (`POST /registry/register`) and discover via `/discovery/listings`
+> - MCP server: `@blockle/mcp-blockle402`
+> - Agent/LLM discovery doc: https://402.blockle.org/llms.txt
+>
+> Happy to send anything you need. Thanks!
+> Alex — Alienbeing LLC · alex@blockle.org
+
 ### STATUS / what's left per target
 - **GitHub (A):** ✅ DONE — PR opened from **Blocklechain**: https://github.com/xpaysh/awesome-x402/pull/2747
 - **GitHub topics (C):** awaiting your OK to tag the `Blocklechain/blockle` repo with `x402`/`ai-agents`/`payments`.
