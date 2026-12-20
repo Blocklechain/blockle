@@ -45,7 +45,7 @@ with the txid. All in native BLOCK.
 
 ## Publishing (operator)
 Publish the npm package, then register with the official MCP registry
-(`mcp-publisher` + `server.json`, namespace `io.blockle` verified via GitHub/DNS).
+(`mcp-publisher` + `server.json`, namespace `org.blockle` verified via DNS/HTTP on blockle.org).
 Glama / mcp.directory ingest from the registry automatically.
 
 A standalone product by Alienbeing LLC, powered by the Blockle blockchain.
