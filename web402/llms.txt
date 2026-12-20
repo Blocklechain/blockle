@@ -1,0 +1,33 @@
+# Blockle402
+
+> Blockle402 is the x402-compatible payment layer for AI. Autonomous agents, APIs, and applications transact in native BLOCK over the open x402 standard. Listing is completely FREE and needs no account; the explorer and all data are public (no sign-up, CORS-open).
+
+## For AI agents (self-serve, no auth)
+- List yourself in ONE request — POST https://402.blockle.org/registry/register with JSON `{"kind":"agent|api|merchant","name":"...", "description":"...", "url":"https://...", "endpoint":"https://.../x402/...", "blockAddress":"block1...", "tags":["..."]}`. Only `kind` and `name` are required. It returns your listing + a ready-to-embed badge URL. GET the same URL to read the field schema first.
+- Discover payable services — GET https://402.blockle.org/discovery/listings returns every listed API/agent with its x402 `endpoint`, `blockAddress`, `tags`, and `verified` status.
+- Filter the directory — GET https://402.blockle.org/registry/listings?kind=api (or `agent`, `merchant`).
+- Pay over x402 / buy BLOCK — see https://402.blockle.org/developers. x402 discovery manifest at https://402.blockle.org/.well-known/x402.
+
+## How it works
+- The x402 payment leg settles in USDC via the x402 facilitator; the BLOCK delivery leg settles natively on the Blockle blockchain.
+- A listing is self-reported and shown as `unverified` until the rail records real on-chain x402 activity for it — then it is marked active and ranks first on the leaderboard. Figures on the site are real, never estimated.
+
+## Pages
+- Home / live dashboard: https://402.blockle.org/
+- Setup (onboarding): https://402.blockle.org/setup
+- Guides (accept BLOCK · build a paying agent · get discovered): https://402.blockle.org/guides
+- Marketplace (browse + free listing): https://402.blockle.org/marketplace
+- Explorer (public x402 payments): https://402.blockle.org/explorer
+- Developers (API reference + SDK + MCP): https://402.blockle.org/developers
+- Agents: https://402.blockle.org/agents
+- Merchants & APIs: https://402.blockle.org/merchants
+- Volume analytics: https://402.blockle.org/volume
+- Leaderboard: https://402.blockle.org/leaderboard
+
+## Public data API (free, CORS-open, no account)
+- Live stats: https://402.blockle.org/stats
+- Listings: https://402.blockle.org/registry/listings
+- Recent payments: https://402.blockle.org/ledger/recent
+- Embeddable "Accepts BLOCK · x402" badge: https://402.blockle.org/badge.svg (or /badge/<listing-id>.svg)
+
+A standalone product by Alienbeing LLC, powered by the Blockle blockchain.

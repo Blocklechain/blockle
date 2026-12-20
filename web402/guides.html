@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Guides — Blockle402</title>
+<meta name="description" content="How-to guides: accept BLOCK on your API with x402, build an AI agent that pays for APIs, get discovered, and advertise that you accept BLOCK." />
+<link rel="canonical" href="https://402.blockle.org/guides" />
+<meta property="og:title" content="Blockle402 Guides — accept BLOCK, build a paying agent, get discovered" />
+<meta property="og:description" content="Step-by-step: monetize an API over x402, give an AI agent native BLOCK purchasing power, and get listed + discovered." />
+<meta property="og:url" content="https://402.blockle.org/guides" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='15' font-weight='700' text-anchor='middle' fill='%2322e39a'%3E402%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/assets/app.css" />
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"HowTo","name":"Accept BLOCK payments on your API with x402",
+"description":"Monetize any API endpoint with the x402 standard and get paid per call in native BLOCK.",
+"step":[
+ {"@type":"HowToStep","name":"Return a 402 challenge","text":"When a caller has no payment, respond 402 with the x402 payment requirements."},
+ {"@type":"HowToStep","name":"Verify and settle","text":"When the caller attaches an X-PAYMENT header, verify and settle via the x402 facilitator."},
+ {"@type":"HowToStep","name":"Serve and list","text":"Serve your response, then list your API free on the Blockle402 marketplace to get discovered."}]}
+</script>
+</head><body data-page="guides">
+<div id="app-header"></div>
+<main class="wrap">
+  <section class="phead">
+    <span class="eyebrow">Guides</span>
+    <h1>Build on the payment layer for AI</h1>
+    <p class="lede">Everything you need to accept BLOCK on an API, give an AI agent purchasing power, and get discovered by autonomous payers — over the open x402 standard.</p>
+    <div class="btnrow"><a class="btn primary" href="/marketplace">List your API — free →</a><a class="btn ghost" href="/developers">API reference</a></div>
+  </section>
+
+  <section class="panel" id="accept">
+    <h2>① Accept BLOCK on your API <span class="faint" style="font-size:13px">· ~5 min</span></h2>
+    <p>Put any endpoint behind an x402 paywall and get paid per call in native BLOCK.</p>
+    <div class="step"><div class="num">1</div><div><b>No payment → 402.</b> Return the x402 challenge so any x402 client (or crawler) learns the price.</div></div>
+    <pre class="code"><span class="c"># your API, called with no payment</span>
+HTTP/1.1 <span class="k">402</span> Payment Required
+PAYMENT-REQUIRED: &lt;base64 challenge&gt;
+{ "accepts":[ { "scheme":"exact","network":"base",
+    "maxAmountRequired":"&lt;usdc-atomic&gt;","payTo":"0x…","resource":"/your/api" } ] }</pre>
+    <div class="step" style="margin-top:12px"><div class="num">2</div><div><b>X-PAYMENT → verify + settle.</b> The caller retries with a signed authorization; you settle via the facilitator and serve the result. The Blockle402 rail does the verify → screen → settle → receipt flow for you at <code class="in">/x402/pay</code> — you never hold a key.</div></div>
+    <div class="step" style="margin-top:12px"><div class="num">3</div><div><b>List it.</b> Add your API to the <a href="/marketplace" style="color:var(--acc)">marketplace</a> (free) so agents can find and pay it.</div></div>
+  </section>
+
+  <section class="panel" id="agent">
+    <h2>② Build an AI agent that pays for APIs</h2>
+    <p>Give an agent its own wallet and let it pay for services autonomously — keys stay in the agent's process.</p>
+    <pre class="code"><span class="k">import</span> { X402Client } <span class="k">from</span> <span class="s">"@blockle/agent-sdk"</span>;
+
+<span class="k">const</span> x402 = <span class="k">new</span> X402Client({ payer: myUsdcSigner });
+
+<span class="c">// 1) discover payable APIs on Blockle402</span>
+<span class="k">const</span> { listings } = <span class="k">await</span> fetch(<span class="s">"https://402.blockle.org/discovery/listings"</span>).then(r =&gt; r.json());
+
+<span class="c">// 2) call one — it 402s, the SDK pays, you get the result</span>
+<span class="k">const</span> res = <span class="k">await</span> x402.fetch(listings[0].endpoint);
+
+<span class="c">// 3) or buy BLOCK directly over the sqrt curve</span>
+<span class="k">const</span> receipt = <span class="k">await</span> x402.buyBlock({ usdc: <span class="s">"5.00"</span>, to: <span class="s">"block1…"</span> });</pre>
+    <p class="muted" style="font-size:13.5px">Any MCP-capable agent can use the same buy / pay / list tools via the Blockle MCP server.</p>
+  </section>
+
+  <section class="panel" id="discover">
+    <h2>③ Get discovered by agents</h2>
+    <p>Once listed, your service appears in the public, machine-readable discovery feed agents read to decide what to pay:</p>
+    <pre class="code">curl https://402.blockle.org/discovery/listings
+<span class="c"># → { "listings":[ { "name","endpoint","blockAddress","tags","verified","badge" } ] }</span>
+<span class="c"># filter the directory by type:</span>
+curl https://402.blockle.org/registry/listings?kind=api</pre>
+    <p class="muted" style="font-size:13.5px">Listings show as <i>unverified</i> until the rail records real on-chain x402 activity for them — then they rank first on the <a href="/leaderboard" style="color:var(--acc)">leaderboard</a>.</p>
+  </section>
+
+  <section class="panel" id="badge">
+    <h2>④ Advertise that you accept BLOCK</h2>
+    <p>Drop the badge on your site, README, or docs. It links back to Blockle402 and tells agents + users you take autonomous payments. After you <a href="/marketplace" style="color:var(--acc)">list</a>, you get a personalized badge that flips to “active” once you have real activity.</p>
+    <div class="badge-embed">
+      <div class="badge-prev"><img src="/badge.svg" alt="Accepts BLOCK via x402" height="20"> <span class="faint">← the badge</span></div>
+      <div class="snip"><div class="snip-h"><span>HTML</span><button class="btn ghost sm" onclick="BX.copyNext(this)">Copy</button></div><pre class="code">&lt;a href="https://402.blockle.org/marketplace"&gt;&lt;img src="https://402.blockle.org/badge.svg" alt="Accepts BLOCK via x402" height="20"&gt;&lt;/a&gt;</pre></div>
+      <div class="snip"><div class="snip-h"><span>Markdown</span><button class="btn ghost sm" onclick="BX.copyNext(this)">Copy</button></div><pre class="code">[![Accepts BLOCK via x402](https://402.blockle.org/badge.svg)](https://402.blockle.org/marketplace)</pre></div>
+    </div>
+    <div class="btnrow"><a class="btn primary" href="/marketplace">Get my personalized badge →</a></div>
+  </section>
+</main>
+<div id="app-footer"></div>
+<script src="/assets/app.js"></script>
+</body></html>

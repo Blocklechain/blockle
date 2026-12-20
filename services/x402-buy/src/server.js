@@ -494,6 +494,32 @@ function createApp(overrides = {}) {
     if (!l) return pub(res).status(404).json({ error: "not found" });
     return pub(res).json(l);
   });
+  // Self-documenting GET so an AI agent that probes the endpoint learns exactly
+  // how to list itself — one free, no-auth POST. (Writes stay POST-only.)
+  app.get("/registry/register", (_req, res) => {
+    pub(res).json({
+      description: "List an AI agent, API, or merchant on Blockle402. Free, no account, no auth.",
+      method: "POST",
+      url: (cfg.publicBaseUrl ? "" : "") + "/registry/register",
+      contentType: "application/json",
+      required: ["kind", "name"],
+      fields: {
+        kind: "agent | api | merchant",
+        name: "string (<=120)",
+        description: "string (<=1000), optional",
+        url: "https URL, optional",
+        endpoint: "https x402 endpoint, optional",
+        blockAddress: "block1… address you receive at, optional",
+        tags: "array of short strings, optional",
+      },
+      example: {
+        kind: "api", name: "My Weather API", description: "Forecasts, paid per call in BLOCK",
+        url: "https://weather.example.com", endpoint: "https://weather.example.com/x402/forecast", tags: ["weather"],
+      },
+      returns: "{ ok:true, listing:{ id, kind, name, verified:false, badge:'/badge/<id>.svg', … } }",
+      discovery: "GET /discovery/listings returns all payable listings for agents.",
+    });
+  });
   // Preflight for the free registration POST.
   app.options("/registry/register", (_req, res) => {
     pub(res).set("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -503,18 +529,63 @@ function createApp(overrides = {}) {
   app.post("/registry/register", (req, res) => {
     try {
       const listing = registry.register(req.body || {});
+      listing.badge = "/badge/" + listing.id + ".svg"; // ready-to-embed badge path
       return pub(res).json({ ok: true, listing });
     } catch (e) {
       return pub(res).status(400).json({ ok: false, error: String(e.message || e) });
     }
   });
 
+  // Agent-facing discovery: the payable listings (agents/APIs with an endpoint),
+  // lean + machine-readable, so an autonomous agent can find services to pay.
+  app.get("/discovery/listings", (_req, res) => {
+    const items = registry
+      .list({ limit: 500 })
+      .filter((l) => l.endpoint || l.url)
+      .map((l) => ({
+        id: l.id, kind: l.kind, name: l.name, endpoint: l.endpoint || null,
+        url: l.url || null, blockAddress: l.blockAddress || null, tags: l.tags,
+        verified: l.verified, badge: `/badge/${l.id}.svg`,
+      }));
+    pub(res).json({ network: cfg.network, rail: "x402", count: items.length, listings: items });
+  });
+
+  // Embeddable "Accepts BLOCK · x402" badge (the advertise-you-accept-BLOCK
+  // flywheel). Per-listing badge reflects verified state; /badge.svg is generic.
+  function badgeSvg(right, color) {
+    const left = "accepts";
+    const cw = 6.6; // approx char width at 11px
+    const lw = 54, rw = Math.max(74, Math.round(right.length * cw) + 24), h = 20, w = lw + rw;
+    const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" role="img" aria-label="accepts ${e(right)}">
+  <rect rx="3" width="${w}" height="${h}" fill="#1b1e24"/>
+  <rect rx="3" x="${lw}" width="${rw}" height="${h}" fill="${color}"/>
+  <rect rx="3" width="${w}" height="${h}" fill="#fff" fill-opacity="0.05"/>
+  <g font-family="Verdana,DejaVu Sans,Geneva,sans-serif" font-size="11">
+    <text x="${lw / 2}" y="14" fill="#cdd3db" text-anchor="middle">${left}</text>
+    <text x="${lw + rw / 2}" y="14" fill="#05251a" text-anchor="middle" font-weight="bold">${e(right)}</text>
+  </g></svg>`;
+  }
+  function sendSvg(res, svg) {
+    res.set("Content-Type", "image/svg+xml; charset=utf-8");
+    res.set("Cache-Control", "public, max-age=300");
+    res.set("Access-Control-Allow-Origin", "*");
+    return res.send(svg);
+  }
+  app.get("/badge.svg", (_req, res) => sendSvg(res, badgeSvg("BLOCK · x402", "#22e39a")));
+  app.get("/badge/:id.svg", (req, res) => {
+    const id = String(req.params.id || "").replace(/\.svg$/i, "");
+    const l = registry.get(id);
+    if (!l) return sendSvg(res, badgeSvg("BLOCK · x402", "#22e39a"));
+    return sendSvg(res, l.verified ? badgeSvg("BLOCK · active", "#22e39a") : badgeSvg("BLOCK · x402", "#5b8cff"));
+  });
+
   app.get("/", (_req, res) =>
     res.json({
       service: "blockle-x402-buy",
       resources: ["/x402/buy", "/x402/list", "/x402/pay"],
-      discovery: ["/x402-resources.json", "/discovery/resources"],
-      blockle402: ["/stats", "/registry/stats", "/registry/listings", "/registry/register"],
+      discovery: ["/x402-resources.json", "/discovery/resources", "/discovery/listings"],
+      blockle402: ["/stats", "/registry/stats", "/registry/listings", "/registry/register", "/badge.svg"],
     }),
   );
 

@@ -5,8 +5,8 @@
 (function () {
   "use strict";
   var NAV = [
-    ["/setup", "Setup"], ["/marketplace", "Marketplace"], ["/explorer", "Explorer"],
-    ["/agents", "Agents"], ["/developers", "Developers"],
+    ["/setup", "Setup"], ["/guides", "Guides"], ["/marketplace", "Marketplace"],
+    ["/explorer", "Explorer"], ["/developers", "Developers"],
   ];
 
   var BX = (window.BX = {});
@@ -44,6 +44,23 @@
     return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); };
   BX.initials = function (s) {
     return String(s || "?").trim().split(/\s+/).slice(0, 2).map(function (w) { return w[0]; }).join("").toUpperCase() || "?";
+  };
+  BX.copyNext = function (btn) {
+    var pre = btn.parentNode.querySelector("pre"); if (!pre) return;
+    var t = pre.textContent;
+    var done = function () { var o = btn.textContent; btn.textContent = "Copied ✓"; setTimeout(function () { btn.textContent = o; }, 1400); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, done); else done();
+  };
+  // Embed snippet block for the "Accepts BLOCK · x402" badge, given a listing id.
+  BX.badgeEmbed = function (id) {
+    var o = location.origin, src = o + "/badge/" + id + ".svg", link = o + "/marketplace";
+    var html = '<a href="' + link + '"><img src="' + src + '" alt="Accepts BLOCK via x402" height="20"></a>';
+    var md = "[![Accepts BLOCK via x402](" + src + ")](" + link + ")";
+    var snip = function (lang, txt) {
+      return '<div class="snip"><div class="snip-h"><span>' + lang + '</span><button class="btn ghost sm" onclick="BX.copyNext(this)">Copy</button></div><pre class="code">' + BX.esc(txt) + "</pre></div>";
+    };
+    return '<div class="badge-embed"><div class="badge-prev"><img src="' + src + '" alt="Accepts BLOCK via x402" height="20"> <span class="faint">← your badge</span></div>' +
+      snip("HTML", html) + snip("Markdown", md) + "</div>";
   };
 
   function header(active) {
@@ -124,8 +141,11 @@
           url: f.url.value, endpoint: f.endpoint.value, blockAddress: f.blockAddress.value, tags: tags }),
       }).then(function (r) {
         out.innerHTML = '<div class="note ok">Listed as <b>' + BX.esc(r.listing.name) + "</b> (" + BX.esc(r.listing.kind) +
-          '). It appears below now; it shows as “active on-chain” once it has real x402 activity.</div>';
+          '). It appears below now; it shows as “active on-chain” once it has real x402 activity.</div>' +
+          '<div class="section-label" style="margin:16px 0 8px">Advertise it — drop this badge on your site</div>' +
+          BX.badgeEmbed(r.listing.id);
         f.reset(); btn.disabled = false; renderList("mk-list", null, "");
+        out.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }).catch(function (e) {
         out.innerHTML = '<div class="note bad">' + BX.esc(String(e.message || e)) + "</div>"; btn.disabled = false;
       });
@@ -198,8 +218,8 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     var page = document.body.getAttribute("data-page") || "";
-    var active = { marketplace: "/marketplace", explorer: "/explorer", agents: "/agents",
-      merchants: "/agents", setup: "/setup", developers: "/developers" }[page] || "";
+    var active = { marketplace: "/marketplace", explorer: "/explorer", agents: "/marketplace",
+      merchants: "/marketplace", setup: "/setup", guides: "/guides", developers: "/developers" }[page] || "";
     var h = document.getElementById("app-header"); if (h) h.innerHTML = header(active);
     var f = document.getElementById("app-footer"); if (f) f.innerHTML = footer();
     if (PAGES[page]) { try { PAGES[page](); } catch (e) { /* page still renders */ } }
