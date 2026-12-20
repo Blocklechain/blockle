@@ -28,6 +28,7 @@ const {
 } = require("./config");
 const { Ledger, paymentIdFromHeader } = require("./ledger");
 const { Registry } = require("./registry");
+const bf = require("./block_facilitator");
 const { loadKyc } = require("./kyc");
 const { quoteBuy, blockToBaseUnits, usdToMicroUsdc, microUsdcToUsd, isKnownCurve, reserveSourceFor } = require("./curve");
 const { readReserveUsd } = require("./reserve");
@@ -580,12 +581,90 @@ function createApp(overrides = {}) {
     return sendSvg(res, l.verified ? badgeSvg("BLOCK · active", "#22e39a") : badgeSvg("BLOCK · x402", "#5b8cff"));
   });
 
+  // ---- BLOCK-NATIVE settlement (Blockle402: pay in BLOCK, no USDC/Base) -----
+  // Verified on the Blockle chain against the node explorer. The agent pays BLOCK
+  // to our receive address and proves it with the txid; if it has no BLOCK it
+  // first converts a listed asset -> BLOCK via Blockle liquidity (see /convert
+  // and the SDK AMM swap). No key here — verification is read-only.
+  // Operator-controlled BLOCK receive address (where agents' BLOCK payments land).
+  // X402_BLOCK_PAYTO wins; else the treasury's BLOCK address. Change it anytime.
+  const blockPayTo = () => (overrides.blockPayTo || process.env.X402_BLOCK_PAYTO || (treasury && treasury.block) || "").trim();
+  const BLOCK_CONFIRMATIONS = Number(process.env.X402_BLOCK_CONFIRMATIONS || 2);
+  const BLOCK_EXPLORER = (process.env.X402_BLOCK_EXPLORER || "https://blockle.org/api/explorer").replace(/\/+$/, "");
+  // Normalized on-chain tx reader (injectable for tests via overrides.blockGetTx).
+  const blockGetTx = overrides.blockGetTx || (async (txid) => {
+    const r = await fetch(`${BLOCK_EXPLORER}/tx/${encodeURIComponent(txid)}`);
+    if (!r.ok) return null;
+    const j = await r.json();
+    const tx = j.tx || j.transaction || j;
+    const outputs = (tx.outputs || []).map((o) => ({ address: o.recipient || o.address || o.to, amount: o.amount }));
+    let confirmations = Number(j.confirmations ?? tx.confirmations ?? NaN);
+    if (!Number.isFinite(confirmations)) {
+      const h = Number(j.height ?? tx.height ?? j.block_height ?? NaN);
+      if (Number.isFinite(h)) {
+        try { const s = await (await fetch(`${BLOCK_EXPLORER}/stats`)).json(); confirmations = Math.max(0, Number(s.height) - h + 1); }
+        catch (_) { confirmations = 0; }
+      } else confirmations = 0;
+    }
+    const from = (tx.inputs && tx.inputs[0] && (tx.inputs[0].address || tx.inputs[0].recipient)) || null;
+    return { outputs, confirmations, from };
+  });
+
+  async function blockPayHandler(req, res) {
+    res.set("Access-Control-Allow-Origin", "*");
+    const src = req.method === "GET" ? req.query : req.body || {};
+    const payTo = blockPayTo();
+    const resource = `${(cfg.publicBaseUrl || "").replace(/\/+$/, "")}/block/pay`;
+    if (!bf.BLOCK_ADDR.test(payTo)) return res.status(503).json({ error: "BLOCK receive address not configured" });
+    let amountBase;
+    try { amountBase = bf.toBaseUnits(src.block != null ? src.block : (src.amount != null ? src.amount : "0.01")); }
+    catch (e) { return res.status(400).json({ error: "invalid BLOCK amount" }); }
+    if (amountBase <= 0n) return res.status(400).json({ error: "amount must be positive" });
+
+    const xp = req.header("X-PAYMENT");
+    if (!xp) {
+      const ch = bf.buildBlockChallenge({
+        payTo, amountBaseUnits: amountBase.toString(), resource,
+        description: String(src.description || "Blockle402 BLOCK-native payment"),
+        network: "blockle", maxTimeoutSeconds: cfg.maxTimeoutSeconds,
+      });
+      res.set("PAYMENT-REQUIRED", ch.header);
+      res.set("Access-Control-Expose-Headers", "PAYMENT-REQUIRED");
+      return res.status(402).json(ch.body);
+    }
+    const pay = bf.parseBlockPayment(xp);
+    if (!pay || !pay.txid) return res.status(400).json({ error: "bad X-PAYMENT (expected a BLOCK txid)" });
+    const id = "blockpay:" + pay.txid;
+    const existing = ledger.get(id);
+    if (existing && existing.status === "released") {
+      return res.json({ ok: true, replay: true, txid: pay.txid, paidBaseUnits: existing.block_out, receipt: id });
+    }
+    ledger.begin({ id, kind: "blockpay", network: "blockle", payTo, request: { resource, amount: amountBase.toString() } });
+    const v = await bf.verifyBlockPayment(blockGetTx, {
+      txid: pay.txid, payTo, minAmountBaseUnits: amountBase.toString(), confirmations: BLOCK_CONFIRMATIONS,
+    });
+    if (!v.ok) return res.status(402).json({ error: `payment not verified: ${v.reason}`, paymentId: id, retryable: true });
+    ledger.markSettled(id, { payer: v.from || pay.from || null, settleTxhash: pay.txid });
+    ledger.markReleased(id, {
+      resultTxid: pay.txid, blockOut: v.amountBaseUnits,
+      receipt: { kind: "blockpay", resource, paidBaseUnits: v.amountBaseUnits, txid: pay.txid, confirmations: v.confirmations },
+    });
+    return res.json({
+      ok: true, kind: "blockpay", resource, payTo, txid: pay.txid,
+      paidBaseUnits: v.amountBaseUnits, paidBlock: Number(v.amountBaseUnits) / 1e8,
+      confirmations: v.confirmations, receipt: id,
+    });
+  }
+  app.get("/block/pay", blockPayHandler);
+  app.post("/block/pay", blockPayHandler);
+
   app.get("/", (_req, res) =>
     res.json({
       service: "blockle-x402-buy",
-      resources: ["/x402/buy", "/x402/list", "/x402/pay"],
+      resources: ["/x402/buy", "/x402/list", "/x402/pay", "/block/pay"],
+      blockNative: { endpoint: "/block/pay", asset: "BLOCK", network: "blockle", payTo: blockPayTo() || null },
       discovery: ["/x402-resources.json", "/discovery/resources", "/discovery/listings"],
-      blockle402: ["/stats", "/registry/stats", "/registry/listings", "/registry/register", "/badge.svg"],
+      blockle402: ["/stats", "/registry/stats", "/registry/listings", "/registry/register", "/badge.svg", "/block/pay"],
     }),
   );
 
