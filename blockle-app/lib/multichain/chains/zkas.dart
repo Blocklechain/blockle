@@ -1524,29 +1524,35 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   @override
   Future<List<Balance>> discoverTokens(String address) async => const [];
 
-  /// The matured-anchor leaf count the node will accept for a spend. The node
-  /// requires the anchor at least the consensus shielded_anchor_depth (600
-  /// blocks, + slack) below the tip; the old flat `tree_size - 200` LEAF margin
-  /// was both too shallow and in the wrong unit, so the node rejected the payment
-  /// ("anchor not final — out of the maturity window"). Convert the block depth
-  /// to leaves via the chain's observed density (total leaves / total DAA from
-  /// the signed manifest) with a 4x safety factor so a density burst can't make
-  /// the anchor too shallow. A too-shallow (or too-deep) anchor is only ever
-  /// REJECTED by the node, never a fund loss. INTERIM: a precise per-block anchor
-  /// needs the mobile engine to expose a depth→leaf index (walletd has it).
-  static int _maturedAnchorLeaves(List<Map<String, dynamic>> segs, int treeSize) {
+  /// The matured-anchor leaf count the node accepts for a spend. The node commits
+  /// a shielded accumulator root ONLY at BLOCK boundaries, and only once it is
+  /// `shielded_anchor_depth` (600, + slack) deep. An arbitrary mid-chain leaf
+  /// count is a root the node never committed, so it rejects the payment as
+  /// "anchor not final (non-canonical source)"; a too-recent one as "out of the
+  /// maturity window". The device's known CANONICAL block boundaries are the
+  /// SIGNED manifest segment frontiers, so anchor at the newest segment boundary
+  /// that is both matured (its end-DAA at least anchor_depth+slack below the tip)
+  /// and within the scanned tree. Returns 0 when none qualifies yet — the engine
+  /// then reports a clear "could not build" instead of a rejected broadcast.
+  /// INTERIM: segment granularity is coarse (~one segment back); a precise finer
+  /// anchor needs the mobile engine to expose per-block boundary leaf counts
+  /// (zkas-walletd keeps exactly such a map).
+  static int _maturedAnchorLeaves(
+      List<Map<String, dynamic>> segs, int treeSize, int tipDaa) {
     const anchorDepthBlocks = 600 + 30; // consensus anchor_depth + slack
-    const safety = 4;
-    var npb = 1.8; // fallback density (leaves per block) if the manifest is empty
-    final lastTo = segs.isNotEmpty ? segs.last['to'] : null;
-    if (lastTo is Map) {
-      final sz = (lastTo['size'] as num?)?.toInt() ?? 0;
-      final da = (lastTo['daa'] as num?)?.toInt() ?? 0;
-      if (sz > 0 && da > 0) npb = sz / da;
+    final cutoffDaa =
+        tipDaa > anchorDepthBlocks ? tipDaa - anchorDepthBlocks : 0;
+    var matured = 0;
+    for (final s in segs) {
+      final to = s['to'];
+      if (to is! Map) continue;
+      final toDaa = (to['daa'] as num?)?.toInt() ?? -1;
+      final toSize = (to['size'] as num?)?.toInt() ?? -1;
+      if (toDaa < 0 || toSize < 0) continue;
+      if (toDaa > cutoffDaa) break; // DAA-ordered; everything after is too recent
+      if (toSize <= treeSize) matured = toSize; // newest matured canonical boundary
     }
-    var margin = (anchorDepthBlocks * npb * safety).ceil();
-    if (margin < 1200) margin = 1200; // ~anchor depth even if density reads low
-    return treeSize > margin ? treeSize - margin : 0;
+    return matured;
   }
 
   @override
@@ -1602,7 +1608,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           if (tipDaa <= 0) {
             throw StateError('the wallet has no confirmed chain position yet; try again after it syncs');
           }
-          final matured = _maturedAnchorLeaves(segs, treeSize);
+          final matured = _maturedAnchorLeaves(segs, treeSize, tipDaa);
           final reqJson = jsonEncode({
             'payees': [
               {'to': req.to, 'amount': amount, 'memo': req.memo ?? ''}
