@@ -1524,6 +1524,31 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   @override
   Future<List<Balance>> discoverTokens(String address) async => const [];
 
+  /// The matured-anchor leaf count the node will accept for a spend. The node
+  /// requires the anchor at least the consensus shielded_anchor_depth (600
+  /// blocks, + slack) below the tip; the old flat `tree_size - 200` LEAF margin
+  /// was both too shallow and in the wrong unit, so the node rejected the payment
+  /// ("anchor not final — out of the maturity window"). Convert the block depth
+  /// to leaves via the chain's observed density (total leaves / total DAA from
+  /// the signed manifest) with a 4x safety factor so a density burst can't make
+  /// the anchor too shallow. A too-shallow (or too-deep) anchor is only ever
+  /// REJECTED by the node, never a fund loss. INTERIM: a precise per-block anchor
+  /// needs the mobile engine to expose a depth→leaf index (walletd has it).
+  static int _maturedAnchorLeaves(List<Map<String, dynamic>> segs, int treeSize) {
+    const anchorDepthBlocks = 600 + 30; // consensus anchor_depth + slack
+    const safety = 4;
+    var npb = 1.8; // fallback density (leaves per block) if the manifest is empty
+    final lastTo = segs.isNotEmpty ? segs.last['to'] : null;
+    if (lastTo is Map) {
+      final sz = (lastTo['size'] as num?)?.toInt() ?? 0;
+      final da = (lastTo['daa'] as num?)?.toInt() ?? 0;
+      if (sz > 0 && da > 0) npb = sz / da;
+    }
+    var margin = (anchorDepthBlocks * npb * safety).ceil();
+    if (margin < 1200) margin = 1200; // ~anchor depth even if density reads low
+    return treeSize > margin ? treeSize - margin : 0;
+  }
+
   @override
   Future<BuiltTx> buildSend(DerivedAccount account, SendRequest req) async {
     if (!_ffi.hasShieldedSend) {
@@ -1540,6 +1565,13 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     }
     final amount = int.tryParse(req.amount) ?? 0;
     if (amount <= 0) throw StateError('Enter an amount greater than zero');
+
+    // Signed manifest (cached / 304-cheap) → observed note density, used below to
+    // pick a matured anchor the node accepts (see _maturedAnchorLeaves).
+    final anchorMf = (await _fetchManifest(await _cacheDirectory()))['segments'];
+    final segs = anchorMf is List
+        ? anchorMf.cast<Map<String, dynamic>>()
+        : const <Map<String, dynamic>>[];
 
     // One serialized send per wallet: the native scanner handle is a single
     // mutable pointer; concurrent build/park/reclaim would race it.
@@ -1570,7 +1602,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           if (tipDaa <= 0) {
             throw StateError('the wallet has no confirmed chain position yet; try again after it syncs');
           }
-          final matured = treeSize > _reorgMargin ? treeSize - _reorgMargin : 0;
+          final matured = _maturedAnchorLeaves(segs, treeSize);
           final reqJson = jsonEncode({
             'payees': [
               {'to': req.to, 'amount': amount, 'memo': req.memo ?? ''}

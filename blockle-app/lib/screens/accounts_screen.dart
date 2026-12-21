@@ -1647,6 +1647,15 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
             helper: 'Leave blank and the wallet picks a sensible fee. '
                 '${_feeHint(widget.chain, c.isEvmChain(widget.chain))}',
           ),
+          BkSpace.gapSm,
+          BkButton.ghost(
+            label: 'Use default fee',
+            icon: Icons.restart_alt_rounded,
+            onPressed: () => setState(() {
+              _feeRate.clear();
+              _error = null;
+            }),
+          ),
           if (_built != null) ...[
             BkSpace.gapXl,
             const BkSectionHeader(
