@@ -235,11 +235,6 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
                     text: 'importwallet file',
                     hint: 'For restoring BTC / LTC / DOGE in Core',
                   ),
-                  BkKeyValue(
-                    label: 'Kaspa & ZKAS',
-                    text: 'From your phrase',
-                    hint: 'Both restore from the recovery phrase / seed above',
-                  ),
                 ],
               ),
             ),
@@ -293,24 +288,6 @@ class _ExportSecretsScreenState extends State<ExportSecretsScreen> {
     }
     final block = r.block;
     if (block != null) out.add(_keyCard('block', block));
-    // Kaspa (KAS): the secp256k1 signing key is held by the on-device native
-    // engine and has no raw-key export path yet — but Kaspa restores fully from
-    // the recovery phrase / seed shown above. Surfaced explicitly so the screen
-    // covers KAS, not just BTC/EVM/SOL.
-    if (mn != null) {
-      out.add(_head('KASPA (KAS)'));
-      out.add(const Padding(
-        padding: EdgeInsets.only(top: BkSpace.md),
-        child: BkNotice(
-          tone: BkTone.info,
-          icon: Icons.key_outlined,
-          message:
-              'Your Kaspa address is restored from the recovery phrase / seed above — '
-              'import that phrase into any Kaspa wallet (Kaspium, KDX, kaspad) to recover '
-              'KAS. Kaspa wallets import a recovery phrase, not a raw private key.',
-        ),
-      ));
-    }
     // ZKas (shielded) has no per-address private key — the seed is the spending
     // backup. Surface the WATCH-ONLY viewing key: it sees the shielded balance +
     // receive history but can never spend. Useful for a watch-only scan or to

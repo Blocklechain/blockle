@@ -36,15 +36,6 @@ bool isBech32Utxo(dynamic s) =>
     RegExp(r'^(bc1|ltc1)[0-9a-z]{20,}$', caseSensitive: false).hasMatch('${s ?? ''}');
 bool isBase58Utxo(dynamic s) =>
     RegExp(r'^[1-9A-HJ-NP-Za-km-z]{25,40}$').hasMatch('${s ?? ''}');
-// Kaspa: `kaspa:` (+ optional testnet/dev/sim prefix) + a bech32 body; ZKas:
-// `zkas:` (shielded, bech32m body). Plausibility only — the native engine does
-// the real validation at build/sign time. These exist so resolveName stops
-// rejecting a valid kaspa:/zkas: address (the bug that failed KAS/ZKAS sends
-// with "could not resolve").
-bool isKaspaAddress(dynamic s) =>
-    RegExp(r'^kaspa(test|dev|sim)?:[0-9a-z]{20,}$', caseSensitive: false).hasMatch('${s ?? ''}');
-bool isZkasAddress(dynamic s) =>
-    RegExp(r'^zkas(test|dev|sim)?:[0-9a-z]{20,}$', caseSensitive: false).hasMatch('${s ?? ''}');
 
 const Set<String> _evmChains = {
   'ethereum', 'base', 'arbitrum', 'optimism', 'polygon', 'bnb', 'avalanche'
@@ -58,10 +49,8 @@ bool isAddressLike(dynamic input, dynamic chain) {
   if (chain == 'block') return isBlockAddress(s);
   if (chain == 'bitcoin' || chain == 'litecoin') return isBech32Utxo(s) || isBase58Utxo(s);
   if (chain == 'dogecoin') return isBase58Utxo(s);
-  if (chain == 'kaspa') return isKaspaAddress(s);
-  if (chain == 'zkas') return isZkasAddress(s);
   // unknown chain: accept the broadest set of plausible shapes
-  return isEvmAddress(s) || isSolAddress(s) || isBlockAddress(s) || isBech32Utxo(s) || isKaspaAddress(s) || isZkasAddress(s);
+  return isEvmAddress(s) || isSolAddress(s) || isBlockAddress(s) || isBech32Utxo(s);
 }
 
 // compare addresses: EVM hex case-insensitive; everything else case-sensitive.
