@@ -94,11 +94,22 @@ JsonRpcFn jsonRpc(String url, {HttpSend send = httpSend, Map<String, String>? he
   };
 }
 
+/// A short suffix carrying the server's error body, so a failed REST call
+/// surfaces WHY (e.g. the node's "insufficient fee") instead of a bare status.
+/// Trimmed and capped so a large body can't bloat the message.
+String _errDetail(String body) {
+  final b = body.trim();
+  if (b.isEmpty) return '';
+  return ': ${b.length > 200 ? '${b.substring(0, 200)}…' : b}';
+}
+
 /// Build an [HttpGetFn] for an Esplora-style base URL. GETs `base + path`.
 HttpGetFn esploraGet(String base, {HttpSend send = httpSend}) {
   return (String path) async {
     final reply = await send(HttpReq('GET', base + path));
-    if (reply.status >= 400) throw StateError('esplora http ${reply.status}');
+    if (reply.status >= 400) {
+      throw StateError('esplora http ${reply.status}${_errDetail(reply.body)}');
+    }
     return reply.body;
   };
 }
@@ -111,7 +122,9 @@ HttpPostFn esploraPost(String base, {HttpSend send = httpSend}) {
   return (String path, String body) async {
     final reply = await send(HttpReq('POST', base + path,
         headers: {'content-type': 'text/plain'}, body: body));
-    if (reply.status >= 400) throw StateError('esplora http ${reply.status}');
+    if (reply.status >= 400) {
+      throw StateError('esplora http ${reply.status}${_errDetail(reply.body)}');
+    }
     return reply.body;
   };
 }

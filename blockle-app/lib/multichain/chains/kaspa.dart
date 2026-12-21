@@ -112,8 +112,15 @@ class KaspaAdapter implements ChainAdapter, TxHistorySource {
     if (amount == null || amount <= 0) throw ArgumentError('Invalid amount');
     // Conservative flat fee (sompi) unless the caller overrides via feeRate. KAS
     // fees are mass-based and tiny for a few inputs; overpaying slightly is safe,
-    // underpaying only risks rejection (not loss). Verified by the first test-send.
-    final fee = int.tryParse(req.feeRate ?? '') ?? 10000;
+    // underpaying risks a node rejection on broadcast (HTTP 400). The fee field
+    // is in SOMPI, so a tiny manual value (e.g. "1" = 1 sompi) is far below the
+    // mass-based minimum and bricks the send — FLOOR it to the sensible default
+    // so a self-defeating entry can't. Blank also uses the default. At ~0.0001
+    // KAS this costs a fraction of a cent; a user wanting priority can still set
+    // a HIGHER value.
+    const feeFloor = 10000; // sompi
+    final userFee = int.tryParse(req.feeRate ?? '');
+    final fee = (userFee == null || userFee < feeFloor) ? feeFloor : userFee;
 
     // Fetch spendable UTXOs from the Kaspa REST indexer.
     final rawUtxos = await get('/addresses/${account.address}/utxos');
