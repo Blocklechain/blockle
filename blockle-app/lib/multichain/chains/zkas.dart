@@ -1644,9 +1644,22 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           // manifest the segment scan built the tree from can be anywhere from fresh
           // to ~12 h behind, so:
           //   • FAST PATH — the manifest tip is already in-window: anchor there
-          //     directly ({block, root, size} from the signed segment), no network.
+          //     directly ({block, size} from the signed segment), no network.
           //   • CATCH-UP — the manifest tip is too deep: advance the tree to the live
           //     tip with gateway pages, then anchor on the node's own in-window state.
+          //
+          // SELF-ANCHOR, not a supplied root. The gateway/manifest expose a FRONTIER
+          // ({size, leaf, ommers}) — `leaf` is the frontier's RIGHTMOST LEAF, NOT the
+          // tree's Merkle root (the root is GlobalTree::from_state(size,leaf,ommers)
+          // .root(), which only the engine can hash). Supplying `leaf` as
+          // anchor_root_hex made build_send recompute its own root and reject the
+          // mismatch ("this wallet's tree disagrees with the signed anchor"). So we
+          // pass an EMPTY anchor_root_hex: the engine then self-anchors, deriving the
+          // canonical root from its OWN matured tree at `matured_leaves`
+          // (witness_path_at). That is byte-identical to the node's root at
+          // `anchor_block_hex` (same WalletDb core the web wallet ships), which the
+          // node validates the bundle against. We still bind the exact in-window
+          // block + leaf count, so a drifted tree fails loudly rather than silently.
           final liveTip = await _gatewayTipDaa();
           if (liveTip <= 0) {
             throw StateError('could not reach the shielded network; try again in a moment');
@@ -1660,7 +1673,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           // Stay a touch inside [600, 27000] for reorg/rounding headroom.
           if (mfTo != null && mfDaa > 0 && mfDepth >= 700 && mfDepth <= 26000) {
             maturedLeaves = (mfTo['size'] as num?)?.toInt() ?? 0;
-            anchorRoot = (mfTo['leaf'] as String?) ?? '';
+            anchorRoot = ''; // self-anchor — engine derives the canonical root
             anchorBlock = (mfTo['block'] as String?) ?? '';
           } else {
             // Page forward from the manifest's newest segment boundary block until
@@ -1691,10 +1704,10 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
             // the block into the sighash and witnesses every input against the root.
             final anchor = await _gatewayTree(liveTip > 800 ? liveTip - 700 : liveTip);
             maturedLeaves = (anchor['size'] as num?)?.toInt() ?? 0;
-            anchorRoot = (anchor['leaf'] as String?) ?? '';
+            anchorRoot = ''; // self-anchor — engine derives the canonical root
             anchorBlock = (anchor['block'] as String?) ?? '';
           }
-          if (maturedLeaves <= 0 || anchorRoot.isEmpty || anchorBlock.isEmpty) {
+          if (maturedLeaves <= 0 || anchorBlock.isEmpty) {
             throw StateError('the network did not return a usable anchor; try again shortly');
           }
           // The engine must have ingested at least up to the anchor's leaf count.
