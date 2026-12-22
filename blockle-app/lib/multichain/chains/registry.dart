@@ -15,6 +15,7 @@ import 'stellar.dart';
 import 'tezos.dart';
 import 'ton.dart';
 import 'kaspa.dart';
+import 'xeris.dart';
 import 'tron.dart';
 import 'utxo.dart';
 import 'xrp.dart';
@@ -475,7 +476,8 @@ class ChainRegistry {
             'tezos',
             'cardano',
             'kaspa',
-            'zkas'
+            'zkas',
+            'xeris'
           ]),
       'block', // BLOCK is always enabled
     };
@@ -598,6 +600,10 @@ class ChainRegistry {
       httpGet: getFor(ep['kaspa']?.api ?? 'https://api.kaspa.org'),
       httpPost: postFor(ep['kaspa']?.api ?? 'https://api.kaspa.org'),
     );
+    // Xeris (XRS) — native coin of the Xeris L1 (non-EVM, Ed25519/base58, Solana
+    // wire format). Reads via the node explorer RPC, submits to the node RPC.
+    adapters['xeris'] =
+        XerisAdapter(host: ep['xeris']?.api ?? 'http://rpc.xerisweb.com');
     // The Blockle-listed small PoW coins. Same adapter, same dialect — the
     // only thing that differs per coin is the base URL and the chain params
     // in utxo.dart.

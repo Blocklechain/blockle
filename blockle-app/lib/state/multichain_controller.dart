@@ -53,6 +53,7 @@ const List<String> kDisplayChains = [
   // coin) and Kaspa (its parent chain).
   'zkas',
   'kaspa',
+  'xeris',
   'ethereum',
   'base',
   'arbitrum',
@@ -122,6 +123,7 @@ const Map<String, String> kChainLabels = {
   'cardano': 'Cardano',
   'kaspa': 'Kaspa',
   'zkas': 'ZKas',
+  'xeris': 'Xeris',
 };
 
 const Map<String, String> kChainTickers = {
@@ -148,6 +150,7 @@ const Map<String, String> kChainTickers = {
   'cardano': 'ADA',
   'kaspa': 'KAS',
   'zkas': 'ZKAS',
+  'xeris': 'XRS',
 };
 
 class MultichainController extends ChangeNotifier {
