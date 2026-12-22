@@ -1,0 +1,79 @@
+name: Build ZKas Engine (xcframework)
+
+# Rebuilds ZkasMobile.xcframework (the on-device ZKas/Kaspa native engine) from
+# source on a macOS runner (which has Xcode), then publishes it as a release asset
+# the iOS TestFlight workflow downloads. The engine's Rust source is not in this
+# repo; it lives in the private mirror Blocklechain/zkas-engine-src, cloned here
+# with the ZKAS_ENGINE_TOKEN secret (a read-only token for that repo).
+#
+# Run this (Actions ▸ "Build ZKas Engine" ▸ Run workflow) whenever the engine
+# changes, then point the TestFlight workflow's "Fetch ZKas/Kaspa native engine"
+# step at the tag it publishes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to publish ZkasMobile.xcframework.zip to
+        default: zkas-mobile-engine-v9
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout blockle (for the build script + podspec)
+        uses: actions/checkout@v4
+
+      - name: Clone engine source (private mirror)
+        env:
+          ENGINE_TOKEN: ${{ secrets.ZKAS_ENGINE_TOKEN }}
+        run: |
+          set -eo pipefail
+          if [ -z "$ENGINE_TOKEN" ]; then
+            echo "::error::ZKAS_ENGINE_TOKEN secret is not set — add a read-only token for Blocklechain/zkas-engine-src"
+            exit 1
+          fi
+          git clone --depth 1 \
+            "https://x-access-token:${ENGINE_TOKEN}@github.com/Blocklechain/zkas-engine-src.git" \
+            "$RUNNER_TEMP/rusty"
+          echo "engine source at $RUNNER_TEMP/rusty"
+
+      - name: Rust toolchain + iOS targets
+        run: |
+          set -eo pipefail
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustc --version
+
+      - name: Install cbindgen
+        run: cargo install cbindgen --version 0.29.4 --locked || cargo install cbindgen
+
+      - name: Build xcframework (single-threaded proving engine)
+        working-directory: blockle-app/ios/zkas_mobile_ffi
+        env:
+          ZKAS_RUSTY_DIR: ${{ runner.temp }}/rusty
+        run: |
+          set -eo pipefail
+          ./build-zkas-xcframework.sh
+          test -d ZkasMobile.xcframework/ios-arm64 || { echo "::error::device slice missing"; exit 1; }
+          test -d ZkasMobile.xcframework/ios-arm64-simulator || { echo "::error::sim slice missing"; exit 1; }
+          rm -f ZkasMobile.xcframework.zip
+          ditto -c -k --keepParent ZkasMobile.xcframework ZkasMobile.xcframework.zip
+          ls -lh ZkasMobile.xcframework.zip
+
+      - name: Publish xcframework to release
+        working-directory: blockle-app/ios/zkas_mobile_ffi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          set -eo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes "ZKas mobile engine (single-threaded Orchard proving — fixes the iOS multicore proving hang)."
+          gh release upload "$TAG" ZkasMobile.xcframework.zip --repo "$GITHUB_REPOSITORY" --clobber
+          echo "published $TAG"

@@ -1726,8 +1726,17 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
             'anchor_root_hex': anchorRoot,
             'anchor_block_hex': anchorBlock,
           });
+          // Generating the Halo 2 zero-knowledge proof. Single-threaded on-device
+          // it is seconds, not the old multicore hang — but it is the slowest step,
+          // so surface it rather than leave a blank spinner, and bound it so a future
+          // regression fails legibly instead of looping forever with no error.
+          _progress.emit(const ZkasScanProgress('Proving payment', 0, 1));
           toWorker.send(['build_send', root, reqJson]);
-          final r = await _expectOp(next, 'op_json');
+          final r = await _expectOp(next, 'op_json').timeout(
+            const Duration(minutes: 4),
+            onTimeout: () => throw StateError(
+                'proving the payment timed out on this device; please try again'),
+          );
           final out = jsonDecode(r[1] as String) as Map<String, dynamic>;
           if (out['error'] != null) {
             throw StateError('could not build the payment: ${out['error']}');
