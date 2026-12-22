@@ -238,6 +238,13 @@ void _zkasScanIsolate(SendPort toMain) {
           toMain.send(const ['op_ok']);
         case 'tip_info':
           toMain.send(['op_tip', ffi!.scannerTreeSize(handle!), ffi!.lastDaa(handle!)]);
+        case 'ingest_page':
+          // One gateway page of live blocks past the manifest tip. rc 0 = applied,
+          // 1 = reorged (nothing ingested). Advances the tree toward the chain tip
+          // so a matured anchor can land inside the consensus maturity window.
+          final pbytes =
+              (m[1] as TransferableTypedData).materialize().asUint8List();
+          toMain.send(['op_int', ffi!.ingestPage(handle!, pbytes)]);
         case 'spendable':
           final notes = ffi!.spendableNotes(handle!, m[1] as int);
           toMain.send(['op_json', jsonEncode([
@@ -321,6 +328,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     this.explorerBase = '',
     this.chainFilesBase = 'https://zkas.info/shielded-chain',
     this.submitRelayBase = 'https://the.blockle.org/zkas',
+    this.gatewayBase = 'https://the.blockle.org/zkas-gw',
     Future<Directory?> Function()? cacheRoot,
     http.Client? httpClient,
   })  : _ffiOverride = ffi,
@@ -332,12 +340,16 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   /// `$submitRelayBase/api/shielded/submit`; the relay wraps + forwards it to a
   /// zkasd node. No secret; it only broadcasts already-proven bytes.
   final String submitRelayBase;
-  final http.Client _http;
 
-  /// How many of the newest leaves to treat as UNMATURED when selecting a spend
-  /// anchor. A spend roots at `tree_size - this`, comfortably behind any plausible
-  /// reorg so the anchor is one every honest node already agrees on.
-  static const int _reorgMargin = 200;
+  /// The shielded chain gateway (chain_gateway) — the node's public shielded
+  /// reads over HTTPS. The signed manifest/segments only reach ~12 h behind the
+  /// tip, but the consensus maturity window is ~[600, 27000] blocks, so after the
+  /// Oct-2026 security fork a manifest-only anchor is "out of the maturity window".
+  /// The gateway closes the gap: `/tip` (live DAA), `/blocks?after=<hash>` (the
+  /// recent pages the engine ingests to advance its tree), and `/tree?below=<daa>`
+  /// (the node-authoritative in-window anchor {size, leaf}). Public chain data only.
+  final String gatewayBase;
+  final http.Client _http;
 
   /// A pending (parked) spend older than this many DAA with no sign of landing is
   /// reclaimed. Set well beyond mempool lifetime so "old and unseen" means dropped;
@@ -1537,22 +1549,48 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   /// INTERIM: segment granularity is coarse (~one segment back); a precise finer
   /// anchor needs the mobile engine to expose per-block boundary leaf counts
   /// (zkas-walletd keeps exactly such a map).
-  static int _maturedAnchorLeaves(
-      List<Map<String, dynamic>> segs, int treeSize, int tipDaa) {
-    const anchorDepthBlocks = 600 + 30; // consensus anchor_depth + slack
-    final cutoffDaa =
-        tipDaa > anchorDepthBlocks ? tipDaa - anchorDepthBlocks : 0;
-    var matured = 0;
-    for (final s in segs) {
-      final to = s['to'];
-      if (to is! Map) continue;
-      final toDaa = (to['daa'] as num?)?.toInt() ?? -1;
-      final toSize = (to['size'] as num?)?.toInt() ?? -1;
-      if (toDaa < 0 || toSize < 0) continue;
-      if (toDaa > cutoffDaa) break; // DAA-ordered; everything after is too recent
-      if (toSize <= treeSize) matured = toSize; // newest matured canonical boundary
+  /// The live tip DAA score from the chain gateway (`/tip`). 0 on any failure.
+  Future<int> _gatewayTipDaa() async {
+    try {
+      final resp = await _http
+          .get(Uri.parse('$gatewayBase/tip'))
+          .timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) return 0;
+      final j = jsonDecode(resp.body) as Map<String, dynamic>;
+      return (j['virtual_daa_score'] as num?)?.toInt() ?? 0;
+    } catch (_) {
+      return 0;
     }
-    return matured;
+  }
+
+  /// The node's shielded tree frontier at/below [belowDaa] (`/tree?below=`):
+  /// `{block, daa, size, leaf, ommers}` — the matured anchor a spend roots at.
+  Future<Map<String, dynamic>> _gatewayTree(int belowDaa) async {
+    final resp = await _http
+        .get(Uri.parse('$gatewayBase/tree?below=$belowDaa'))
+        .timeout(const Duration(seconds: 20));
+    if (resp.statusCode != 200) {
+      throw StateError('anchor lookup failed (HTTP ${resp.statusCode})');
+    }
+    return jsonDecode(resp.body) as Map<String, dynamic>;
+  }
+
+  /// One gateway page of live blocks after [after] (`/blocks?after=&limit=`), in
+  /// the engine's `ingest_page` wire format, with the next cursor + at-tip flag
+  /// the gateway names in its `x-next-after` / `x-at-tip` response headers.
+  Future<({Uint8List bytes, String? nextAfter, bool atTip})> _gatewayPage(
+      String after, int limit) async {
+    final resp = await _http
+        .get(Uri.parse('$gatewayBase/blocks?after=$after&limit=$limit'))
+        .timeout(const Duration(seconds: 30));
+    if (resp.statusCode != 200) {
+      throw StateError('page fetch failed (HTTP ${resp.statusCode})');
+    }
+    return (
+      bytes: resp.bodyBytes,
+      nextAfter: resp.headers['x-next-after'],
+      atTip: resp.headers['x-at-tip'] == '1',
+    );
   }
 
   @override
@@ -1572,8 +1610,8 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     final amount = int.tryParse(req.amount) ?? 0;
     if (amount <= 0) throw StateError('Enter an amount greater than zero');
 
-    // Signed manifest (cached / 304-cheap) → observed note density, used below to
-    // pick a matured anchor the node accepts (see _maturedAnchorLeaves).
+    // Signed manifest (cached / 304-cheap): its newest segment boundary is the
+    // tree position the scan reached, and the starting cursor for gateway paging.
     final anchorMf = (await _fetchManifest(await _cacheDirectory()))['segments'];
     final segs = anchorMf is List
         ? anchorMf.cast<Map<String, dynamic>>()
@@ -1600,22 +1638,80 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           final pending = await _loadPendingSends();
           toWorker.send(['reapply_pending', jsonEncode(pending)]);
           await _expectOp(next, 'op_ok');
-          // Tip tree size + DAA → a matured anchor behind the reorg margin.
+          // ANCHOR (post Oct-2026 security fork): a shielded spend's anchor must sit
+          // inside the consensus maturity window (~[600, 27000] blocks below the
+          // tip) or the node rejects it as "out of the maturity window". The signed
+          // manifest the segment scan built the tree from can be anywhere from fresh
+          // to ~12 h behind, so:
+          //   • FAST PATH — the manifest tip is already in-window: anchor there
+          //     directly ({block, root, size} from the signed segment), no network.
+          //   • CATCH-UP — the manifest tip is too deep: advance the tree to the live
+          //     tip with gateway pages, then anchor on the node's own in-window state.
+          final liveTip = await _gatewayTipDaa();
+          if (liveTip <= 0) {
+            throw StateError('could not reach the shielded network; try again in a moment');
+          }
+          final mfTo = segs.isNotEmpty ? (segs.last['to'] as Map?) : null;
+          final mfDaa = (mfTo?['daa'] as num?)?.toInt() ?? 0;
+          final mfDepth = liveTip - mfDaa;
+          int maturedLeaves;
+          String anchorRoot;
+          String anchorBlock;
+          // Stay a touch inside [600, 27000] for reorg/rounding headroom.
+          if (mfTo != null && mfDaa > 0 && mfDepth >= 700 && mfDepth <= 26000) {
+            maturedLeaves = (mfTo['size'] as num?)?.toInt() ?? 0;
+            anchorRoot = (mfTo['leaf'] as String?) ?? '';
+            anchorBlock = (mfTo['block'] as String?) ?? '';
+          } else {
+            // Page forward from the manifest's newest segment boundary block until
+            // the engine's tree reaches the tip, then take the node's in-window anchor.
+            var cursor = mfTo?['block'] as String?;
+            if (cursor != null && cursor.isNotEmpty) {
+              _progress.emit(const ZkasScanProgress('Catching up', 0, 1));
+              for (var i = 0; i < 400; i++) {
+                final page = await _gatewayPage(cursor!, 1000);
+                toWorker.send([
+                  'ingest_page',
+                  TransferableTypedData.fromList([page.bytes])
+                ]);
+                final pr = await _expectOp(next, 'op_int');
+                if ((pr[1] as int) == 1) {
+                  throw StateError(
+                      'the shielded chain reorged while syncing — please try the send again');
+                }
+                if (page.atTip ||
+                    page.nextAfter == null ||
+                    page.nextAfter!.isEmpty) {
+                  break;
+                }
+                cursor = page.nextAfter;
+              }
+            }
+            // /tree gives {block, leaf (root), size} ~700 blocks deep; build binds
+            // the block into the sighash and witnesses every input against the root.
+            final anchor = await _gatewayTree(liveTip > 800 ? liveTip - 700 : liveTip);
+            maturedLeaves = (anchor['size'] as num?)?.toInt() ?? 0;
+            anchorRoot = (anchor['leaf'] as String?) ?? '';
+            anchorBlock = (anchor['block'] as String?) ?? '';
+          }
+          if (maturedLeaves <= 0 || anchorRoot.isEmpty || anchorBlock.isEmpty) {
+            throw StateError('the network did not return a usable anchor; try again shortly');
+          }
+          // The engine must have ingested at least up to the anchor's leaf count.
           toWorker.send(const ['tip_info']);
           final tipMsg = await _expectOp(next, 'op_tip');
           final treeSize = tipMsg[1] as int;
-          final tipDaa = tipMsg[2] as int;
-          if (tipDaa <= 0) {
-            throw StateError('the wallet has no confirmed chain position yet; try again after it syncs');
+          if (treeSize < maturedLeaves) {
+            throw StateError(
+                'the wallet is still catching up to the network — try again in a moment');
           }
-          final matured = _maturedAnchorLeaves(segs, treeSize, tipDaa);
           final reqJson = jsonEncode({
             'payees': [
               {'to': req.to, 'amount': amount, 'memo': req.memo ?? ''}
             ],
-            'matured_leaves': matured,
-            // Self-anchor: the engine uses its own matured root (no manifest root
-            // to fetch); the node is the final authority. anchor_root_hex omitted.
+            'matured_leaves': maturedLeaves,
+            'anchor_root_hex': anchorRoot,
+            'anchor_block_hex': anchorBlock,
           });
           toWorker.send(['build_send', root, reqJson]);
           final r = await _expectOp(next, 'op_json');
@@ -1623,7 +1719,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           if (out['error'] != null) {
             throw StateError('could not build the payment: ${out['error']}');
           }
-          out['submittedDaa'] = tipDaa;
+          out['submittedDaa'] = liveTip;
           built = out;
         },
       );
