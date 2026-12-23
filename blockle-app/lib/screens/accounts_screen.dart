@@ -1513,6 +1513,44 @@ class _MultiSendScreenState extends State<MultiSendScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // ZKas builds a shielded send on-device (scan → catch-up to tip →
+          // Halo2 proof), which can take a bit. Surface the live PHASE instead of
+          // a blank spinner so a long step reads as progress, not a hang.
+          if (_busy && widget.chain == 'zkas') ...[
+            StreamBuilder<ZkasScanProgress?>(
+              stream: ZkasAdapter.scanProgressStream,
+              initialData: ZkasAdapter.scanProgress,
+              builder: (context, snap) {
+                final p = snap.data;
+                final label = p == null
+                    ? 'Preparing…'
+                    : (p.total > 1 ? '${p.phase}… ${p.done}/${p.total}' : '${p.phase}…');
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2)),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text(label)),
+                      ]),
+                      if (p != null && p.total > 1) ...[
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(value: p.fraction),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            ),
+          ],
           if (_error != null) ...[
             BkErrorBanner(
               message: _error!,

@@ -1704,7 +1704,11 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           // note an unconfirmed send already spent.
           final pending = await _loadPendingSends();
           toWorker.send(['reapply_pending', jsonEncode(pending)]);
-          await _expectOp(next, 'op_ok');
+          await _expectOp(next, 'op_ok').timeout(
+            const Duration(seconds: 30),
+            onTimeout: () => throw StateError(
+                'the wallet stopped responding while preparing the send; please try again'),
+          );
           // ANCHOR (post Oct-2026 security fork): a shielded spend's anchor must sit
           // inside the consensus maturity window (~[600, 27000] blocks below the
           // tip) or the node rejects it as "out of the maturity window". The signed
@@ -1747,18 +1751,30 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
             // the engine's tree reaches the tip, then take the node's in-window anchor.
             var cursor = mfTo?['block'] as String?;
             if (cursor != null && cursor.isNotEmpty) {
-              _progress.emit(const ZkasScanProgress('Catching up', 0, 1));
+              // Rough page estimate (~1000 blocks/page) for a real progress bar so
+              // a long catch-up isn't a blank spinner.
+              final estPages = mfDaa > 0
+                  ? ((liveTip - mfDaa) / 1000).ceil().clamp(1, 400)
+                  : 1;
+              _progress.emit(ZkasScanProgress('Catching up', 0, estPages));
               for (var i = 0; i < 400; i++) {
                 final page = await _gatewayPage(cursor!, 1000);
                 toWorker.send([
                   'ingest_page',
                   TransferableTypedData.fromList([page.bytes])
                 ]);
-                final pr = await _expectOp(next, 'op_int');
+                // Bound the wait on the native ingest so a stalled worker fails
+                // with a clear message instead of an eternal spinner.
+                final pr = await _expectOp(next, 'op_int').timeout(
+                  const Duration(seconds: 90),
+                  onTimeout: () => throw StateError(
+                      'syncing the shielded chain stalled on this device; please try the send again'),
+                );
                 if ((pr[1] as int) == 1) {
                   throw StateError(
                       'the shielded chain reorged while syncing — please try the send again');
                 }
+                _progress.emit(ZkasScanProgress('Catching up', i + 1, estPages));
                 if (page.atTip ||
                     page.nextAfter == null ||
                     page.nextAfter!.isEmpty) {
@@ -1779,7 +1795,11 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           }
           // The engine must have ingested at least up to the anchor's leaf count.
           toWorker.send(const ['tip_info']);
-          final tipMsg = await _expectOp(next, 'op_tip');
+          final tipMsg = await _expectOp(next, 'op_tip').timeout(
+            const Duration(seconds: 30),
+            onTimeout: () => throw StateError(
+                'the wallet stopped responding while syncing; please try the send again'),
+          );
           final treeSize = tipMsg[1] as int;
           if (treeSize < maturedLeaves) {
             throw StateError(
@@ -1811,6 +1831,13 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           out['submittedDaa'] = liveTip;
           built = out;
         },
+      ).timeout(
+        // Final safety net: the individual steps (scan, catch-up paging, proving)
+        // each have their own bound; this guarantees the whole build can NEVER
+        // spin forever with no feedback — the earlier "eternal load, no error".
+        const Duration(minutes: 8),
+        onTimeout: () => throw StateError(
+            'the send timed out while syncing to the network; please try again'),
       );
       final b = built;
       if (b == null) throw StateError('the send could not be built');
