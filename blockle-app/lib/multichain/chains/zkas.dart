@@ -512,11 +512,31 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     final segs = (mf['segments'] as List).cast<Map<String, dynamic>>();
     final tip = segs.isEmpty ? '' : segs.last['file'] as String;
 
+    // The hook that runs on the LIVE scanner after all segments, before finish.
+    // SEND passes its own (anchor + build). A pure BALANCE scan gets one that
+    // pages the live window past the signed-manifest tip, so notes received in
+    // the manifest's ~12 h trailing lag are counted (see [_pageLiveWindow]) — the
+    // segment scan alone would show 0 for funds that are on-chain but too recent
+    // to be in a signed segment. Gated on the engine actually having page ingest
+    // and on there genuinely being a live window; otherwise null (segment-only,
+    // exactly the previous behaviour — fail-safe for old engines / offline).
+    Future<void> Function(SendPort, Future<dynamic> Function())? effectiveOp =
+        preFinishOp;
+    if (preFinishOp == null && segs.isNotEmpty && _ffi.hasIngestPage) {
+      final mfDaa = ((segs.last['to'] as Map?)?['daa'] as num?)?.toInt() ?? 0;
+      final liveTip = await _gatewayTipDaa(); // 0 on any failure (offline)
+      if (liveTip > mfDaa) {
+        effectiveOp = (toWorker, next) => _pageLiveWindow(toWorker, next, segs);
+      }
+    }
+
     // Serve a memoized result if nothing changed. After _loadMemo this also
     // fires on the FIRST call of a fresh launch, so an unchanged chain tip costs
     // a single (conditional) manifest GET instead of any scan.
-    // A SEND op needs a LIVE scanner, so it never takes the memo short-circuit.
-    if (preFinishOp == null &&
+    // A SEND op — or a balance scan with a live window to page in — needs a LIVE
+    // scanner, so it never takes the memo short-circuit (the memo would hide the
+    // recent-receipt delta). The memo still serves the offline / at-tip case.
+    if (effectiveOp == null &&
         _memoAddress == address &&
         _memoTip == tip &&
         _memoSompi != null) {
@@ -633,7 +653,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           onSnapshot: (uptoIndex, cpBytes, treeSize, leaf) => _persistCheckpoint(
               dir, address, segs, uptoIndex, cpBytes, treeSize, leaf),
           onHistory: (blob) => _mergeHistory(dir, address, blob),
-          preFinishOp: preFinishOp,
+          preFinishOp: effectiveOp,
         );
       } finally {
         await prefetch; // let the prefetcher settle before the pass returns
@@ -1591,6 +1611,53 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
       nextAfter: resp.headers['x-next-after'],
       atTip: resp.headers['x-at-tip'] == '1',
     );
+  }
+
+  /// Advance a BALANCE scanner from the signed-manifest tip to the live chain tip
+  /// by paging the gateway's recent blocks (`ingest_page`) after the segment scan.
+  ///
+  /// WHY THIS EXISTS: the signed manifest/segments trail the live tip by up to
+  /// ~12 h (one `segment_daa` window). The segment scan alone therefore stops at
+  /// the manifest tip, so a note RECEIVED in that trailing window is invisible to
+  /// the displayed balance — the wallet shows 0 for funds that are safely on-chain
+  /// (verified: a watch-only FVK scan of just the live window surfaced a real
+  /// balance the segment scan missed). This pages those recent blocks into the
+  /// live scanner so recent receipts are counted. It mirrors the SEND path's
+  /// catch-up, but for DISPLAY balance: the credited notes may not be spendable
+  /// yet (a spend's anchor must be matured, ≥600 blocks deep) — that is expected;
+  /// received-but-not-yet-spendable is still balance the user owns.
+  ///
+  /// Best-effort and fail-SAFE: any gateway error just stops paging and leaves the
+  /// balance at the manifest tip (the previous behaviour) rather than failing the
+  /// whole scan; a gateway-signalled reorg (rc 1) stops too, so the uncertain tail
+  /// is never folded into the balance.
+  Future<void> _pageLiveWindow(
+    SendPort toWorker,
+    Future<dynamic> Function() next,
+    List<Map<String, dynamic>> segs,
+  ) async {
+    final mfTo = segs.isNotEmpty ? (segs.last['to'] as Map?) : null;
+    var cursor = mfTo?['block'] as String?;
+    if (cursor == null || cursor.isEmpty) return;
+    _progress.emit(const ZkasScanProgress('Syncing recent', 0, 1));
+    for (var i = 0; i < 400; i++) {
+      ({Uint8List bytes, String? nextAfter, bool atTip}) page;
+      try {
+        page = await _gatewayPage(cursor!, 1000);
+      } catch (_) {
+        return; // offline / gateway down — keep the segment-tip balance
+      }
+      toWorker.send([
+        'ingest_page',
+        TransferableTypedData.fromList([page.bytes]),
+      ]);
+      final pr = await _expectOp(next, 'op_int');
+      if ((pr[1] as int) == 1) return; // reorged — don't fold the uncertain tail in
+      if (page.atTip || page.nextAfter == null || page.nextAfter!.isEmpty) {
+        return;
+      }
+      cursor = page.nextAfter;
+    }
   }
 
   @override
