@@ -11,6 +11,7 @@ import 'state/swap_controller.dart';
 import 'state/wallet_controller.dart';
 import 'state/liquidity_controller.dart';
 import 'state/dev_settings.dart';
+import 'controllers/marketplace_controller.dart';
 import 'services/local_notifications.dart';
 import 'services/background_sync.dart';
 import 'theme.dart';
@@ -20,6 +21,8 @@ import 'multichain/chains/chain_adapter.dart' show AssetRef;
 import 'screens/asset_detail_screen.dart';
 import 'screens/onboarding.dart';
 import 'screens/home.dart';
+import 'screens/pay/pay_inbox.dart';
+import 'multichain/pay_uri.dart';
 import 'screens/wallet/wallet_widgets.dart' show WalletAssetDetail;
 import 'widgets/blockle_3d_logo.dart';
 
@@ -93,8 +96,10 @@ void main() {
         ChangeNotifierProvider<BotsController>(
           create: (ctx) => BotsController(ctx.read<MultichainController>()),
         ),
-        // Cross-chain atomic-swap suite (preview; fail-closed until the relay +
-        // HTLC contracts are deployed). Drives refunds of any expired locks.
+        // Cross-chain swap suite (preview; fail-closed). Custodial /
+        // relayer-settled: a Blockle relayer escrows both deposits and pays
+        // both sides out — NOT a trustless on-chain atomic swap. Drives
+        // refunds of any expired/unfilled orders on resume.
         ChangeNotifierProvider<SwapController>(
           create: (ctx) => SwapController(ctx.read<MultichainController>())..init(),
         ),
@@ -114,6 +119,13 @@ void main() {
         ChangeNotifierProvider<LiquidityService>.value(value: LiquidityService.instance),
         // Developer mode gate (off by default) — Developer Tools + testnets.
         ChangeNotifierProvider<DevSettings>.value(value: DevSettings.instance),
+        // The in-app Marketplace: live business directory (categories + stores)
+        // from blockle.org/api/market/*. Created lazily and left unloaded until
+        // the user opens the Market tab, so it never touches device location at
+        // app launch (IndexedStack builds every tab up front).
+        ChangeNotifierProvider<MarketplaceController>(
+          create: (_) => MarketplaceController(),
+        ),
       ],
       child: const BlockleApp(),
     ),
@@ -127,7 +139,20 @@ void main() {
 void _initDappDeepLinks(AppState app) {
   final link = DappLink(app, appNavigatorKey);
   final appLinks = AppLinks();
-  void route(Uri uri) => link.handleUri(uri);
+  void route(Uri uri) {
+    // `blockle:pay?…` / `blockle://pay?…` — a Blockle Pay payment request. Drop
+    // the raw string in the Pay inbox and jump to the Pay tab (index 10), which
+    // decodes it, shows the amount + live fiat, and routes into the pre-filled
+    // Send review the payer signs. Anything else falls through to the dApp
+    // handshake, which ignores non-dapp links.
+    final s = uri.toString();
+    if (PayUri.looksLike(s)) {
+      PayInbox.instance.deliver(s);
+      app.setTab(10);
+      return;
+    }
+    link.handleUri(uri);
+  }
 
   // Links received while the app is already running.
   appLinks.uriLinkStream.listen(route, onError: (_) {});

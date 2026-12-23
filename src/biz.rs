@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::http;
+use crate::marketplace;
 use crate::rpc::{RpcClient, RpcOutcome};
 
 const HEARTBEAT_MIN_SECS: u64 = 10;
@@ -255,6 +256,54 @@ fn clean(s: &str) -> String {
         .take(MAX_FIELD)
         .collect()
 }
+
+/// HTML-escape a string for safe interpolation into element text or a
+/// double-quoted attribute. This is the canonical server-side escaper for ANY
+/// user/merchant-supplied value rendered into a page (names, descriptions,
+/// addresses, the readable part of a URL). `clean()` strips control bytes and
+/// angle brackets for *stored* fields; `esc_html` is the render-time barrier
+/// and escapes the full set `& < > " '` so a value can never break out of text
+/// or an attribute context. Always prefer this over hand-rolled replaces, and
+/// never inject a raw merchant string into HTML without it.
+pub fn esc_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Accept only an absolute http/https URL for an attribute like `src`/`href`,
+/// mirroring the token-logo handling. Returns the trimmed URL when it is a
+/// plain http(s) URL with no control characters/quotes/angle brackets (which
+/// would otherwise let a value break the attribute), else None. This blocks
+/// `javascript:`, `data:`, relative and scheme-relative URLs. The caller still
+/// passes the result through `esc_html` before writing it into an attribute.
+pub fn safe_http_url(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.len() > 2048 {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    if s.chars().any(|c| c.is_control() || c == '"' || c == '\'' || c == '<' || c == '>' || c == ' ') {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+// Secret tokens (incl. merchant admin tokens) are compared with the existing
+// constant-time `ct_eq` defined later in this file — see its definition near the
+// telemetry-token helpers. No second copy here.
 
 // ================================================================================================
 // server
@@ -669,6 +718,13 @@ fn route(
         return match path {
             "/api/register" => api_register(registry, &body),
             "/api/heartbeat" => api_heartbeat(registry, &body),
+            // Merchant portal (/business): sign-up is public; the two admin
+            // endpoints are gated by the per-merchant admin token in the body
+            // (no cookies/headers are available to this server). See the
+            // "Merchant portal" section for the invariants.
+            "/api/business/signup" => api_business_signup(&body),
+            "/api/business/admin/load" => api_business_admin_load(&body),
+            "/api/business/admin/save" => api_business_admin_save(&body),
             // Anonymized, bucketed in-wallet agent telemetry. Defensively
             // rejects any payload carrying obvious secrets/PII, keeps only the
             // whitelisted bucketed fields, rate-limits per source IP, and
@@ -793,6 +849,69 @@ fn route(
                 map[token] = json!({ "logo": logo, "created": created });
                 let _ = fs::write(path, map.to_string());
                 ("200 OK", "application/json", json!({"ok": true}).to_string().into_bytes())
+            }
+            // ---- Cannabis marketplace (lawful MN adult-use; see marketplace.rs) ----
+            // Issue a server-signed 21+ age challenge for an address. The wallet
+            // signs `challenge`; the MAC proves it was issued here, fresh, and
+            // bound to the address. Fail-closed: no secret ⇒ unavailable.
+            "/api/market/challenge" => {
+                let addr = marketplace::esc_html(
+                    body.get("address").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                );
+                if addr.is_empty() || addr.len() > 128 {
+                    return jerr("400 Bad Request", "address required");
+                }
+                match marketplace::agegate_secret() {
+                    None => jerr("503 Service Unavailable", "age verification unavailable"),
+                    Some(secret) => {
+                        // Server-side nonce — never taken from the client.
+                        let nonce = random_token();
+                        let ch = marketplace::issue_challenge(&secret, &addr, &nonce, now_unix());
+                        let out = json!({
+                            "address": ch.address, "nonce": ch.nonce, "issued": ch.issued,
+                            "expires": ch.expires, "mac": ch.mac, "challenge": ch.challenge,
+                        });
+                        ("200 OK", "application/json", out.to_string().into_bytes())
+                    }
+                }
+            }
+            // Verify a signed age attestation. Fail-closed on every path.
+            "/api/market/verify" => {
+                let att: marketplace::AgeAttestation = match serde_json::from_value(body.clone()) {
+                    Ok(a) => a,
+                    Err(_) => return jerr("400 Bad Request", "malformed attestation"),
+                };
+                let secret = marketplace::agegate_secret();
+                let verdict =
+                    marketplace::verify_attestation(secret.as_deref(), &att, now_unix());
+                let out = json!({
+                    "verified": verdict.is_verified(),
+                    "code": verdict.code(),
+                    "message": verdict.message(),
+                });
+                ("200 OK", "application/json", out.to_string().into_bytes())
+            }
+            // Server-priced order quote with the 10% platform fee. The buyer's
+            // age attestation is re-verified here (the client cannot assert
+            // "verified"); prices come only from the server catalog.
+            "/api/market/quote" => {
+                let secret = marketplace::agegate_secret();
+                let age_ok = body
+                    .get("attestation")
+                    .and_then(|a| serde_json::from_value::<marketplace::AgeAttestation>(a.clone()).ok())
+                    .map(|att| {
+                        marketplace::verify_attestation(secret.as_deref(), &att, now_unix())
+                            .is_verified()
+                    })
+                    .unwrap_or(false);
+                let (code, v) = marketplace::quote_response(&body, age_ok);
+                let status: &'static str = match code {
+                    200 => "200 OK",
+                    403 => "403 Forbidden",
+                    404 => "404 Not Found",
+                    _ => "400 Bad Request",
+                };
+                (status, "application/json", v.to_string().into_bytes())
             }
             _ => jerr("404 Not Found", "unknown endpoint"),
         };
@@ -943,6 +1062,69 @@ fn route(
             "The Blockle token launchpad has been shut down and is no longer available. Tokens can no longer be launched or listed through Blockle.",
         ).into_bytes()),
         "/market" => serve_web_file("market.html", "text/html; charset=utf-8"),
+        // Cannabis marketplace (lawful MN adult-use, 21+). Server-rendered via
+        // marketplace.rs; all dynamic content fetched from /api/market/* and
+        // escaped client-side.
+        "/cannabis" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            page_shell_seo(
+                marketplace::PAGE_TITLE,
+                marketplace::PAGE_DESC,
+                "/cannabis",
+                "",
+                marketplace::page_body(),
+            )
+            .into_bytes(),
+        ),
+        "/cannabis/compliance" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            page_shell_seo(
+                "Cannabis Marketplace Compliance",
+                "Minnesota OCM licensing, 21+ verification, THC/product limits, delivery rules, and the AML note for the Blockle cannabis marketplace.",
+                "/cannabis/compliance",
+                "",
+                page_cannabis_compliance(),
+            )
+            .into_bytes(),
+        ),
+        // Verified-licensed dispensary directory. Optional ?lat=&lng=&radius=
+        // for local discovery, ?cover=1 to keep only stores that deliver to the
+        // point ("shop local"), and ?accept=ZKAS|ZEC to filter by accepted
+        // (shielded) crypto. Only sellable (verified-licensed, legal-state).
+        "/api/market/directory" => {
+            let getf = |k: &str| -> Option<f64> {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                    .and_then(|v| v.parse::<f64>().ok())
+            };
+            let gets = |k: &str| -> Option<String> {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                    .map(|v| v.to_string())
+            };
+            let near = match (getf("lat"), getf("lng")) {
+                (Some(lat), Some(lng)) => Some((lat, lng, getf("radius").unwrap_or(0.0))),
+                _ => None,
+            };
+            let filter = marketplace::DirectoryFilter {
+                near,
+                cover_only: gets("cover").as_deref() == Some("1"),
+                accept: gets("accept").as_deref().and_then(marketplace::Currency::parse),
+            };
+            let v = marketplace::directory_json_filtered(&filter);
+            ("200 OK", "application/json", v.to_string().into_bytes())
+        }
+        // Device-state gate: whether the cannabis category may be shown in a
+        // US state, plus the resolved fee model. Fail-closed for unknown codes.
+        p if p.starts_with("/api/market/state/") => {
+            let code = &p["/api/market/state/".len()..];
+            let v = marketplace::state_info_json(code);
+            ("200 OK", "application/json", v.to_string().into_bytes())
+        }
         // Contact/support form (posts to the accounts service → alex@blockle.org)
         // + the iOS App Store marketing page. Static pages in /opt/blockle/web.
         "/contact" => serve_web_file("contact.html", "text/html; charset=utf-8"),
@@ -1185,6 +1367,17 @@ fn route(
             let (s, name, sym, kind, note) =
                 WALLET_CHAINS.iter().find(|(s, ..)| *s == slug).unwrap();
             ("200 OK", "text/html; charset=utf-8", page_chain_wallet(s, name, sym, kind, note).into_bytes())
+        }
+        // ---- Merchant portal (/business) ----
+        "/business" => ("200 OK", "text/html; charset=utf-8", page_business().into_bytes()),
+        "/business/admin" => ("200 OK", "text/html; charset=utf-8", page_business_admin().into_bytes()),
+        p if p.starts_with("/business/store/") => {
+            let slug = url_decode(&p["/business/store/".len()..]);
+            page_business_store(&slug)
+        }
+        p if p.starts_with("/api/business/quote/") => {
+            let slug = url_decode(&p["/api/business/quote/".len()..]);
+            api_business_quote(&slug)
         }
         _ => ("404 Not Found", "text/html; charset=utf-8", page_shell("Not found", "<p>404.</p>".into()).into_bytes()),
     }
@@ -1912,6 +2105,65 @@ fn page_shell_seo(title: &str, desc: &str, canonical_path: &str, head_extra: &st
 /// Emits the generic brand description and NO page-specific canonical.
 fn page_shell(title: &str, body: String) -> String {
     page_shell_seo(title, DEFAULT_DESC, "", "", body)
+}
+
+/// Human-readable compliance summary for the cannabis marketplace. The full,
+/// authoritative text lives in COMPLIANCE.md; this page mirrors its headline
+/// points for visitors. Static, trusted markup only.
+fn page_cannabis_compliance() -> String {
+    r##"<div class="hero" style="padding:2rem 0 1rem">
+<span class="badge">Minnesota · Adult-use · 21+</span>
+<h1 style="margin-top:.6rem">Marketplace compliance</h1>
+<p class="lede">Blockle Market is lawful adult-use cannabis commerce software for Minnesota,
+built with the guardrails the law requires. It is not designed to evade any law.</p>
+</div>
+
+<h2>Who may buy</h2>
+<p class="sub">Adult-use cannabis is legal in Minnesota for adults <b>21 and older</b>. Browsing and
+ordering are blocked behind a wallet-signed, server-issued 21+ age/identity challenge. An
+unverified session cannot obtain an order quote. Government ID may be required at the
+delivery or pickup handoff.</p>
+
+<h2>Licensed dispensaries only</h2>
+<p class="sub">Every listing carries a Minnesota Office of Cannabis Management (OCM) license
+number and a verification status. Only retailers whose license is <b>verified</b> are shown or
+allowed to sell. Pending or rejected licenses never appear.</p>
+
+<h2>Product &amp; transaction limits</h2>
+<p class="sub">Products must have a certificate of analysis (lab test) on file. Minnesota
+single-transaction limits are enforced <b>server-side</b> at quote time:</p>
+<div class="cards">
+  <div class="card"><div class="v">2 oz</div><div class="k">Flower / unit weight</div></div>
+  <div class="card"><div class="v">8 g</div><div class="k">Concentrate</div></div>
+  <div class="card"><div class="v">800 mg</div><div class="k">Edible THC</div></div>
+</div>
+<p class="sub">These caps are configuration an operator must keep current with Minn. Stat.
+ch. 342 and OCM rules.</p>
+
+<h2>Delivery &amp; pickup</h2>
+<p class="sub">Dispensaries may offer hand-delivery (to a 21+ recipient, ID checked at handoff)
+within a stated radius, and/or in-store pickup. Delivery is restricted per Minnesota delivery
+rules and the retailer's license endorsements.</p>
+
+<h2>Payment, custody &amp; AML</h2>
+<p class="sub">Payment is in BLOCK or ZKAS with a 10% platform fee, computed server-side in
+base units and settled through the wallet Send flow / Blockle Pay request layer. The platform
+is <b>non-custodial</b> &mdash; it builds an unsigned payment intent and never holds funds. The
+ZKAS/private-BLOCK option is consumer financial privacy for a lawful purchase, not a concealment
+tool. Cannabis remains federally illegal in the United States; banking, money-services, and AML
+obligations apply, and every fiat/money path is disabled by default behind a
+<code>mainnet_enabled</code> flag that requires a recorded legal/compliance sign-off before it
+can be turned on.</p>
+
+<h2>Not yet implemented</h2>
+<p class="sub">Live OCM registry checks, cryptographic ML-DSA signature verification at the
+age-gate boundary (currently delegated to the wallet signer), per-municipality delivery-rule
+enforcement, tax collection, driver background/permit verification, and on-chain settlement are
+scaffolded or documented but not production-complete. See COMPLIANCE.md in the repository for the
+full list.</p>
+
+<p class="sub" style="margin-top:1.4rem"><a href="/cannabis">&larr; back to the marketplace</a></p>"##
+        .to_string()
 }
 
 /// Standardized SI-scaled rate formatter used for ALL hashrate displays on the
@@ -2973,7 +3225,7 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <script>(function(){try{var b=document.getElementById('airdrop-banner');if(localStorage.getItem('airdrop_banner_dismissed')!=='1'){b.style.display='flex';}document.getElementById('airdrop-banner-x').addEventListener('click',function(e){e.preventDefault();e.stopPropagation();b.style.display='none';try{localStorage.setItem('airdrop_banner_dismissed','1');}catch(_){}});}catch(_){}})();</script>
 <header class="bar"><div class="wrap">
 <a class="brand" href="/"><img class="mark" src="/logo-mark.png" alt="">Blockle</a>
-<nav class="top"><a href="/copilot" style="color:var(--accent);font-weight:700">Alien</a><a href="/wallet">Wallet</a><a href="/dex">DEX</a><a href="/bridge">Bridge</a><a href="/faucet">Faucet</a><a href="/explorer">Explorer</a><a href="/network">Mining</a><a href="#blocklings">Game</a><a href="#download">Get it</a></nav>
+<nav class="top"><a href="/copilot" style="color:var(--accent);font-weight:700">Alien</a><a href="/wallet">Wallet</a><a href="/dex">DEX</a><a href="/bridge">Bridge</a><a href="/faucet">Faucet</a><a href="/explorer">Explorer</a><a href="/network">Mining</a><a href="#blocklings">Game</a><a href="/business">Business</a><a href="#download">Get it</a></nav>
 <span class="spacer"></span>
 <a class="btn btn-ghost" href="https://exchange.blockle.org">Exchange</a>
 <a class="btn btn-ghost" id="nav-auth" href="/account/login">Sign in</a>
@@ -3119,6 +3371,18 @@ footer{padding:52px 0 70px}.foot{display:flex;flex-wrap:wrap;gap:26px 48px;justi
 <script src="/backtest-demo.js?v=20261104a"></script>
 <section><div class="wrap"><span class="eyebrow">Supported today</span><div class="shead"><h2>Every major chain, one seed phrase.</h2></div>
 <div class="chains"><span class="chip"><span class="d" style="background:#f7931a"></span>Bitcoin</span><span class="chip"><span class="d" style="background:#627eea"></span>Ethereum &amp; EVM</span><span class="chip"><span class="d" style="background:#9945ff"></span>Solana</span><span class="chip"><span class="d" style="background:#4d8bff"></span>BLOCK</span><span class="chip"><span class="d" style="background:#345d9d"></span>Litecoin</span><span class="chip"><span class="d" style="background:#c2a633"></span>Dogecoin</span><span class="chip"><span class="d" style="background:#2fc08a"></span>USDC / USDT</span><span class="chip">+ WalletConnect &middot; NFTs</span></div></div></section>
+<section id="business"><div class="wrap"><span class="eyebrow">For merchants &middot; non-custodial</span>
+<div class="shead"><h2>Run a business? Sell in the Blockle wallet for crypto.</h2><p>Open a merchant store in a minute. Price your products in plain dollars &mdash; customers pay you in crypto straight from their Blockle wallet, and the live amount is resolved server-side. Accept shielded coins (ZKAS, Zcash, BLOCK) for private payments, or any major chain. You hold the keys; Blockle never takes custody. One flat 10% fee.</p></div>
+<div style="display:grid;gap:16px;margin-top:34px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+<div style="background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:22px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">Dollars in, crypto out</div><div style="color:var(--muted);font-size:14px">List a USD price; we convert to each coin at the live rate at checkout.</div></div>
+<div style="background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:22px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">Private by default</div><div style="color:var(--muted);font-size:14px">Shielded ZKAS, Zcash and BLOCK give customers a confidential way to pay.</div></div>
+<div style="background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:22px"><div style="font-weight:700;font-size:15px;margin-bottom:6px">You hold the keys</div><div style="color:var(--muted);font-size:14px">Payments land at your own address. No chargebacks, no custody, no card networks.</div></div>
+</div>
+<div class="hero-cta" style="margin-top:26px">
+<a class="btn btn-primary" href="/business" style="padding:13px 22px;font-size:15px">Open a merchant store &rarr;</a>
+<a class="btn" href="/business/admin" style="padding:13px 20px;font-size:15px;border:1px solid var(--line)">I have a store</a>
+</div>
+</div></section>
 <section id="blocklings"><div class="wrap"><span class="eyebrow">Now playable &middot; crypto-native voxel MMORPG</span>
 <div class="shead"><h2>Blocklings &mdash; a voxel world where the loot is actually yours.</h2><p>A browser-first 3D MMORPG in the Blockle ecosystem. Fight, gather, chop, craft and quest with a comically oversized head. Every item is a real on-chain NFT you can mint and trade; GOLD is the premium currency. Play free in the browser right now.</p></div>
 <a href="https://blocklings.blockle.org" style="display:block;margin-top:30px;border-radius:16px;overflow:hidden;border:1px solid var(--line)"><img src="/assets/blocklings-hub.jpg" alt="Blocklings — voxel MMORPG gameplay in the Kingdom of Beginnings" loading="lazy" style="width:100%;display:block"></a>
@@ -5865,4 +6129,1665 @@ fn page_open_source(reg: &Registry) -> String {
         "Open Source — the Blockle codebase",
         "Blockle is open source (crates.io + GitHub): the node, wallet, pools, explorer and site. Read, audit and build on the code.",
         "/open-source", "", body)
+}
+
+// ================================================================================================
+// Merchant portal — /business
+// ================================================================================================
+//
+// A business signs up at /business to sell inside the Blockle wallet for crypto.
+// It picks which wallet-supported coins to accept (BLOCK, ZKAS, ZEC and the rest
+// of the wallet's chains), gets a gated admin console (keyed by an admin token
+// issued once at signup), builds a store of products priced in USD, and
+// publishes a polished public store that customers pay from with their wallet.
+//
+// COMPLIANCE — CANNABIS:
+//   At signup a business answers "Are you a cannabis company?". If YES, it MUST
+//   be based in a US state where cannabis is legal (validated against
+//   `LEGAL_STATES`), it MUST accept the cannabis terms for that state (recorded
+//   with a version + UTC timestamp), and its accept-list is RESTRICTED to
+//   shielded assets only (ZKAS / ZEC / shielded-BLOCK). A non-cannabis business
+//   gets the full accept-list under the standard merchant terms. Every merchant
+//   pays a flat 10% platform fee (`PLATFORM_FEE_BPS`).
+//
+// SECURITY INVARIANTS (do not regress):
+//   * Every mutating/admin read is gated by the per-merchant admin token,
+//     compared constant-time (`ct_eq`). The GET admin HTML is a shell that
+//     holds nothing until the token is presented to an authed POST endpoint.
+//   * Prices are SERVER-RESOLVED. A merchant stores a USD price only; the live
+//     crypto amount is computed on the server at render/quote time from the
+//     price infra (native coins via the accounts /account/api/prices loopback
+//     proxy; BLOCK via the buy-curve reference rate). No price is ever read from
+//     a client request — the 49,918-BLOCK dust-mint bug came from trusting a
+//     client price, and this surface never reintroduces that class.
+//   * All merchant-supplied content is escaped with `esc_html` on render, and
+//     image URLs are constrained to http/https via `safe_http_url`. The admin
+//     token is never serialized into any API response or public page.
+//   * The cannabis flag, state and recorded terms are set once at signup and are
+//     NOT editable from the admin console (a merchant cannot silently flip its
+//     own compliance posture); the admin save re-enforces the shielded-only
+//     accept-list for a cannabis merchant.
+
+/// On-disk merchant store. NOT web-served (lives beside the pool registry under
+/// /var/lib/blockle-biz). The admin token is persisted here and nowhere else;
+/// no code path serializes a `Merchant` into an HTTP response.
+const MERCHANTS_PATH: &str = "/var/lib/blockle-biz/merchants.json";
+const MAX_PRODUCTS: usize = 60;
+const MAX_MDESC: usize = 600;
+const MAX_PDESC: usize = 300;
+/// Flat platform fee charged to every merchant, in basis points (10%).
+const PLATFORM_FEE_BPS: u32 = 1000;
+/// Versioned terms strings recorded against each merchant at signup.
+const STANDARD_TERMS_VERSION: &str = "standard-merchant-terms-2026-12-01";
+const CANNABIS_TERMS_VERSION: &str = "cannabis-merchant-terms-2026-12-01";
+
+/// A wallet-supported asset a merchant can accept. `chain`/`sym` are what the
+/// accounts price proxy is keyed by for a native coin (`<chain>:native:<SYM>`).
+/// `dp` is the coin's base-unit decimals. `shielded` marks the privacy coins
+/// (and shielded-BLOCK) a cannabis business is restricted to.
+struct AssetDef {
+    sym: &'static str,
+    name: &'static str,
+    chain: &'static str,
+    dp: u32,
+    shielded: bool,
+}
+
+/// The catalog of wallet-supported coins a merchant can accept. Shielded assets
+/// are listed first. Every symbol here is priceable server-side: BLOCK via the
+/// buy-curve reference, the rest via the accounts price proxy (stablecoins pin
+/// to $1 there). Adding a coin here requires that the proxy can price its
+/// symbol — see services/accounts/src/prices.js.
+fn wallet_assets() -> &'static [AssetDef] {
+    &[
+        AssetDef { sym: "BLOCK", name: "Blockle (shielded)", chain: "block", dp: 8, shielded: true },
+        AssetDef { sym: "ZKAS", name: "ZKAS", chain: "zkas", dp: 8, shielded: true },
+        AssetDef { sym: "ZEC", name: "Zcash (shielded)", chain: "zcash", dp: 8, shielded: true },
+        AssetDef { sym: "BTC", name: "Bitcoin", chain: "bitcoin", dp: 8, shielded: false },
+        AssetDef { sym: "ETH", name: "Ethereum", chain: "ethereum", dp: 18, shielded: false },
+        AssetDef { sym: "SOL", name: "Solana", chain: "solana", dp: 9, shielded: false },
+        AssetDef { sym: "USDC", name: "USD Coin", chain: "ethereum", dp: 6, shielded: false },
+        AssetDef { sym: "USDT", name: "Tether", chain: "ethereum", dp: 6, shielded: false },
+        AssetDef { sym: "LTC", name: "Litecoin", chain: "litecoin", dp: 8, shielded: false },
+        AssetDef { sym: "DOGE", name: "Dogecoin", chain: "dogecoin", dp: 8, shielded: false },
+        AssetDef { sym: "BCH", name: "Bitcoin Cash", chain: "bitcoincash", dp: 8, shielded: false },
+        AssetDef { sym: "KAS", name: "Kaspa", chain: "kaspa", dp: 8, shielded: false },
+        AssetDef { sym: "XRP", name: "XRP", chain: "xrp", dp: 6, shielded: false },
+        AssetDef { sym: "XLM", name: "Stellar", chain: "stellar", dp: 7, shielded: false },
+        AssetDef { sym: "TRX", name: "Tron", chain: "tron", dp: 6, shielded: false },
+        AssetDef { sym: "TON", name: "Toncoin", chain: "ton", dp: 9, shielded: false },
+        AssetDef { sym: "ADA", name: "Cardano", chain: "cardano", dp: 6, shielded: false },
+        AssetDef { sym: "XTZ", name: "Tezos", chain: "tezos", dp: 6, shielded: false },
+    ]
+}
+
+fn asset_def(sym: &str) -> Option<&'static AssetDef> {
+    wallet_assets().iter().find(|a| a.sym == sym)
+}
+
+fn is_shielded(sym: &str) -> bool {
+    asset_def(sym).map(|a| a.shielded).unwrap_or(false)
+}
+
+/// US states + DC where cannabis is legal (best-effort adult-use list; this is a
+/// compliance gate, versioned with the cannabis terms). `(code, name)`.
+fn legal_states() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("AK", "Alaska"), ("AZ", "Arizona"), ("CA", "California"), ("CO", "Colorado"),
+        ("CT", "Connecticut"), ("DC", "District of Columbia"), ("DE", "Delaware"),
+        ("IL", "Illinois"), ("MA", "Massachusetts"), ("MD", "Maryland"), ("ME", "Maine"),
+        ("MI", "Michigan"), ("MN", "Minnesota"), ("MO", "Missouri"), ("MT", "Montana"),
+        ("NJ", "New Jersey"), ("NM", "New Mexico"), ("NV", "Nevada"), ("NY", "New York"),
+        ("OH", "Ohio"), ("OR", "Oregon"), ("RI", "Rhode Island"), ("VA", "Virginia"),
+        ("VT", "Vermont"), ("WA", "Washington"),
+    ]
+}
+
+fn legal_state(code: &str) -> bool {
+    let c = code.to_ascii_uppercase();
+    legal_states().iter().any(|(k, _)| *k == c)
+}
+
+fn state_name(code: &str) -> String {
+    let c = code.to_ascii_uppercase();
+    legal_states()
+        .iter()
+        .find(|(k, _)| *k == c)
+        .map(|(_, n)| n.to_string())
+        .unwrap_or_else(|| c.clone())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Product {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    /// http/https image URL (validated with `safe_http_url`) or empty.
+    #[serde(default)]
+    image: String,
+    /// Merchant-set USD price — the ONLY price the merchant controls. The
+    /// crypto amount is derived from this server-side, never the reverse.
+    usd: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Merchant {
+    /// Public, unguessable id (16 hex). Used by the admin console to address
+    /// the merchant; not secret on its own (the token is the secret).
+    id: String,
+    /// URL slug for the public store (unique).
+    slug: String,
+    /// Admin secret (64 hex). Persisted here only; never leaves the server.
+    token: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    /// Operator/merchant contact — stored, never rendered on the public store.
+    #[serde(default)]
+    contact_email: String,
+    /// Symbols from `wallet_assets()` this merchant accepts.
+    #[serde(default)]
+    accept: Vec<String>,
+    /// Receiving address per accepted symbol. These are public (printed on the
+    /// store so customers can pay); the admin token is the only secret.
+    #[serde(default)]
+    addresses: HashMap<String, String>,
+    /// Compliance posture, fixed at signup.
+    #[serde(default)]
+    cannabis: bool,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    terms_version: String,
+    #[serde(default)]
+    terms_accepted_at: u64,
+    created: u64,
+    #[serde(default)]
+    products: Vec<Product>,
+}
+
+/// Serialize read-modify-write of the merchant store, so a concurrent signup
+/// and admin-save cannot lose each other's write (the whole map is rewritten
+/// under this lock).
+fn merchants_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn merchants_load() -> HashMap<String, Merchant> {
+    fs::read_to_string(MERCHANTS_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, Merchant>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn merchants_save(map: &HashMap<String, Merchant>) -> bool {
+    if let Some(dir) = std::path::Path::new(MERCHANTS_PATH).parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(map) {
+        Ok(raw) => fs::write(MERCHANTS_PATH, raw).is_ok(),
+        Err(_) => false,
+    }
+}
+
+// ---- pure, unit-tested helpers ----------------------------------------------
+
+/// Sanitize a single-line stored field: drop control bytes and angle brackets,
+/// cap length, trim. (Render still escapes via `esc_html` — defense in depth.)
+fn field1(s: &str, max: usize) -> String {
+    let v: String = s
+        .chars()
+        .filter(|c| !c.is_control() && *c != '<' && *c != '>')
+        .take(max)
+        .collect();
+    v.trim().to_string()
+}
+
+/// Sanitize a multi-line stored field: keep newlines/tabs, drop other control
+/// bytes and angle brackets, cap length.
+fn fieldm(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .filter(|c| *c != '<' && *c != '>')
+        .take(max)
+        .collect()
+}
+
+/// Sanitize a chain address to a safe charset (addresses are alnum plus a few
+/// separators across BLOCK/Kaspa-family/base58/bech32 encodings).
+fn addr_field(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '_' || *c == '-')
+        .take(120)
+        .collect()
+}
+
+/// Normalize + validate a requested accept-list into an ordered, de-duplicated
+/// list of known wallet symbols (catalog order preserved). Unknown symbols are
+/// dropped.
+fn normalize_accept(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in wallet_assets() {
+        if raw.iter().any(|s| s.eq_ignore_ascii_case(a.sym)) && !out.iter().any(|x| x == a.sym) {
+            out.push(a.sym.to_string());
+        }
+    }
+    out
+}
+
+/// Shared signup/update validation. Enforces: a name, a non-empty accept-list of
+/// KNOWN assets each with a receiving address, explicit terms acceptance, and —
+/// for a cannabis business — a legal US state plus a shielded-only accept-list.
+fn validate_merchant_input(
+    name: &str,
+    accept: &[String],
+    addresses: &HashMap<String, String>,
+    cannabis: bool,
+    state: &str,
+    accept_terms: bool,
+) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("business name is required".into());
+    }
+    if accept.is_empty() {
+        return Err("choose at least one coin to accept".into());
+    }
+    for sym in accept {
+        if asset_def(sym).is_none() {
+            return Err(format!("{sym} is not a supported coin"));
+        }
+        let has_addr = addresses.get(sym).map(|a| !a.trim().is_empty()).unwrap_or(false);
+        if !has_addr {
+            return Err(format!("a {sym} receiving address is required"));
+        }
+    }
+    if !accept_terms {
+        return Err("you must accept the merchant terms to open a store".into());
+    }
+    if cannabis {
+        if !legal_state(state) {
+            return Err("select the US state where your cannabis business is legally based".into());
+        }
+        if let Some(bad) = accept.iter().find(|s| !is_shielded(s)) {
+            return Err(format!(
+                "a cannabis business may only accept shielded coins (ZKAS, ZEC, BLOCK) — {bad} is not shielded"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a merchant-entered USD price. Rejects non-finite, negative, and
+/// absurd values rather than silently coercing — a bad price must surface, not
+/// become a $0 or NaN item.
+fn valid_usd(x: f64) -> bool {
+    x.is_finite() && x >= 0.0 && x <= 1_000_000_000.0
+}
+
+/// Human coin amount for a USD price at a USD/coin rate. None when the rate is
+/// missing or non-positive (fail-closed: show no fabricated amount).
+fn usd_to_coin_amount(usd: f64, usd_per_coin: f64) -> Option<f64> {
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    if !usd_per_coin.is_finite() || usd_per_coin <= 0.0 {
+        return None;
+    }
+    let amt = usd / usd_per_coin;
+    if amt.is_finite() {
+        Some(amt)
+    } else {
+        None
+    }
+}
+
+/// Convert a human coin amount to base units (integer), rounding to nearest.
+/// None on overflow / non-finite.
+fn coin_base_units(amount: f64, decimals: u32) -> Option<u64> {
+    if !amount.is_finite() || amount < 0.0 {
+        return None;
+    }
+    let scaled = (amount * 10f64.powi(decimals as i32)).round();
+    if scaled.is_finite() && scaled >= 0.0 && scaled < 1.8e19 {
+        Some(scaled as u64)
+    } else {
+        None
+    }
+}
+
+/// BLOCK/USD reference rate, resolved server-side. Prefers the latest recorded
+/// buy-curve snapshot price; falls back to the configured curve start price;
+/// finally the $0.10 curve floor. This is the site's only server-side BLOCK/USD
+/// reference (there is no BLOCK/USD oracle — the price infra never prices
+/// BLOCK), and the store page labels BLOCK amounts as the buy-curve rate.
+fn block_usd_from(config: &Value, history: &Value) -> Option<f64> {
+    if let Some(arr) = history.as_array() {
+        for e in arr.iter().rev() {
+            if let Some(p) = e
+                .get("price")
+                .or_else(|| e.get("priceUsd"))
+                .or_else(|| e.get("p"))
+                .and_then(|v| v.as_f64())
+            {
+                if p.is_finite() && p > 0.0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let start = config
+        .get("startPrice")
+        .and_then(|v| v.as_f64())
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .unwrap_or(0.10);
+    Some(start)
+}
+
+fn usd_per_block() -> Option<f64> {
+    let config: Value = serde_json::from_str(&buy_config()).unwrap_or_else(|_| json!({}));
+    let history: Value = serde_json::from_str(&buy_history()).unwrap_or_else(|_| json!([]));
+    block_usd_from(&config, &history)
+}
+
+/// Ask the accounts price proxy (loopback) for a native coin's USD spot price.
+/// Returns None when unconfigured/unreachable or the coin cannot be priced —
+/// the store then shows the USD figure and marks the live crypto rate as
+/// momentarily unavailable rather than inventing one.
+fn accounts_price_usd(chain: &str, symbol: &str) -> Option<f64> {
+    let port = std::env::var("ACCOUNTS_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8930);
+    let url = format!("http://127.0.0.1:{port}/account/api/prices");
+    let body = json!({ "assets": [{ "chain": chain, "symbol": symbol, "kind": "native" }] });
+    let raw = http::post(&url, "application/json", body.to_string().as_bytes(), Duration::from_secs(5)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    let key = format!("{chain}:native:{}", symbol.to_uppercase());
+    v.get("prices")?
+        .get(&key)?
+        .as_f64()
+        .filter(|x| x.is_finite() && *x > 0.0)
+}
+
+/// USD/coin for any accepted asset, resolved server-side with a short per-symbol
+/// cache so a burst of store renders hits the upstream proxy at most once per
+/// TTL. BLOCK is priced from the buy-curve reference; every other coin from the
+/// accounts proxy (stablecoins pin to $1 there). None = not priceable right now.
+fn asset_usd(def: &AssetDef) -> Option<f64> {
+    if def.sym == "BLOCK" {
+        return usd_per_block();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (f64, u64)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let c = cache.lock().unwrap();
+        if let Some((v, at)) = c.get(def.sym) {
+            if *at > 0 && now_unix().saturating_sub(*at) < 30 && *v > 0.0 {
+                return Some(*v);
+            }
+        }
+    }
+    let v = accounts_price_usd(def.chain, def.sym)?;
+    cache.lock().unwrap().insert(def.sym.to_string(), (v, now_unix()));
+    Some(v)
+}
+
+/// Format a coin amount for display/links: trims to `dp` decimals, drops
+/// trailing zeros, keeps at least one significant figure.
+fn fmt_amount(x: f64, dp: usize) -> String {
+    if !x.is_finite() || x < 0.0 {
+        return "0".into();
+    }
+    let s = format!("{x:.*}", dp);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+// ---- JSON views (admin + public quote) --------------------------------------
+
+/// Admin view of a merchant — everything EXCEPT the token.
+fn merchant_admin_json(m: &Merchant) -> Value {
+    json!({
+        "id": m.id,
+        "slug": m.slug,
+        "name": m.name,
+        "description": m.description,
+        "contactEmail": m.contact_email,
+        "accept": m.accept,
+        "addresses": m.addresses,
+        "cannabis": m.cannabis,
+        "state": m.state,
+        "stateName": if m.cannabis { state_name(&m.state) } else { String::new() },
+        "termsVersion": m.terms_version,
+        "termsAcceptedAt": m.terms_accepted_at,
+        "feeBps": PLATFORM_FEE_BPS,
+        "created": m.created,
+        "storeUrl": format!("/business/store/{}", m.slug),
+        "products": m.products.iter().map(|p| json!({
+            "id": p.id, "name": p.name, "description": p.description,
+            "image": p.image, "usd": p.usd,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Server-resolved price quote for a store (public, no secrets). Every crypto
+/// amount here is computed from the merchant's stored USD price and the live
+/// server-side rates — never from any client input.
+fn store_quote(m: &Merchant) -> Value {
+    // Resolve each accepted asset's live USD rate once.
+    let assets: Vec<(&'static AssetDef, Option<f64>, String)> = m
+        .accept
+        .iter()
+        .filter_map(|sym| asset_def(sym))
+        .map(|d| {
+            let addr = m.addresses.get(d.sym).cloned().unwrap_or_default();
+            (d, asset_usd(d), addr)
+        })
+        .collect();
+
+    let assets_json: Vec<Value> = assets
+        .iter()
+        .map(|(d, rate, addr)| {
+            json!({
+                "symbol": d.sym,
+                "name": d.name,
+                "shielded": d.shielded,
+                "address": addr,
+                "usdPerUnit": rate,
+            })
+        })
+        .collect();
+
+    let items: Vec<Value> = m
+        .products
+        .iter()
+        .map(|p| {
+            let mut amounts = serde_json::Map::new();
+            let mut base_units = serde_json::Map::new();
+            for (d, rate, _addr) in &assets {
+                let amt = rate.and_then(|r| usd_to_coin_amount(p.usd, r));
+                amounts.insert(
+                    d.sym.to_string(),
+                    match amt {
+                        Some(a) => Value::String(fmt_amount(a, d.dp as usize)),
+                        None => Value::Null,
+                    },
+                );
+                // Base units only for coins whose smallest unit fits a u64 for
+                // normal amounts (dp <= 9); larger-decimal coins pay by address.
+                if d.dp <= 9 {
+                    let bu = amt.and_then(|a| coin_base_units(a, d.dp));
+                    base_units.insert(
+                        d.sym.to_string(),
+                        bu.map(|n| Value::from(n)).unwrap_or(Value::Null),
+                    );
+                }
+            }
+            json!({
+                "id": p.id,
+                "usd": p.usd,
+                "amounts": Value::Object(amounts),
+                "baseUnits": Value::Object(base_units),
+            })
+        })
+        .collect();
+
+    json!({
+        "slug": m.slug,
+        "cannabis": m.cannabis,
+        "feeBps": PLATFORM_FEE_BPS,
+        "assets": assets_json,
+        "at": now_unix(),
+        "items": items,
+    })
+}
+
+// ---- HTTP handlers ----------------------------------------------------------
+
+fn bjson(code: &'static str, v: Value) -> (&'static str, &'static str, Vec<u8>) {
+    (code, "application/json", v.to_string().into_bytes())
+}
+fn berr(code: &'static str, msg: &str) -> (&'static str, &'static str, Vec<u8>) {
+    bjson(code, json!({ "error": msg }))
+}
+
+/// Parse the `accept` (array of symbols) + `addresses` (object sym->addr) inputs
+/// from a signup/save body into a normalized accept-list and a sanitized
+/// address map limited to the accepted symbols.
+fn parse_accept(body: &Value) -> (Vec<String>, HashMap<String, String>) {
+    let raw: Vec<String> = body
+        .get("accept")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let accept = normalize_accept(&raw);
+    let mut addresses = HashMap::new();
+    if let Some(obj) = body.get("addresses").and_then(|v| v.as_object()) {
+        for sym in &accept {
+            if let Some(a) = obj.get(sym).and_then(|v| v.as_str()) {
+                let a = addr_field(a);
+                if !a.is_empty() {
+                    addresses.insert(sym.clone(), a);
+                }
+            }
+        }
+    }
+    (accept, addresses)
+}
+
+fn api_business_signup(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let gv = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let name = field1(gv("name"), 80);
+    let email = field1(gv("email"), 120);
+    let description = fieldm(gv("description"), MAX_MDESC);
+    let cannabis = body.get("cannabis").and_then(|v| v.as_bool()).unwrap_or(false);
+    let state = field1(gv("state"), 2).to_ascii_uppercase();
+    let accept_terms = body.get("acceptTerms").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (accept, addresses) = parse_accept(body);
+
+    if let Err(e) = validate_merchant_input(&name, &accept, &addresses, cannabis, &state, accept_terms) {
+        return berr("400 Bad Request", &e);
+    }
+
+    let _guard = merchants_lock().lock().unwrap();
+    let mut map = merchants_load();
+    let base = {
+        let s = slugify(&name);
+        if s.is_empty() { "store".to_string() } else { s }
+    };
+    let mut slug = base.clone();
+    let mut n = 2;
+    while map.values().any(|m| m.slug == slug) {
+        slug = format!("{base}-{n}");
+        n += 1;
+    }
+    let id: String = random_token().chars().take(16).collect();
+    let token = random_token();
+    let m = Merchant {
+        id: id.clone(),
+        slug: slug.clone(),
+        token: token.clone(),
+        name,
+        description,
+        contact_email: email,
+        accept,
+        addresses,
+        cannabis,
+        state: if cannabis { state } else { String::new() },
+        terms_version: if cannabis { CANNABIS_TERMS_VERSION.into() } else { STANDARD_TERMS_VERSION.into() },
+        terms_accepted_at: now_unix(),
+        created: now_unix(),
+        products: Vec::new(),
+    };
+    map.insert(id.clone(), m);
+    if !merchants_save(&map) {
+        return berr("503 Service Unavailable", "could not persist merchant");
+    }
+    bjson(
+        "200 OK",
+        json!({
+            "ok": true,
+            "merchantId": id,
+            "adminToken": token,
+            "slug": slug,
+            "storeUrl": format!("/business/store/{slug}"),
+            "adminUrl": "/business/admin",
+        }),
+    )
+}
+
+/// Authed load of a merchant's own data for the admin console.
+fn api_business_admin_load(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let id = body.get("merchantId").and_then(|v| v.as_str()).unwrap_or("");
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    let map = merchants_load();
+    // Uniform error for both unknown id and bad token — never reveal which.
+    let authed = map
+        .get(id)
+        .filter(|m| !token.is_empty() && ct_eq(&m.token, token));
+    match authed {
+        Some(m) => bjson("200 OK", json!({ "ok": true, "merchant": merchant_admin_json(m) })),
+        None => berr("401 Unauthorized", "invalid merchant id or admin token"),
+    }
+}
+
+/// Authed save of a merchant's profile + products. All content is server-side
+/// sanitized; USD prices are validated; the admin token gates the write. The
+/// compliance posture (cannabis / state / recorded terms) is immutable here and
+/// the shielded-only accept-list is re-enforced for a cannabis merchant.
+fn api_business_admin_save(body: &Value) -> (&'static str, &'static str, Vec<u8>) {
+    let id = body.get("merchantId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    let _guard = merchants_lock().lock().unwrap();
+    let mut map = merchants_load();
+    let (cannabis, state) = match map.get(&id) {
+        Some(m) if !token.is_empty() && ct_eq(&m.token, &token) => (m.cannabis, m.state.clone()),
+        _ => return berr("401 Unauthorized", "invalid merchant id or admin token"),
+    };
+
+    let gv = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let name = field1(gv("name"), 80);
+    let description = fieldm(gv("description"), MAX_MDESC);
+    let contact_email = field1(gv("email"), 120);
+    let (accept, addresses) = parse_accept(body);
+
+    // Re-validate with the merchant's FIXED compliance posture; terms stay
+    // accepted (the merchant already agreed at signup), so pass accept_terms.
+    if let Err(e) = validate_merchant_input(&name, &accept, &addresses, cannabis, &state, true) {
+        return berr("400 Bad Request", &e);
+    }
+
+    // Products — parse, sanitize, validate. A bad price surfaces as an error
+    // naming the item rather than being silently coerced.
+    let mut products: Vec<Product> = Vec::new();
+    if let Some(arr) = body.get("products").and_then(|v| v.as_array()) {
+        for (i, pv) in arr.iter().enumerate() {
+            if products.len() >= MAX_PRODUCTS {
+                break;
+            }
+            let pname = field1(pv.get("name").and_then(|v| v.as_str()).unwrap_or(""), 80);
+            if pname.is_empty() {
+                continue; // skip empty rows
+            }
+            let usd = pv.get("usd").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+            if !valid_usd(usd) {
+                return berr(
+                    "400 Bad Request",
+                    &format!("product #{} ({}) has an invalid USD price", i + 1, pname),
+                );
+            }
+            let pdesc = fieldm(pv.get("description").and_then(|v| v.as_str()).unwrap_or(""), MAX_PDESC);
+            let image = pv
+                .get("image")
+                .and_then(|v| v.as_str())
+                .and_then(safe_http_url)
+                .unwrap_or_default();
+            let pid = pv
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| random_token().chars().take(10).collect());
+            products.push(Product { id: pid, name: pname, description: pdesc, image, usd });
+        }
+    }
+
+    if let Some(m) = map.get_mut(&id) {
+        m.name = name;
+        m.description = description;
+        m.contact_email = contact_email;
+        m.accept = accept;
+        m.addresses = addresses;
+        m.products = products;
+    }
+    if !merchants_save(&map) {
+        return berr("503 Service Unavailable", "could not persist changes");
+    }
+    let m = map.get(&id).unwrap();
+    bjson("200 OK", json!({ "ok": true, "merchant": merchant_admin_json(m) }))
+}
+
+/// Public, server-resolved price quote for a store (JSON). No auth, no secrets.
+fn api_business_quote(slug: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let map = merchants_load();
+    match map.values().find(|m| m.slug == slug) {
+        Some(m) => bjson("200 OK", store_quote(m)),
+        None => berr("404 Not Found", "no such store"),
+    }
+}
+
+// ---- pages ------------------------------------------------------------------
+
+/// Shared styling for the merchant-portal surfaces. Built entirely on the
+/// site's CSS tokens (var(--accent) etc.) so it follows the light/dark toggle.
+const BIZ_PORTAL_CSS: &str = r#"<style>
+.biz-lede{color:var(--muted);font-size:1.05rem;max-width:62ch;margin:.2rem 0 1.4rem}
+.biz-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin:1.4rem 0}
+.biz-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:1.3rem 1.4rem}
+.biz-panel h3{margin:.1rem 0 .5rem;font-size:1.02rem}
+.biz-panel p{color:var(--ink2);margin:.3rem 0}
+.biz-form{display:flex;flex-direction:column;gap:.9rem;max-width:620px}
+.biz-field{display:flex;flex-direction:column;gap:.35rem}
+.biz-field label{font-size:.8rem;font-weight:600;color:var(--ink2);letter-spacing:.01em}
+.biz-field .hint{font-size:.74rem;color:var(--muted);font-weight:400}
+.biz-input,.biz-ta,.biz-sel{background:var(--bg2);border:1px solid var(--border2);color:var(--ink);
+  border-radius:var(--r-sm);padding:.6rem .7rem;font:inherit;font-size:.9rem;width:100%}
+.biz-input:focus,.biz-ta:focus,.biz-sel:focus{outline:none;border-color:var(--accent)}
+.biz-ta{min-height:76px;resize:vertical}
+.biz-note{background:var(--accent-dim);border:1px solid var(--accent);border-radius:var(--r-sm);
+  padding:.7rem .85rem;font-size:.84rem;color:var(--ink2)}
+.biz-note b{color:var(--ink)}
+.biz-warn{background:rgba(250,178,25,.1);border:1px solid var(--warn);border-radius:var(--r-sm);
+  padding:.7rem .85rem;font-size:.84rem;color:var(--ink2)}
+.biz-err{color:var(--crit);font-size:.85rem;min-height:1.1rem}
+.biz-ok{color:var(--good);font-size:.85rem}
+.biz-token{font-family:var(--mono);font-size:.82rem;background:var(--bg2);border:1px dashed var(--accent);
+  border-radius:var(--r-sm);padding:.6rem .7rem;word-break:break-all;color:var(--ink)}
+.biz-row{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}
+.biz-coins{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:.5rem;margin:.2rem 0}
+.biz-coin{display:flex;align-items:center;gap:.5rem;border:1px solid var(--border2);border-radius:var(--r-sm);
+  padding:.5rem .6rem;cursor:pointer;font-size:.88rem;background:var(--bg2)}
+.biz-coin:hover{border-color:var(--accent)}
+.biz-coin input{margin:0;accent-color:var(--accent)}
+.biz-coin .csym{font-weight:700}
+.biz-coin.disabled{opacity:.4;cursor:not-allowed}
+.biz-coin.sel{border-color:var(--accent);background:var(--accent-dim)}
+.shield{display:inline-flex;align-items:center;gap:.25rem;font-size:.64rem;font-weight:800;text-transform:uppercase;
+  letter-spacing:.05em;color:#2a9d8f;border:1px solid rgba(42,157,143,.5);border-radius:999px;padding:.05rem .4rem}
+.biz-addrs{display:flex;flex-direction:column;gap:.55rem;margin-top:.3rem}
+.biz-prod{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
+  padding:1rem;display:flex;flex-direction:column;gap:.55rem}
+.biz-prod .thumb{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:var(--r-sm);
+  background:var(--bg2);border:1px solid var(--border)}
+.biz-prod .pname{font-weight:700;font-size:1rem;color:var(--ink)}
+.biz-prod .pdesc{color:var(--ink2);font-size:.86rem;white-space:pre-wrap;word-break:break-word}
+.biz-prod .pusd{font-size:1.4rem;font-weight:700;letter-spacing:-.02em}
+.biz-prod .pcrypto{font-size:.8rem;color:var(--muted);font-family:var(--mono);display:flex;flex-wrap:wrap;gap:.35rem .7rem}
+.biz-prod .pcrypto b{color:var(--accent2)}
+.biz-pay{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.3rem}
+.biz-asset{display:inline-flex;align-items:center;gap:.3rem;font-size:.72rem;font-weight:700;
+  text-transform:uppercase;letter-spacing:.05em;border:1px solid var(--border2);border-radius:999px;
+  padding:.12rem .55rem;color:var(--muted)}
+.biz-asset.sh{color:#2a9d8f;border-color:rgba(42,157,143,.5)}
+.biz-paybox{border:1px solid var(--border);border-radius:var(--r-sm);padding:.8rem;margin-top:.4rem;
+  background:var(--bg2);font-size:.84rem}
+.biz-paybox .addr{font-family:var(--mono);font-size:.78rem;word-break:break-all;color:var(--ink)}
+.biz-empty{color:var(--muted);padding:2rem 0;text-align:center}
+.biz-prodlist{display:flex;flex-direction:column;gap:.8rem;margin:1rem 0}
+.biz-editrow{border:1px solid var(--border);border-radius:var(--r);padding:.9rem;display:grid;
+  grid-template-columns:1fr auto;gap:.6rem;align-items:start}
+.biz-editrow .fields{display:grid;grid-template-columns:1fr 130px;gap:.55rem}
+@media(max-width:560px){.biz-editrow .fields{grid-template-columns:1fr}}
+.biz-hdr{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;margin-bottom:.3rem}
+.biz-hdr .mode{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;
+  border:1px solid var(--border2);border-radius:999px;padding:.12rem .6rem;color:var(--muted)}
+.biz-steps{counter-reset:s;list-style:none;padding:0;margin:1rem 0;display:grid;gap:.7rem}
+.biz-steps li{position:relative;padding-left:2.1rem;color:var(--ink2)}
+.biz-steps li::before{counter-increment:s;content:counter(s);position:absolute;left:0;top:-.1rem;
+  width:1.5rem;height:1.5rem;border-radius:50%;background:var(--accent);color:#fff;font-size:.8rem;
+  font-weight:700;display:flex;align-items:center;justify-content:center}
+.biz-cashout a{font-weight:600}
+.biz-radio{display:flex;gap:.6rem;flex-wrap:wrap}
+.biz-radio label{display:flex;align-items:center;gap:.4rem;border:1px solid var(--border2);border-radius:var(--r-sm);
+  padding:.5rem .8rem;cursor:pointer;font-size:.9rem;font-weight:600;color:var(--ink)}
+.biz-radio input{accent-color:var(--accent)}
+.biz-terms{display:flex;gap:.5rem;align-items:flex-start;font-size:.84rem;color:var(--ink2)}
+.biz-terms input{margin-top:.2rem;accent-color:var(--accent)}
+</style>"#;
+
+/// Public store page for one merchant — server-rendered, every merchant string
+/// escaped, every crypto amount computed server-side from the stored USD price.
+fn page_business_store(slug: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let map = merchants_load();
+    let Some(m) = map.values().find(|m| m.slug == slug) else {
+        return (
+            "404 Not Found",
+            "text/html; charset=utf-8",
+            page_shell(
+                "Store not found",
+                "<h1>Store not found</h1><p class=\"sub\">No Blockle merchant store has that address. \
+                 <a href=\"/business\">Open a store →</a></p>"
+                    .into(),
+            )
+            .into_bytes(),
+        );
+    };
+
+    let quote = store_quote(m);
+    let body = render_store_html(m, &quote);
+    (
+        "200 OK",
+        "text/html; charset=utf-8",
+        page_shell_seo(
+            &format!("{} — Blockle store", esc_html(&m.name)),
+            "Pay this merchant in crypto with your Blockle wallet. Prices in USD, converted to a live crypto amount server-side.",
+            &format!("/business/store/{}", esc_html(&m.slug)),
+            "",
+            body,
+        )
+        .into_bytes(),
+    )
+}
+
+/// Build the store page body for a merchant + its server-resolved quote. Pure
+/// (no I/O) so the escaping of merchant-supplied content is unit-testable. All
+/// merchant strings pass through `esc_html`; image URLs were constrained to
+/// http/https at store time and are escaped again here for the attribute.
+fn render_store_html(m: &Merchant, quote: &Value) -> String {
+    let items = quote.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let assets = quote.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+
+    // Product cards (escaped).
+    let mut cards = String::new();
+    for (p, q) in m.products.iter().zip(items.iter()) {
+        let name = esc_html(&p.name);
+        let desc = esc_html(&p.description);
+        let img = if p.image.is_empty() {
+            String::new()
+        } else {
+            // image was validated http/https at store time; escape for the attr.
+            format!(
+                "<img class=\"thumb\" src=\"{}\" alt=\"{}\" loading=\"lazy\">",
+                esc_html(&p.image),
+                name
+            )
+        };
+        let usd = q.get("usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let amounts = q.get("amounts").and_then(|v| v.as_object());
+        // One ≈ chip per accepted asset.
+        let mut crypto = String::new();
+        for a in &assets {
+            let sym = a.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+            let sh = a.get("shielded").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cls = if sh { "biz-asset sh" } else { "biz-asset" };
+            let amt = amounts.and_then(|o| o.get(sym)).and_then(|v| v.as_str());
+            match amt {
+                Some(x) => crypto.push_str(&format!(
+                    "<span><span class=\"{cls}\">{}</span> <b>{}</b></span>",
+                    esc_html(sym),
+                    esc_html(x)
+                )),
+                None => crypto.push_str(&format!(
+                    "<span><span class=\"{cls}\">{}</span> <i>rate unavailable</i></span>",
+                    esc_html(sym)
+                )),
+            }
+        }
+        let pid = esc_html(&p.id);
+        cards.push_str(&format!(
+            "<article class=\"biz-prod\" data-pid=\"{pid}\">{img}\
+             <div class=\"pname\">{name}</div>\
+             {desc_block}\
+             <div class=\"pusd\">${usd:.2}</div>\
+             <div class=\"pcrypto\">{crypto}</div>\
+             <div class=\"biz-pay\"><button class=\"btn primary pay-btn\" type=\"button\" data-pid=\"{pid}\">Pay with Blockle</button></div>\
+             <div class=\"biz-paybox\" id=\"pay-{pid}\" hidden></div>\
+             </article>",
+            desc_block = if desc.is_empty() { String::new() } else { format!("<div class=\"pdesc\">{desc}</div>") },
+        ));
+    }
+    if m.products.is_empty() {
+        cards = "<p class=\"biz-empty\">This store has not listed any products yet.</p>".into();
+    }
+
+    // Embedded, safe data blob for the pay panel (assets + per-item amounts).
+    // Angle brackets are neutralized so the blob can never close the script tag.
+    let data = json!({
+        "slug": m.slug,
+        "assets": assets,
+        "items": items,
+    })
+    .to_string()
+    .replace('<', "\\u003c")
+    .replace('>', "\\u003e");
+
+    let shielded_only = m.accept.iter().all(|s| is_shielded(s)) && !m.accept.is_empty();
+    let mode_label = if m.cannabis {
+        "Licensed cannabis · shielded coins only"
+    } else if shielded_only {
+        "Shielded coins"
+    } else {
+        "Pay in crypto"
+    };
+    let name = esc_html(&m.name);
+    let about = if m.description.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"biz-lede\">{}</p>", esc_html(&m.description))
+    };
+    // Accepted-asset chips under the header.
+    let mut chips = String::new();
+    for a in &assets {
+        let sym = a.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+        let sh = a.get("shielded").and_then(|v| v.as_bool()).unwrap_or(false);
+        let cls = if sh { "biz-asset sh" } else { "biz-asset" };
+        chips.push_str(&format!("<span class=\"{cls}\">{}</span>", esc_html(sym)));
+    }
+
+    let cannabis_note = if m.cannabis {
+        format!(
+            "<div class=\"biz-warn\" style=\"margin:0 0 1rem\"><b>Licensed cannabis business in {}.</b> \
+             21+ only. This store accepts shielded coins only and takes no custody of your funds.</div>",
+            esc_html(&state_name(&m.state))
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"{css}
+<div class="biz-hdr"><h1 style="margin:0">{name}</h1><span class="mode">{mode_label}</span></div>
+{about}
+{cannabis_note}
+<div class="biz-row" style="margin:-.4rem 0 .6rem">{chips}</div>
+<p class="sub" style="margin-top:.2rem">Prices are shown in USD and converted to a live crypto amount at checkout — the amount you pay is resolved by the server, never asserted by your browser. You sign and send the payment yourself; Blockle never holds your funds.</p>
+<div class="biz-grid">{cards}</div>
+
+<section class="biz-panel biz-cashout" style="margin-top:2rem">
+<h3>Cashing out</h3>
+<p>Payments land directly at the merchant's own receiving address for each coin. To convert a coin to another asset or to fiat, use your Blockle wallet's built-in swap or an independent third-party exchange — Blockle does not operate them and takes no custody of your funds. Always confirm the deposit network and address on the exchange itself.</p>
+</section>
+
+<p class="sub" style="margin-top:1.4rem">Run a business? <a href="/business">Sell in the Blockle wallet for crypto →</a></p>
+
+<script type="application/json" id="store-data">{data}</script>
+<script>{js}</script>"#,
+        css = BIZ_PORTAL_CSS,
+        js = STORE_PAY_JS,
+    )
+}
+
+/// Store pay-panel behaviour. Pure DOM + a refresh of server-resolved amounts;
+/// it never computes a price itself. Raw string (no interpolation).
+const STORE_PAY_JS: &str = r#"
+(function(){
+  var data;
+  try{ data = JSON.parse(document.getElementById('store-data').textContent); }catch(e){ return; }
+  var assets = data.assets||[];
+  var itemsById = {};
+  (data.items||[]).forEach(function(it){ itemsById[it.id]=it; });
+  function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  function copy(t){ try{ navigator.clipboard.writeText(t); }catch(e){} }
+  function assetLine(a,amt){
+    var cls = a.shielded ? 'biz-asset sh' : 'biz-asset';
+    var sym = a.symbol;
+    if(amt==null){ return '<div style="margin:.4rem 0"><span class="'+cls+'">'+esc(sym)+'</span> live rate unavailable right now — please try again shortly.</div>'; }
+    var h='<div style="margin:.6rem 0;padding-top:.5rem;border-top:1px solid var(--border)"><div class="biz-row"><span class="'+cls+'">'+esc(sym)+'</span> <b>'+esc(amt)+' '+esc(sym)+'</b></div>';
+    if(a.address){
+      var walletHref = (sym==='BLOCK') ? ('/wallet?pay='+encodeURIComponent(a.address)+'&amt='+encodeURIComponent(amt)+'&asset=block') : '';
+      h+='<div style="margin:.3rem 0 .1rem;color:var(--muted);font-size:.78rem">Send exactly this amount to:</div><div class="addr">'+esc(a.address)+'</div>'+
+        '<div class="biz-row" style="margin-top:.4rem"><button class="btn sm cp" type="button" data-copy="'+esc(a.address)+'">Copy address</button>'+
+        (walletHref?('<a class="btn sm primary" href="'+esc(walletHref)+'">Open in Blockle Wallet</a>'):'')+'</div>';
+    }
+    h+='</div>';
+    return h;
+  }
+  function render(pid){
+    var box=document.getElementById('pay-'+pid); if(!box) return;
+    var it=itemsById[pid]||{}; var amts=it.amounts||{};
+    var h='<div style="font-weight:600;margin-bottom:.2rem">Choose how to pay</div>';
+    assets.forEach(function(a){ h+=assetLine(a, (a.symbol in amts)?amts[a.symbol]:null); });
+    h+='<div class="sub" style="font-size:.75rem;margin-top:.5rem">You sign and send the payment yourself in your wallet — Blockle never holds your funds, and the amount is set by the server, not this page.</div>';
+    box.innerHTML=h;
+    box.querySelectorAll('.cp').forEach(function(b){ b.addEventListener('click',function(){ copy(b.getAttribute('data-copy')); b.textContent='Copied'; setTimeout(function(){b.textContent='Copy address';},1400); }); });
+  }
+  document.querySelectorAll('.pay-btn').forEach(function(btn){
+    btn.addEventListener('click',function(){
+      var pid=btn.getAttribute('data-pid'); var box=document.getElementById('pay-'+pid); if(!box) return;
+      if(box.hasAttribute('hidden')){ render(pid); box.removeAttribute('hidden'); btn.textContent='Hide payment details'; }
+      else { box.setAttribute('hidden',''); btn.textContent='Pay with Blockle'; }
+    });
+  });
+  // Refresh server-resolved amounts (prices move); never trust a client price.
+  function refresh(){
+    fetch('/api/business/quote/'+encodeURIComponent(data.slug)).then(function(r){return r.json();}).then(function(q){
+      if(!q||!q.items) return;
+      if(q.assets) assets=q.assets;
+      q.items.forEach(function(it){ itemsById[it.id]=it;
+        var box=document.getElementById('pay-'+it.id);
+        if(box&&!box.hasAttribute('hidden')) render(it.id);
+      });
+    }).catch(function(){});
+  }
+  setInterval(refresh, 60000);
+})();
+"#;
+
+/// Server-rendered config blob (asset catalog, legal states, fee, terms) shared
+/// by the signup + admin pages. No secrets.
+fn biz_config_blob() -> String {
+    let assets: Vec<Value> = wallet_assets()
+        .iter()
+        .map(|a| json!({ "symbol": a.sym, "name": a.name, "shielded": a.shielded }))
+        .collect();
+    let states: Vec<Value> = legal_states()
+        .iter()
+        .map(|(c, n)| json!({ "code": c, "name": n }))
+        .collect();
+    json!({
+        "assets": assets,
+        "states": states,
+        "feeBps": PLATFORM_FEE_BPS,
+        "standardTermsVersion": STANDARD_TERMS_VERSION,
+        "cannabisTermsVersion": CANNABIS_TERMS_VERSION,
+    })
+    .to_string()
+    .replace('<', "\\u003c")
+    .replace('>', "\\u003e")
+}
+
+/// Public merchant landing + sign-up page.
+fn page_business() -> String {
+    let fee_pct = PLATFORM_FEE_BPS / 100;
+    // Accepted-coins showcase (shielded first, with badge).
+    let mut coin_chips = String::new();
+    for a in wallet_assets() {
+        let badge = if a.shielded { " <span class=\"shield\">shielded</span>" } else { "" };
+        coin_chips.push_str(&format!(
+            "<span class=\"biz-asset{}\">{}{}</span>",
+            if a.shielded { " sh" } else { "" },
+            esc_html(a.sym),
+            badge
+        ));
+    }
+    let body = format!(
+        r#"{css}
+<h1>Sell in the Blockle wallet for crypto</h1>
+<p class="biz-lede">Run a business? Open a Blockle merchant store in a minute. List your products with a USD price — customers pay you in crypto straight from their Blockle wallet, and the live amount is always resolved on our server from the dollar price you set. You hold the keys; Blockle never takes custody.</p>
+
+<div class="biz-grid">
+  <div class="biz-panel"><h3>Non-custodial</h3><p>Payments land directly at your own receiving address for each coin. Blockle never touches your funds — no card networks, no chargebacks.</p></div>
+  <div class="biz-panel"><h3>USD pricing, live conversion</h3><p>You price in dollars. We convert to each coin at the live server-side rate at checkout, so you never hand-edit crypto amounts.</p></div>
+  <div class="biz-panel"><h3>Private by default</h3><p>Accept shielded coins — <b>ZKAS</b>, <b>Zcash</b> and shielded <b>BLOCK</b> — to give customers a confidential way to pay you.</p></div>
+  <div class="biz-panel"><h3>Flat {fee_pct}% fee</h3><p>One simple platform fee of {fee_pct}% — no monthly cost, no setup fee, no surprises.</p></div>
+</div>
+
+<h2>Coins you can accept</h2>
+<div class="biz-row" style="margin:.4rem 0 1.2rem">{coin_chips}</div>
+
+<h2>How cashing out works</h2>
+<ol class="biz-steps">
+  <li>A customer pays a product's live crypto amount to your receiving address.</li>
+  <li>The coin arrives in your own wallet — you custody it from the first second.</li>
+  <li>Swap it in your Blockle wallet, or withdraw to an exchange to convert to fiat.</li>
+</ol>
+
+<h2>Create your store</h2>
+<form class="biz-form" id="signup" style="margin-top:1rem">
+  <div class="biz-field"><label for="su-name">Business name</label>
+    <input class="biz-input" id="su-name" maxlength="80" autocomplete="organization" required></div>
+  <div class="biz-field"><label for="su-desc">Short description <span class="hint">(optional)</span></label>
+    <textarea class="biz-ta" id="su-desc" maxlength="600"></textarea></div>
+
+  <div class="biz-field"><label>Are you a cannabis company?</label>
+    <div class="biz-radio">
+      <label><input type="radio" name="su-cannabis" value="no" checked> No</label>
+      <label><input type="radio" name="su-cannabis" value="yes"> Yes</label>
+    </div>
+    <span class="hint">Cannabis businesses may accept shielded coins only and must be licensed in a US state where cannabis is legal.</span>
+  </div>
+
+  <div class="biz-field" id="su-state-field" hidden><label for="su-state">US state your cannabis business is based in</label>
+    <select class="biz-sel" id="su-state"></select></div>
+
+  <div class="biz-field"><label>Coins to accept</label>
+    <div class="biz-coins" id="su-coins"></div>
+    <span class="hint">Shielded coins are marked. A cannabis store is limited to shielded coins.</span></div>
+
+  <div class="biz-field"><label>Receiving addresses</label>
+    <div class="biz-addrs" id="su-addrs"></div>
+    <span class="hint">Give one address per coin you accept — payments go straight here.</span></div>
+
+  <div class="biz-field"><label for="su-email">Contact email <span class="hint">(optional, private — never shown publicly)</span></label>
+    <input class="biz-input" id="su-email" type="email" maxlength="120" autocomplete="email"></div>
+
+  <label class="biz-terms"><input type="checkbox" id="su-terms"><span id="su-terms-text"></span></label>
+
+  <div class="biz-row"><button class="btn primary" type="submit">Create store</button><span class="biz-err" id="su-err"></span></div>
+</form>
+
+<div id="su-done" hidden></div>
+
+<p class="sub" style="margin-top:1.6rem">Already have a store? <a href="/business/admin">Open your admin console →</a></p>
+<script type="application/json" id="biz-cfg">{cfg}</script>
+<script>{js}</script>"#,
+        css = BIZ_PORTAL_CSS,
+        cfg = biz_config_blob(),
+        js = SIGNUP_JS,
+    );
+    page_shell_seo(
+        "Business — sell in the Blockle wallet for crypto",
+        "Open a Blockle merchant store: list products in USD and accept crypto payments (including shielded ZKAS, Zcash and BLOCK) non-custodially, with server-side live price conversion and a flat 10% fee.",
+        "/business",
+        "",
+        body,
+    )
+}
+
+const SIGNUP_JS: &str = r#"
+(function(){
+  var CFG; try{ CFG=JSON.parse(document.getElementById('biz-cfg').textContent); }catch(e){ return; }
+  var feePct = Math.round((CFG.feeBps||0)/100);
+  function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  function el(id){return document.getElementById(id);}
+  function isCannabis(){ var r=document.querySelector('input[name="su-cannabis"]:checked'); return r&&r.value==='yes'; }
+
+  // State dropdown.
+  var stateSel=el('su-state');
+  stateSel.innerHTML='<option value="">Select a state…</option>'+CFG.states.map(function(s){return '<option value="'+esc(s.code)+'">'+esc(s.name)+'</option>';}).join('');
+
+  // Coin checkboxes.
+  var coinsBox=el('su-coins');
+  coinsBox.innerHTML=CFG.assets.map(function(a){
+    return '<label class="biz-coin" data-sym="'+esc(a.symbol)+'" data-sh="'+(a.shielded?'1':'0')+'">'+
+      '<input type="checkbox" class="su-coin" value="'+esc(a.symbol)+'">'+
+      '<span class="csym">'+esc(a.symbol)+'</span>'+
+      (a.shielded?'<span class="shield">shielded</span>':'')+'</label>';
+  }).join('');
+
+  var addrsBox=el('su-addrs');
+  function selectedCoins(){ return Array.prototype.slice.call(document.querySelectorAll('.su-coin:checked')).map(function(c){return c.value;}); }
+  function renderAddrs(){
+    var sel=selectedCoins();
+    var existing={};
+    addrsBox.querySelectorAll('input[data-addr]').forEach(function(i){ existing[i.getAttribute('data-addr')]=i.value; });
+    addrsBox.innerHTML=sel.map(function(sym){
+      var a=CFG.assets.filter(function(x){return x.symbol===sym;})[0]||{};
+      return '<div class="biz-field"><label>'+esc(sym)+' receiving address'+(a.shielded?' <span class="shield">shielded</span>':'')+'</label>'+
+        '<input class="biz-input" data-addr="'+esc(sym)+'" maxlength="120" placeholder="'+esc(sym)+' address" value="'+esc(existing[sym]||'')+'"></div>';
+    }).join('');
+    if(!sel.length){ addrsBox.innerHTML='<span class="hint">Pick at least one coin above.</span>'; }
+  }
+
+  function applyCannabis(){
+    var can=isCannabis();
+    el('su-state-field').hidden=!can;
+    document.querySelectorAll('#su-coins .biz-coin').forEach(function(lbl){
+      var sh=lbl.getAttribute('data-sh')==='1';
+      var cb=lbl.querySelector('input');
+      if(can && !sh){ cb.checked=false; cb.disabled=true; lbl.classList.add('disabled'); }
+      else { cb.disabled=false; lbl.classList.remove('disabled'); }
+      lbl.classList.toggle('sel', cb.checked);
+    });
+    renderAddrs();
+    syncTerms();
+  }
+  function syncTerms(){
+    var t=el('su-terms-text'); var can=isCannabis();
+    if(can){
+      var st=stateSel.options[stateSel.selectedIndex]; var sn=(st&&st.value)?st.text:'my state';
+      t.innerHTML='I certify my business is a licensed cannabis business operating lawfully in <b>'+esc(sn)+'</b>, that all buyers will be age-verified (21+) as that state requires, and I agree to the Blockle Cannabis Merchant Terms &amp; Agreements (<span class="mono">'+esc(CFG.cannabisTermsVersion)+'</span>). I accept the flat '+feePct+'% platform fee.';
+    } else {
+      t.innerHTML='I agree to the Blockle Business Merchant Terms (<span class="mono">'+esc(CFG.standardTermsVersion)+'</span>), accept the flat '+feePct+'% platform fee, and confirm I am authorized to operate this business and will comply with all applicable laws.';
+    }
+  }
+
+  coinsBox.addEventListener('change',function(e){ if(e.target&&e.target.classList.contains('su-coin')){ var lbl=e.target.closest('.biz-coin'); if(lbl) lbl.classList.toggle('sel',e.target.checked); renderAddrs(); } });
+  document.querySelectorAll('input[name="su-cannabis"]').forEach(function(r){ r.addEventListener('change',applyCannabis); });
+  stateSel.addEventListener('change',syncTerms);
+  applyCannabis();
+
+  el('signup').addEventListener('submit',function(e){
+    e.preventDefault();
+    var err=el('su-err'); err.textContent='';
+    var accept=selectedCoins();
+    if(!accept.length){ err.textContent='Choose at least one coin to accept.'; return; }
+    var addresses={};
+    addrsBox.querySelectorAll('input[data-addr]').forEach(function(i){ addresses[i.getAttribute('data-addr')]=i.value.trim(); });
+    if(!el('su-terms').checked){ err.textContent='Please accept the merchant terms.'; return; }
+    var payload={
+      name:el('su-name').value,
+      description:el('su-desc').value,
+      cannabis:isCannabis(),
+      state:isCannabis()?stateSel.value:'',
+      acceptTerms:true,
+      accept:accept,
+      addresses:addresses,
+      email:el('su-email').value
+    };
+    fetch('/api/business/signup',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})
+      .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});})
+      .then(function(res){
+        if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Sign-up failed.'; return; }
+        var j=res.j;
+        el('signup').style.display='none';
+        var d=el('su-done'); d.hidden=false;
+        d.innerHTML='<h2>Your store is live</h2>'+
+          '<p>Public store page: <a href="'+esc(j.storeUrl)+'">'+esc(location.origin+j.storeUrl)+'</a></p>'+
+          '<div class="biz-warn"><b>Save your admin token now — it is shown only once.</b> It is the only key to edit your store; Blockle cannot recover it for you.</div>'+
+          '<div class="biz-field" style="margin-top:.8rem"><label>Merchant ID</label><div class="biz-token">'+esc(j.merchantId)+'</div></div>'+
+          '<div class="biz-field" style="margin-top:.6rem"><label>Admin token</label><div class="biz-token">'+esc(j.adminToken)+'</div></div>'+
+          '<div class="biz-row" style="margin-top:.9rem"><button class="btn primary" id="su-copy" type="button">Copy ID + token</button>'+
+          '<a class="btn" href="/business/admin">Go to admin console →</a></div>';
+        var btn=el('su-copy');
+        if(btn) btn.addEventListener('click',function(){ try{ navigator.clipboard.writeText('merchantId: '+j.merchantId+'\nadminToken: '+j.adminToken); btn.textContent='Copied'; }catch(e){} });
+      })
+      .catch(function(){ err.textContent='Network error — please try again.'; });
+  });
+})();
+"#;
+
+/// Gated admin console. The HTML is a shell; it holds nothing until the
+/// merchant presents their id + admin token to the authed POST endpoints.
+fn page_business_admin() -> String {
+    let body = format!(
+        r#"{css}
+<h1>Store admin</h1>
+<p class="biz-lede">Sign in with the merchant ID and admin token you saved at sign-up to edit your store. Everything here is gated by that token — Blockle keeps no password and cannot recover a lost token.</p>
+
+<form class="biz-form" id="auth" style="max-width:520px">
+  <div class="biz-field"><label for="ad-id">Merchant ID</label><input class="biz-input" id="ad-id" autocomplete="off" required></div>
+  <div class="biz-field"><label for="ad-token">Admin token</label><input class="biz-input" id="ad-token" type="password" autocomplete="off" required></div>
+  <div class="biz-row"><button class="btn primary" type="submit">Sign in</button><span class="biz-err" id="ad-err"></span></div>
+</form>
+
+<div id="ad-app" hidden></div>
+<script type="application/json" id="biz-cfg">{cfg}</script>
+<script>{js}</script>"#,
+        css = BIZ_PORTAL_CSS,
+        cfg = biz_config_blob(),
+        js = ADMIN_JS,
+    );
+    page_shell_seo(
+        "Store admin — Blockle Business",
+        "Gated admin console for a Blockle merchant store: edit products, USD prices, accepted coins and receiving addresses.",
+        "",
+        "",
+        body,
+    )
+}
+
+const ADMIN_JS: &str = r#"
+(function(){
+  var CFG; try{ CFG=JSON.parse(document.getElementById('biz-cfg').textContent); }catch(e){ CFG={assets:[],states:[],feeBps:1000}; }
+  var feePct=Math.round((CFG.feeBps||0)/100);
+  var M=null, CRED=null;
+  function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  function el(id){return document.getElementById(id);}
+  function post(path,payload){
+    return fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})
+      .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});});
+  }
+  el('auth').addEventListener('submit',function(e){
+    e.preventDefault();
+    var err=el('ad-err'); err.textContent='';
+    var cred={merchantId:el('ad-id').value.trim(), token:el('ad-token').value.trim()};
+    post('/api/business/admin/load',cred).then(function(res){
+      if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Sign-in failed.'; return; }
+      CRED=cred; M=res.j.merchant; el('auth').style.display='none'; el('ad-app').hidden=false; renderApp();
+    }).catch(function(){ err.textContent='Network error.'; });
+  });
+
+  function prodRow(p){
+    p=p||{name:'',description:'',image:'',usd:''};
+    return '<div class="biz-editrow"><div class="fields">'+
+      '<div class="biz-field"><label>Product name</label><input class="biz-input p-name" maxlength="80" value="'+esc(p.name)+'"></div>'+
+      '<div class="biz-field"><label>Price (USD)</label><input class="biz-input p-usd" type="number" min="0" step="0.01" value="'+esc(p.usd)+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><label>Description</label><input class="biz-input p-desc" maxlength="300" value="'+esc(p.description)+'"></div>'+
+      '<div class="biz-field" style="grid-column:1/-1"><label>Image URL <span class="hint">(http/https, optional)</span></label><input class="biz-input p-img" maxlength="2048" placeholder="https://…" value="'+esc(p.image)+'"></div>'+
+      '</div><div><button class="btn sm p-del" type="button" aria-label="Remove product">Remove</button></div></div>';
+  }
+  function renderApp(){
+    var can=!!M.cannabis;
+    var accepted=M.accept||[];
+    var addrs=M.addresses||{};
+    var h='<div class="biz-hdr"><h2 style="margin:0;border:0;padding:0">'+esc(M.name)+'</h2>'+
+      '<span class="mode">'+(can?('Cannabis · '+esc(M.stateName||M.state)):'Standard')+'</span>'+
+      '<span class="mode">flat '+feePct+'% fee</span></div>'+
+      '<p class="sub">Public store: <a href="'+esc(M.storeUrl)+'" target="_blank" rel="noopener">'+esc(location.origin+M.storeUrl)+'</a></p>';
+    if(can){ h+='<div class="biz-warn">This is a licensed cannabis store (terms <span class="mono">'+esc(M.termsVersion)+'</span>). It can accept shielded coins only; the compliance details set at sign-up cannot be changed here.</div>'; }
+    h+='<form id="store-form" class="biz-form" style="max-width:660px">'+
+      '<div class="biz-field"><label>Business name</label><input class="biz-input" id="f-name" maxlength="80" value="'+esc(M.name)+'" required></div>'+
+      '<div class="biz-field"><label>Description</label><textarea class="biz-ta" id="f-desc" maxlength="600">'+esc(M.description)+'</textarea></div>'+
+      '<div class="biz-field"><label>Coins to accept</label><div class="biz-coins" id="f-coins"></div>'+
+        '<span class="hint">'+(can?'Shielded coins only.':'Choose any supported coin.')+'</span></div>'+
+      '<div class="biz-field"><label>Receiving addresses</label><div class="biz-addrs" id="f-addrs"></div></div>'+
+      '<div class="biz-field"><label>Contact email (private)</label><input class="biz-input" id="f-email" type="email" maxlength="120" value="'+esc(M.contactEmail)+'"></div>'+
+      '</form>'+
+      '<h2>Products</h2><div class="biz-prodlist" id="prodlist"></div>'+
+      '<div class="biz-row"><button class="btn" id="add-prod" type="button">+ Add product</button></div>'+
+      '<div class="biz-row" style="margin-top:1.4rem"><button class="btn primary" id="save" type="button">Save store</button>'+
+      '<span class="biz-ok" id="save-ok"></span><span class="biz-err" id="save-err"></span></div>';
+    el('ad-app').innerHTML=h;
+
+    var coinsBox=el('f-coins');
+    coinsBox.innerHTML=CFG.assets.filter(function(a){ return can? a.shielded : true; }).map(function(a){
+      var on=accepted.indexOf(a.symbol)>=0;
+      return '<label class="biz-coin'+(on?' sel':'')+'" data-sym="'+esc(a.symbol)+'">'+
+        '<input type="checkbox" class="f-coin" value="'+esc(a.symbol)+'"'+(on?' checked':'')+'>'+
+        '<span class="csym">'+esc(a.symbol)+'</span>'+(a.shielded?'<span class="shield">shielded</span>':'')+'</label>';
+    }).join('');
+    var addrsBox=el('f-addrs');
+    function selected(){ return Array.prototype.slice.call(document.querySelectorAll('.f-coin:checked')).map(function(c){return c.value;}); }
+    function renderAddrs(){
+      var existing={};
+      addrsBox.querySelectorAll('input[data-addr]').forEach(function(i){ existing[i.getAttribute('data-addr')]=i.value; });
+      var sel=selected();
+      addrsBox.innerHTML=sel.map(function(sym){
+        var a=CFG.assets.filter(function(x){return x.symbol===sym;})[0]||{};
+        var val=(sym in existing)?existing[sym]:(addrs[sym]||'');
+        return '<div class="biz-field"><label>'+esc(sym)+' receiving address'+(a.shielded?' <span class="shield">shielded</span>':'')+'</label>'+
+          '<input class="biz-input" data-addr="'+esc(sym)+'" maxlength="120" placeholder="'+esc(sym)+' address" value="'+esc(val)+'"></div>';
+      }).join('');
+      if(!sel.length){ addrsBox.innerHTML='<span class="hint">Pick at least one coin above.</span>'; }
+    }
+    coinsBox.addEventListener('change',function(e){ if(e.target&&e.target.classList.contains('f-coin')){ var lbl=e.target.closest('.biz-coin'); if(lbl) lbl.classList.toggle('sel',e.target.checked); renderAddrs(); } });
+    renderAddrs();
+
+    var list=el('prodlist');
+    (M.products||[]).forEach(function(p){ var d=document.createElement('div'); d.innerHTML=prodRow(p); list.appendChild(d.firstChild); });
+    if(!(M.products||[]).length){ var d=document.createElement('div'); d.innerHTML=prodRow(null); list.appendChild(d.firstChild); }
+    el('add-prod').addEventListener('click',function(){ var d=document.createElement('div'); d.innerHTML=prodRow(null); list.appendChild(d.firstChild); });
+    list.addEventListener('click',function(e){ if(e.target&&e.target.classList.contains('p-del')){ var row=e.target.closest('.biz-editrow'); if(row) row.remove(); } });
+    el('save').addEventListener('click',doSave);
+  }
+  function doSave(){
+    var ok=el('save-ok'), err=el('save-err'); ok.textContent=''; err.textContent='';
+    var accept=Array.prototype.slice.call(document.querySelectorAll('.f-coin:checked')).map(function(c){return c.value;});
+    var addresses={};
+    document.querySelectorAll('#f-addrs input[data-addr]').forEach(function(i){ addresses[i.getAttribute('data-addr')]=i.value.trim(); });
+    var products=[];
+    document.querySelectorAll('#prodlist .biz-editrow').forEach(function(row){
+      var name=row.querySelector('.p-name').value.trim();
+      if(!name) return;
+      products.push({
+        name:name,
+        description:row.querySelector('.p-desc').value,
+        image:row.querySelector('.p-img').value.trim(),
+        usd:parseFloat(row.querySelector('.p-usd').value)
+      });
+    });
+    var payload={
+      merchantId:CRED.merchantId, token:CRED.token,
+      name:el('f-name').value, description:el('f-desc').value,
+      accept:accept, addresses:addresses,
+      email:el('f-email').value, products:products
+    };
+    post('/api/business/admin/save',payload).then(function(res){
+      if(!res.ok){ err.textContent=(res.j&&res.j.error)||'Save failed.'; return; }
+      M=res.j.merchant; ok.textContent='Saved.'; setTimeout(function(){ok.textContent='';},2500);
+    }).catch(function(){ err.textContent='Network error.'; });
+  }
+})();
+"#;
+
+// ================================================================================================
+// Tests — merchant portal (conversion math, auth/escaping/cannabis invariants)
+// ================================================================================================
+#[cfg(test)]
+mod business_tests {
+    use super::*;
+
+    fn mk(name: &str, accept: &[&str], products: Vec<Product>) -> Merchant {
+        let mut addresses = HashMap::new();
+        for s in accept {
+            addresses.insert((*s).to_string(), format!("{}addr", s.to_lowercase()));
+        }
+        Merchant {
+            id: "abc123".into(),
+            slug: "acme".into(),
+            token: "sekret-token-value".into(),
+            name: name.into(),
+            description: String::new(),
+            contact_email: "owner@example.com".into(),
+            accept: accept.iter().map(|s| s.to_string()).collect(),
+            addresses,
+            cannabis: false,
+            state: String::new(),
+            terms_version: STANDARD_TERMS_VERSION.into(),
+            terms_accepted_at: 0,
+            created: 0,
+            products,
+        }
+    }
+
+    // ---- USD -> crypto conversion math (server-side) ----
+    #[test]
+    fn usd_to_coin_amount_basic() {
+        assert_eq!(usd_to_coin_amount(10.0, 0.10), Some(100.0));
+        let z = usd_to_coin_amount(1.0, 0.085).unwrap();
+        assert!((z - 11.764705).abs() < 1e-4, "got {z}");
+        assert_eq!(usd_to_coin_amount(0.0, 0.10), Some(0.0));
+    }
+
+    #[test]
+    fn usd_to_coin_amount_fails_closed() {
+        assert_eq!(usd_to_coin_amount(10.0, 0.0), None);
+        assert_eq!(usd_to_coin_amount(10.0, -1.0), None);
+        assert_eq!(usd_to_coin_amount(10.0, f64::NAN), None);
+        assert_eq!(usd_to_coin_amount(10.0, f64::INFINITY), None);
+        assert_eq!(usd_to_coin_amount(-5.0, 0.10), None);
+        assert_eq!(usd_to_coin_amount(f64::NAN, 0.10), None);
+    }
+
+    #[test]
+    fn coin_base_units_rounding_and_overflow() {
+        assert_eq!(coin_base_units(100.0, 8), Some(10_000_000_000));
+        assert_eq!(coin_base_units(1.23456789, 8), Some(123_456_789));
+        assert_eq!(coin_base_units(0.000000016, 8), Some(2));
+        assert_eq!(coin_base_units(0.000000014, 8), Some(1));
+        assert_eq!(coin_base_units(1e30, 8), None);
+        assert_eq!(coin_base_units(-1.0, 8), None);
+    }
+
+    #[test]
+    fn valid_usd_guards() {
+        assert!(valid_usd(0.0));
+        assert!(valid_usd(19.99));
+        assert!(!valid_usd(-0.01));
+        assert!(!valid_usd(f64::NAN));
+        assert!(!valid_usd(f64::INFINITY));
+        assert!(!valid_usd(2_000_000_000.0));
+    }
+
+    #[test]
+    fn block_usd_prefers_history_then_config_then_floor() {
+        let hist = json!([{"price": 0.5}, {"price": 0.0}, {"price": 0.73}]);
+        assert_eq!(block_usd_from(&json!({}), &hist), Some(0.73));
+        assert_eq!(block_usd_from(&json!({"startPrice": 0.42}), &json!([])), Some(0.42));
+        assert_eq!(block_usd_from(&json!({}), &json!([])), Some(0.10));
+    }
+
+    // ---- escaping / URL guard (XSS defense) ----
+    #[test]
+    fn esc_html_neutralizes_xss() {
+        assert_eq!(
+            esc_html("<script>alert('x')</script>&\""),
+            "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;"
+        );
+        assert_eq!(esc_html("\"><img src=x onerror=alert(1)>"), "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;");
+    }
+
+    #[test]
+    fn safe_http_url_only_accepts_http_s() {
+        assert_eq!(safe_http_url("https://cdn.example.com/a.png").as_deref(), Some("https://cdn.example.com/a.png"));
+        assert_eq!(safe_http_url("http://example.com/x").as_deref(), Some("http://example.com/x"));
+        assert_eq!(safe_http_url("javascript:alert(1)"), None);
+        assert_eq!(safe_http_url("data:text/html,<script>"), None);
+        assert_eq!(safe_http_url("/relative/path.png"), None);
+        assert_eq!(safe_http_url("//evil.com/x"), None);
+        assert_eq!(safe_http_url("https://x/\"onload=alert(1)"), None);
+        assert_eq!(safe_http_url("https://x/a b.png"), None);
+    }
+
+    // ---- stored-field sanitization ----
+    #[test]
+    fn field_sanitizers_strip_markup_and_control() {
+        assert_eq!(field1("  <b>Acme</b>  ", 80), "bAcme/b");
+        assert_eq!(field1("a\u{0007}b", 80), "ab");
+        assert_eq!(fieldm("line1\n<x>line2", 100), "line1\nxline2");
+        assert_eq!(addr_field("block1 qx<y>:z_-!@#"), "block1qxy:z_-");
+    }
+
+    // ---- auth gate ----
+    #[test]
+    fn ct_eq_token_gate() {
+        assert!(ct_eq("sekret-token-value", "sekret-token-value"));
+        assert!(!ct_eq("sekret-token-value", "sekret-token-valuE"));
+        assert!(!ct_eq("sekret-token-value", "wrong"));
+        assert!(!ct_eq("sekret-token-value", ""));
+    }
+
+    // ---- accept-list catalog + shielded classification ----
+    #[test]
+    fn catalog_and_shielded_classification() {
+        // The shielded set is exactly ZKAS / ZEC / BLOCK.
+        assert!(is_shielded("BLOCK") && is_shielded("ZKAS") && is_shielded("ZEC"));
+        assert!(!is_shielded("ETH") && !is_shielded("BTC") && !is_shielded("USDC"));
+        // Unknown coins are not shielded and not in the catalog.
+        assert!(!is_shielded("DOGE2") && asset_def("DOGE2").is_none());
+        // Normalization keeps catalog order, dedupes, drops unknowns, case-insensitive.
+        let n = normalize_accept(&["eth".into(), "ZKAS".into(), "bogus".into(), "ETH".into(), "block".into()]);
+        assert_eq!(n, vec!["BLOCK".to_string(), "ZKAS".to_string(), "ETH".to_string()]);
+    }
+
+    // ---- legal-state gate ----
+    #[test]
+    fn legal_state_gate() {
+        assert!(legal_state("MN") && legal_state("ca") && legal_state("NY"));
+        assert!(!legal_state("TX") && !legal_state("ID") && !legal_state(""));
+        assert_eq!(state_name("MN"), "Minnesota");
+    }
+
+    // ---- signup/validation rules ----
+    #[test]
+    fn validate_requires_name_accept_addr_terms() {
+        let mut addr = HashMap::new();
+        addr.insert("ETH".to_string(), "0xabc".to_string());
+        // Happy path (non-cannabis).
+        assert!(validate_merchant_input("Acme", &["ETH".into()], &addr, false, "", true).is_ok());
+        // Missing name.
+        assert!(validate_merchant_input("", &["ETH".into()], &addr, false, "", true).is_err());
+        // Empty accept-list.
+        assert!(validate_merchant_input("Acme", &[], &HashMap::new(), false, "", true).is_err());
+        // Accepted coin with no address.
+        assert!(validate_merchant_input("Acme", &["ETH".into()], &HashMap::new(), false, "", true).is_err());
+        // Unknown coin.
+        assert!(validate_merchant_input("Acme", &["FOO".into()], &addr, false, "", true).is_err());
+        // Terms not accepted.
+        assert!(validate_merchant_input("Acme", &["ETH".into()], &addr, false, "", false).is_err());
+    }
+
+    #[test]
+    fn validate_cannabis_rules() {
+        let mut shielded = HashMap::new();
+        shielded.insert("ZKAS".to_string(), "zkasaddr".to_string());
+        shielded.insert("BLOCK".to_string(), "block1x".to_string());
+        // Cannabis in a legal state, shielded-only -> ok.
+        assert!(validate_merchant_input("Bud", &["ZKAS".into(), "BLOCK".into()], &shielded, true, "MN", true).is_ok());
+        // Cannabis in a NON-legal state -> rejected.
+        assert!(validate_merchant_input("Bud", &["ZKAS".into()], &shielded, true, "TX", true).is_err());
+        // Cannabis with no state -> rejected.
+        assert!(validate_merchant_input("Bud", &["ZKAS".into()], &shielded, true, "", true).is_err());
+        // Cannabis accepting a NON-shielded coin -> rejected.
+        let mut mixed = shielded.clone();
+        mixed.insert("ETH".to_string(), "0xabc".to_string());
+        assert!(validate_merchant_input("Bud", &["ZKAS".into(), "ETH".into()], &mixed, true, "MN", true).is_err());
+    }
+
+    // ---- no-secret-leak + server-resolved quote invariants ----
+    #[test]
+    fn admin_json_never_contains_token() {
+        let m = mk("Acme", &["ETH"], vec![Product {
+            id: "p1".into(), name: "Widget".into(), description: "d".into(), image: String::new(), usd: 12.5,
+        }]);
+        let v = merchant_admin_json(&m);
+        let s = v.to_string();
+        assert!(!s.contains("sekret-token-value"), "admin JSON leaked the token: {s}");
+        assert!(!s.contains("\"token\""), "admin JSON exposed a token field");
+        assert_eq!(v["products"][0]["usd"].as_f64(), Some(12.5));
+        assert_eq!(v["feeBps"].as_u64(), Some(PLATFORM_FEE_BPS as u64));
+    }
+
+    // ---- handler-level checks ----
+    #[test]
+    fn signup_rejects_bad_input_before_touching_disk() {
+        // Missing receiving address for the chosen coin -> 400, no write.
+        let (code, ct, body) = api_business_signup(&json!({
+            "name":"Acme","accept":["ETH"],"acceptTerms":true
+        }));
+        assert_eq!(code, "400 Bad Request");
+        assert_eq!(ct, "application/json");
+        assert!(String::from_utf8_lossy(&body).contains("ETH"));
+        // No accepted coin -> 400.
+        let (code, _, _) = api_business_signup(&json!({"name":"Acme","acceptTerms":true,"accept":[]}));
+        assert_eq!(code, "400 Bad Request");
+        // Cannabis in an illegal state -> 400 even with shielded coin + address.
+        let (code, _, body) = api_business_signup(&json!({
+            "name":"Bud","accept":["ZKAS"],"addresses":{"ZKAS":"zkasaddr"},
+            "acceptTerms":true,"cannabis":true,"state":"TX"
+        }));
+        assert_eq!(code, "400 Bad Request");
+        assert!(String::from_utf8_lossy(&body).to_lowercase().contains("state"));
+        // Cannabis accepting a non-shielded coin -> 400.
+        let (code, _, _) = api_business_signup(&json!({
+            "name":"Bud","accept":["ETH"],"addresses":{"ETH":"0xabc"},
+            "acceptTerms":true,"cannabis":true,"state":"MN"
+        }));
+        assert_eq!(code, "400 Bad Request");
+    }
+
+    #[test]
+    fn admin_endpoints_reject_without_valid_token() {
+        let (code, _, body) = api_business_admin_load(&json!({"merchantId":"deadbeef","token":""}));
+        assert_eq!(code, "401 Unauthorized");
+        assert!(String::from_utf8_lossy(&body).contains("invalid merchant id or admin token"));
+        let (code, _, _) = api_business_admin_save(&json!({"merchantId":"deadbeef","token":"nope","name":"x"}));
+        assert_eq!(code, "401 Unauthorized");
+    }
+
+    #[test]
+    fn portal_pages_render_without_panicking() {
+        let land = page_business();
+        assert!(land.contains("id=\"signup\""));
+        assert!(land.contains("/api/business/signup"));
+        assert!(land.contains("cannabis"));
+        assert!(land.contains("shielded"));
+        let admin = page_business_admin();
+        assert!(admin.contains("id=\"auth\""));
+        assert!(admin.contains("/api/business/admin/load"));
+        // The admin HTML shell carries no merchant data until authed.
+        assert!(!admin.contains("sekret-token-value"));
+    }
+
+    #[test]
+    fn store_render_escapes_merchant_content() {
+        let mut m = mk("Acme \" <b>Co</b> & Sons", &["ZKAS"], vec![Product {
+            id: "p1".into(),
+            name: "<script>alert(1)</script>".into(),
+            description: "nice & \"quoted\"".into(),
+            image: String::new(),
+            usd: 5.0,
+        }]);
+        m.addresses.insert("ZKAS".into(), "zkassafeaddr".into());
+        let q = store_quote(&m);
+        let html = render_store_html(&m, &q);
+        assert!(!html.contains("<script>alert(1)</script>"), "raw script tag rendered");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "product name not escaped");
+        assert!(html.contains("Acme &quot; &lt;b&gt;Co&lt;/b&gt; &amp; Sons"), "merchant name not escaped");
+        assert!(html.contains("nice &amp; &quot;quoted&quot;"), "description not escaped");
+        assert!(!html.contains("sekret-token-value"));
+    }
+
+    #[test]
+    fn store_image_url_guarded_against_xss() {
+        // A javascript: image URL never survives the store-time guard. Simulate
+        // the save path: a bad URL is dropped; a good one is kept + escaped.
+        assert_eq!(safe_http_url("javascript:alert(1)"), None);
+        let mut m = mk("Acme", &["ZKAS"], vec![Product {
+            id: "p1".into(), name: "X".into(), description: String::new(),
+            image: "https://cdn.example.com/a.png".into(), usd: 1.0,
+        }]);
+        m.addresses.insert("ZKAS".into(), "zkassafeaddr".into());
+        let q = store_quote(&m);
+        let html = render_store_html(&m, &q);
+        assert!(html.contains("src=\"https://cdn.example.com/a.png\""));
+    }
+
+    #[test]
+    fn store_quote_is_server_resolved_and_leak_free() {
+        let m = mk("Acme", &["BLOCK", "ZKAS"], vec![Product {
+            id: "p1".into(), name: "Widget".into(), description: String::new(), image: String::new(), usd: 20.0,
+        }]);
+        let q = store_quote(&m);
+        // The merchant token never appears in a public quote.
+        assert!(!q.to_string().contains("sekret-token-value"));
+        // USD echoed from the stored price (not any client input).
+        let items = q["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["usd"].as_f64(), Some(20.0));
+        // BLOCK is always priceable from the buy-curve reference, so a BLOCK
+        // amount is resolved server-side.
+        let block_amt = items[0]["amounts"]["BLOCK"].as_str();
+        assert!(block_amt.is_some(), "server-resolved BLOCK amount expected");
+        // The assets array carries the public receiving address + shielded flag.
+        let assets = q["assets"].as_array().unwrap();
+        assert!(assets.iter().any(|a| a["symbol"] == "BLOCK" && a["shielded"] == true));
+    }
 }

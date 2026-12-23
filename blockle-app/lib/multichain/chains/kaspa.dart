@@ -110,10 +110,8 @@ class KaspaAdapter implements ChainAdapter, TxHistorySource {
     }
     final amount = int.tryParse(req.amount);
     if (amount == null || amount <= 0) throw ArgumentError('Invalid amount');
-    // Conservative flat fee (sompi) unless the caller overrides via feeRate. KAS
-    // fees are mass-based and tiny for a few inputs; overpaying slightly is safe,
-    // underpaying only risks rejection (not loss). Verified by the first test-send.
-    final fee = int.tryParse(req.feeRate ?? '') ?? 10000;
+    // Fee is MASS-BASED and depends on how many inputs the send selects, so it is
+    // computed AFTER fetching the UTXOs (see _massBasedFee below).
 
     // Fetch spendable UTXOs from the Kaspa REST indexer.
     final rawUtxos = await get('/addresses/${account.address}/utxos');
@@ -135,6 +133,21 @@ class KaspaAdapter implements ChainAdapter, TxHistorySource {
       }
     }
     if (utxos.isEmpty) throw StateError('No spendable KAS at this address');
+
+    // Mass-based minimum fee (sompi). Post-Crescendo Kaspa rejects any tx whose
+    // fee < compute_mass * minimum_feerate, where minimum_feerate is a FIXED
+    // 100 sompi/gram (minimum_relay_transaction_fee 100_000 sompi/kg / 1000) — an
+    // acceptance floor, independent of congestion, not a priority bid. compute_mass
+    // for a v0 P2PK tx is base(94) + inputs*1118 + outputs*412 grams (serialized
+    // size*1 + scriptPubKey*10 + sigOps*1000; storage mass is NOT part of the fee
+    // floor per consensus check_relay_fee). We mirror the engine's largest-first
+    // coin-select + dust-fold so the input/output counts match the tx it builds,
+    // iterating because a larger fee can pull in one more input. The old flat
+    // 10_000 only covered ~100 grams, so it bricked EVERY real send (even a single
+    // input needs ~2,036 grams ≈ 203,600 sompi). A caller may still bid higher.
+    final computedFee = _massBasedFee(utxos, amount);
+    final userFee = int.tryParse(req.feeRate ?? '');
+    final fee = (userFee != null && userFee > computedFee) ? userFee : computedFee;
 
     // Build + sign ENTIRELY in the native lib (coin-select, fee, change, Schnorr
     // sign over the consensus sighash) — nothing fund-critical lives in Dart.
@@ -242,6 +255,46 @@ class KaspaAdapter implements ChainAdapter, TxHistorySource {
     } catch (_) {
       return const [];
     }
+  }
+
+  /// Change at or below this (sompi) is folded into the fee instead of made as a
+  /// dust output — matches the native engine's `DUST_THRESHOLD`.
+  static const int _kDust = 1000;
+
+  /// The mass-based minimum fee (sompi) for a send of [amount] from [utxos].
+  ///
+  /// Mirrors the native engine's coin selection (largest-first until the inputs
+  /// cover amount+fee) and its dust-fold (change <= [_kDust] is absorbed into the
+  /// fee, so there is no change output) so the input/output counts — and therefore
+  /// the computed mass — match the transaction the engine will actually sign.
+  /// compute_mass = base(94) + inputs*1118 + outputs*412 grams; the required fee is
+  /// mass * 100 sompi/gram (the fixed consensus minimum relay feerate). A +20%
+  /// margin absorbs any serialized-size slack and buys prompt inclusion. Iterates
+  /// to a fixpoint because raising the fee can require one more input.
+  static int _massBasedFee(List<Map<String, dynamic>> utxos, int amount) {
+    const feerate = 100; // sompi per gram — fixed minimum relay feerate
+    final sorted = [...utxos]
+      ..sort((a, b) => (b['amount'] as int).compareTo(a['amount'] as int));
+    var fee = 0;
+    for (var iter = 0; iter < 16; iter++) {
+      final need = amount + fee;
+      var total = 0;
+      var nIn = 0;
+      for (final u in sorted) {
+        total += u['amount'] as int;
+        nIn++;
+        if (total >= need) break;
+      }
+      if (total < need) break; // insufficient funds — the engine will report it
+      final change = total - amount - fee;
+      final nOut = change > _kDust ? 2 : 1; // dust change is folded into the fee
+      final mass = 94 + 1118 * nIn + 412 * nOut;
+      final target = (mass * feerate * 6) ~/ 5; // mass*100 + 20% margin
+      if (target <= fee) break; // converged: the current fee covers this mass
+      fee = target;
+    }
+    // Never return 0 (a 1-in/1-out floor), even if selection couldn't converge.
+    return fee > 0 ? fee : (94 + 1118 + 412) * feerate * 6 ~/ 5;
   }
 
   static String _toKas(String sompi) {

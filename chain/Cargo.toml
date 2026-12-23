@@ -6,6 +6,8 @@ members = [
     "crates/chain",
     "crates/vm",
     "crates/zk",
+    "crates/shielded-wallet",
+    "crates/shielded-ffi",
     "crates/node",
 ]
 
@@ -48,6 +50,7 @@ blockle-zk = { path = "crates/zk", version = "1.1.12" }
 blockle-pow = { path = "crates/pow", version = "1.1.12" }
 blockle-chain = { path = "crates/chain", version = "1.1.12" }
 blockle-vm = { path = "crates/vm", version = "1.1.12" }
+blockle-shielded-wallet = { path = "crates/shielded-wallet", version = "1.1.12" }
 
 [profile.release]
 lto = "thin"

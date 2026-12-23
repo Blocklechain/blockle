@@ -25,7 +25,11 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../agent/channels.dart' show providerGuides;
 import '../agent/providers.dart' show localPresets;
+import 'package:http/http.dart' as http;
+
 import '../multichain/accounts.dart';
+import '../multichain/backup_client.dart' show kDefaultOrigin;
+import '../multichain/chains/shielded_block_service.dart';
 import '../multichain/chains/chain_adapter.dart';
 import '../multichain/chains/registry.dart';
 import '../multichain/chains/zkas.dart' show ZkasAdapter;
@@ -49,6 +53,7 @@ const List<String> kDisplayChains = [
   // coin) and Kaspa (its parent chain).
   'zkas',
   'kaspa',
+  'xeris',
   'ethereum',
   'base',
   'arbitrum',
@@ -61,6 +66,7 @@ const List<String> kDisplayChains = [
   'litecoin',
   'dogecoin',
   'bitcoincash',
+  'zcash',
   'solana',
   'tron',
   'ton',
@@ -68,8 +74,6 @@ const List<String> kDisplayChains = [
   'stellar',
   'tezos',
   'cardano',
-  'kaspa',
-  'zkas',
 ];
 
 /// The EVM networks — all share one secp256k1 address (m/44'/60') + the same
@@ -109,6 +113,7 @@ const Map<String, String> kChainLabels = {
   'litecoin': 'Litecoin',
   'dogecoin': 'Dogecoin',
   'bitcoincash': 'Bitcoin Cash',
+  'zcash': 'Zcash',
   'solana': 'Solana',
   'tron': 'Tron',
   'ton': 'TON',
@@ -118,6 +123,7 @@ const Map<String, String> kChainLabels = {
   'cardano': 'Cardano',
   'kaspa': 'Kaspa',
   'zkas': 'ZKas',
+  'xeris': 'Xeris',
 };
 
 const Map<String, String> kChainTickers = {
@@ -134,6 +140,7 @@ const Map<String, String> kChainTickers = {
   'litecoin': 'LTC',
   'dogecoin': 'DOGE',
   'bitcoincash': 'BCH',
+  'zcash': 'ZEC',
   'solana': 'SOL',
   'tron': 'TRX',
   'ton': 'TON',
@@ -143,6 +150,7 @@ const Map<String, String> kChainTickers = {
   'cardano': 'ADA',
   'kaspa': 'KAS',
   'zkas': 'ZKAS',
+  'xeris': 'XRS',
 };
 
 class MultichainController extends ChangeNotifier {
@@ -698,6 +706,89 @@ class MultichainController extends ChangeNotifier {
     } catch (_) {
       return null;
     }
+  }
+
+  /// The wallet's shielded-BLOCK (`zblockpk…`) receiving address, or null if
+  /// unavailable (locked, a single-key import with no HD seed, or the native
+  /// engine didn't ship on this platform). Deterministic from the mnemonic, so
+  /// shielded BLOCK is recoverable from the seed phrase alone (non-custodial).
+  String? shieldedBlockAddress() => accounts.shieldedBlockAddress();
+
+  /// Build a [ShieldedBlockService] for the current wallet, or null when
+  /// shielded BLOCK is unavailable (locked, single-key import, or the native
+  /// engine didn't ship). [origin] is the node/API origin (defaults to
+  /// blockle.org); the feed is `GET $origin/api/explorer/shielded/sync` and
+  /// sends submit to `$origin/api/submit`. Owned/spent state persists in the
+  /// wallet's secure storage. Build a fresh one per use — it closes over the
+  /// just-derived keys and is cheap.
+  ShieldedBlockService? shieldedBlockService({String origin = kDefaultOrigin}) {
+    final keys = accounts.shieldedBlockKeys();
+    if (keys == null) return null;
+    final base = origin.replaceFirst(RegExp(r'/+$'), '');
+    return ShieldedBlockService(
+      keys: keys,
+      store: CallbackNoteStore(
+        reader: (k) => _storage.read(key: k),
+        writer: (k, v) => _storage.write(key: k, value: v),
+      ),
+      fetchFeed: () async {
+        final r = await http.get(Uri.parse('$base/api/explorer/shielded/sync'));
+        if (r.statusCode >= 400) {
+          throw Exception('shielded sync feed failed: HTTP ${r.statusCode}');
+        }
+        return ShieldedSyncFeed.fromJson(
+            jsonDecode(r.body) as Map<String, dynamic>);
+      },
+      submitRaw: (rawHex) async {
+        final r = await http.post(
+          Uri.parse('$base/api/submit'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({'raw': rawHex}),
+        );
+        Map<String, dynamic> j = {};
+        try {
+          j = jsonDecode(r.body) as Map<String, dynamic>;
+        } catch (_) {}
+        if (r.statusCode >= 400 || j['error'] != null) {
+          final e = j['error'];
+          final msg = e is Map
+              ? (e['message'] ?? e.toString())
+              : (e ?? 'shielded submit failed');
+          throw Exception(msg.toString());
+        }
+        final res = j['result'] ?? j;
+        if (res is Map && res['txid'] is String) return res['txid'] as String;
+        return '';
+      },
+      // Transparent→shielded funding for one-tap private send: spend the
+      // wallet's transparent BLOCK into the self-note [commitmentHex], signed by
+      // the ML-DSA BLOCK key (the signature covers the shielded output). Submits
+      // and returns the shield txid. Null-safe: throws if the BLOCK signer is
+      // locked/unavailable.
+      shieldFunder: ({
+        required String commitmentHex,
+        required int value,
+        required int fee,
+      }) async {
+        final addr = _app.store.address;
+        if (addr == null || addr.isEmpty) {
+          throw Exception('BLOCK wallet is locked — cannot shield');
+        }
+        final u = await _app.chain.utxos(addr);
+        final utxos = (u?['utxos'] is List) ? u!['utxos'] as List : const [];
+        // WalletStore runs the WASM signer against the in-session ML-DSA secret;
+        // the signature covers the shielded output (build_shield_transfer).
+        final built = await _app.store.buildShieldTransfer(
+            jsonEncode(utxos), commitmentHex, value.toString(), fee.toString());
+        final raw = built['raw'];
+        if (raw is! String || raw.isEmpty) {
+          throw Exception('shield build returned no raw transaction');
+        }
+        await _app.chain.submit(raw); // broadcast the transparent shield tx
+        final txid = built['txid'];
+        return txid is String ? txid : '';
+      },
+    );
   }
 
   /// Speed up ZKas sync for the CURRENT wallet by scanning only from the earliest

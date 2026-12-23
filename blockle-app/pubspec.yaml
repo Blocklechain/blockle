@@ -1,7 +1,7 @@
 name: blockle_app
 description: "Blockle — shop with crypto: post-quantum wallet, marketplace & dApp browser"
 publish_to: 'none'
-version: 0.9.20+24
+version: 0.9.50+56
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -15,6 +15,11 @@ dependencies:
   provider: ^6.1.2
   http: ^1.2.2
   qr_flutter: ^4.1.0
+  # Live QR scanning for Blockle Pay (camera). The payer points the camera at a
+  # merchant's Blockle Pay QR; the scanner decodes it to a PayRequest and routes
+  # into the pre-filled Send review. Needs the iOS NSCameraUsageDescription and
+  # the Android CAMERA permission (declared in the native manifests).
+  mobile_scanner: ^5.2.3
   file_picker: ^8.1.2
   share_plus: ^10.1.2
   # In-app purchases: Apple StoreKit + Google Play Billing for the Copilot subscription.
@@ -48,6 +53,17 @@ dependencies:
   # is backgrounded (watch-only, via the stored full viewing key). See
   # lib/services/background_sync.dart.
   workmanager: ^0.6.0
+  # In-app Marketplace map. OpenStreetMap tiles via flutter_map (NOT
+  # google_maps_flutter — no Google SDK, no device-ad-id, nothing phones home
+  # about where the user shops). latlong2 is flutter_map's coordinate type.
+  flutter_map: ^7.0.2
+  latlong2: ^0.9.1
+  # Coarse device region for the cannabis legality gate: we reverse-resolve the
+  # phone's rough location to a US state and only SHOW the cannabis category
+  # where adult-use is legal. Location is optional and fail-closed — denied or
+  # unavailable hides cannabis. Needs the iOS NSLocationWhenInUseUsageDescription
+  # and Android ACCESS_COARSE_LOCATION (declared in the native manifests).
+  geolocator: ^13.0.1
 
 dev_dependencies:
   flutter_lints: ^4.0.0

@@ -122,6 +122,20 @@ class Engine {
     return _json(v);
   }
 
+  /// Build + sign a SHIELD tx: transparent UTXOs -> one shielded note output
+  /// (commitment from the shielded engine). Returns {txid, raw, change}.
+  Future<Map<String, dynamic>> buildShieldTransfer(
+      String secretHex,
+      String publicHex,
+      String utxosJson,
+      String commitmentHex,
+      String valueBase,
+      String feeBase) async {
+    final v = await _call(
+        'return await window.Engine.buildShieldTransfer(${_s(secretHex)}, ${_s(publicHex)}, ${_s(utxosJson)}, ${_s(commitmentHex)}, ${_s(valueBase)}, ${_s(feeBase)});');
+    return _json(v);
+  }
+
   Future<Map<String, dynamic>> buildDeploy(
       String secretHex,
       String publicHex,

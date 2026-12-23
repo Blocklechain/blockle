@@ -11,7 +11,9 @@ use blockle_core::keys::{
     decode_address, encode_address, pubkey_to_address, verify_signature, Keypair,
 };
 use blockle_core::transaction::OutPoint;
-use blockle_core::{ContractAction, Transaction, TxInput, TxOutput};
+use blockle_core::{
+    ContractAction, ShieldedBundle, ShieldedOutput, Transaction, TxInput, TxOutput,
+};
 use blockle_vm::{self as vm, asm, script};
 use serde::Deserialize;
 use serde_json::Value;
@@ -165,6 +167,99 @@ pub fn build_transfer(
         "raw": hexs(&raw),
         "change": change,
         "inputs": tx.inputs.len(),
+    })
+    .to_string())
+}
+
+/// Build + sign a SHIELD transfer: spend transparent BLOCK UTXOs and create one
+/// shielded note output (`ShieldedOutput { commitment, value }`), paying `fee`.
+/// The `commitment` comes from the shielded engine's fresh note (the wallet
+/// keeps that note's secrets to later spend it privately via a z→z transfer).
+/// The ML-DSA signature covers the whole tx INCLUDING the shielded bundle,
+/// because `tx.sighash()` serializes it — so the output cannot be tampered.
+/// Byte-identical to the node's `shield` assembly. Returns JSON
+/// `{ txid, raw, change }`.
+#[wasm_bindgen]
+pub fn build_shield_transfer(
+    secret_hex: &str,
+    public_hex: &str,
+    utxos_json: &str,
+    commitment_hex: &str,
+    value: u64,
+    fee: u64,
+) -> Result<String, JsError> {
+    let kp = load_kp(secret_hex, public_hex)?;
+    let utxos: Vec<Utxo> =
+        serde_json::from_str(utxos_json).map_err(|_| JsError::new("bad utxos json"))?;
+    let cbytes = hex::decode(commitment_hex).map_err(|_| JsError::new("bad commitment hex"))?;
+    let commitment: [u8; 32] = cbytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| JsError::new("commitment must be 32 bytes"))?;
+    let needed = value
+        .checked_add(fee)
+        .ok_or_else(|| JsError::new("value + fee overflow"))?;
+
+    let mut selected: Vec<OutPoint> = Vec::new();
+    let mut total: u64 = 0;
+    for u in &utxos {
+        let bytes = hex::decode(&u.txid).map_err(|_| JsError::new("bad utxo txid hex"))?;
+        let txid: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| JsError::new("utxo txid must be 32 bytes"))?;
+        selected.push(OutPoint { txid, vout: u.vout });
+        total = total.saturating_add(u.amount);
+        if total >= needed {
+            break;
+        }
+    }
+    if total < needed {
+        return Err(JsError::new("insufficient spendable funds"));
+    }
+
+    // The shielded value is consumed by the ShieldedOutput; only transparent
+    // CHANGE becomes a transparent output. fee = inputs − change − shielded value.
+    let change = total - needed;
+    let mut outputs = Vec::new();
+    if change > 0 {
+        outputs.push(TxOutput {
+            recipient: kp.address(),
+            amount: change,
+        });
+    }
+
+    let mut tx = Transaction {
+        version: 1,
+        inputs: selected
+            .iter()
+            .map(|op| TxInput {
+                prev: *op,
+                pubkey: kp.public_bytes(),
+                signature: vec![],
+            })
+            .collect(),
+        outputs,
+        coinbase_data: vec![],
+        shielded: Some(ShieldedBundle {
+            spends: vec![],
+            outputs: vec![ShieldedOutput { commitment, value }],
+            transfers: vec![],
+        }),
+        contract: None,
+    };
+
+    let sighash = tx.sighash();
+    let signature = kp.sign(&sighash);
+    for input in &mut tx.inputs {
+        input.signature = signature.clone();
+    }
+
+    let raw = bincode::serialize(&tx).map_err(|_| JsError::new("serialize failed"))?;
+    Ok(serde_json::json!({
+        "txid": hexs(&tx.txid()),
+        "raw": hexs(&raw),
+        "change": change,
     })
     .to_string())
 }
@@ -886,5 +981,54 @@ fn examples_compile() {
         let r: serde_json::Value = serde_json::from_str(&simulate(bc, &calls, 0)).unwrap();
         let last = &r["results"][1];
         assert_eq!(last["u64"].as_u64().unwrap(), 8, "counter should be 8: {r}");
+    }
+}
+
+#[cfg(test)]
+mod shield_tests {
+    use super::*;
+    use blockle_core::keys::Keypair;
+
+    #[test]
+    fn build_shield_transfer_is_well_formed_and_signs_over_the_shielded_output() {
+        let kp = Keypair::generate();
+        let secret = hexs(&kp.secret_bytes());
+        let public = hexs(&kp.public_bytes());
+        let utxos = format!(
+            r#"[{{"txid":"{}","vout":0,"amount":1000000000}}]"#,
+            "11".repeat(32)
+        );
+        let commitment = "ab".repeat(32);
+        let value: u64 = 500_000_000;
+        let fee: u64 = 1_000;
+
+        let out =
+            build_shield_transfer(&secret, &public, &utxos, &commitment, value, fee).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let raw = hex::decode(v["raw"].as_str().unwrap()).unwrap();
+        let tx: Transaction = bincode::deserialize(&raw).unwrap();
+
+        // Exactly one shielded output carrying our commitment + value.
+        let b = tx.shielded.as_ref().expect("shielded bundle present");
+        assert!(b.spends.is_empty() && b.transfers.is_empty());
+        assert_eq!(b.outputs.len(), 1);
+        assert_eq!(b.outputs[0].value, value);
+        assert_eq!(hexs(&b.outputs[0].commitment), commitment);
+
+        // Transparent change = inputs − value − fee (fee stays implicit).
+        assert_eq!(tx.outputs.len(), 1);
+        assert_eq!(tx.outputs[0].amount, 1_000_000_000 - value - fee);
+
+        // The signature verifies over the sighash — which INCLUDES the shielded
+        // bundle, so flipping the shielded value invalidates it (no tamper).
+        let sighash = tx.sighash();
+        assert!(verify_signature(&kp.public_bytes(), &sighash, &tx.inputs[0].signature).is_ok());
+        let mut tampered = tx.clone();
+        tampered.shielded.as_mut().unwrap().outputs[0].value = 1;
+        assert!(
+            verify_signature(&kp.public_bytes(), &tampered.sighash(), &tampered.inputs[0].signature)
+                .is_err(),
+            "signature must not survive tampering the shielded output"
+        );
     }
 }

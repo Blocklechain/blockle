@@ -70,6 +70,15 @@
         secretHex, publicHex, utxosJson, toAddr, BigInt(amountBase), BigInt(feeBase));
     },
 
+    // SHIELD: spend transparent BLOCK UTXOs into one shielded note output
+    // (commitmentHex comes from the shielded engine's fresh note). Returns
+    // {txid, raw, change}. The ML-DSA signature covers the shielded output.
+    async buildShieldTransfer(secretHex, publicHex, utxosJson, commitmentHex, valueBase, feeBase) {
+      await initWasm();
+      return wasm_bindgen.build_shield_transfer(
+        secretHex, publicHex, utxosJson, commitmentHex, BigInt(valueBase), BigInt(feeBase));
+    },
+
     async buildDeploy(secretHex, publicHex, utxosJson, codeHex, gasLimit, gasPrice) {
       await initWasm();
       return wasm_bindgen.build_deploy(

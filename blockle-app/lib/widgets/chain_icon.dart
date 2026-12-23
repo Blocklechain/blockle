@@ -67,6 +67,10 @@ const Map<String, ChainBrand> kChainBrands = {
   // family but a shade deeper to stay distinct from KAS at a glance.
   'kaspa': ChainBrand(Color(0xFF70C7BA), 'K', fg: Color(0xFF06312C)),
   'zkas': ChainBrand(Color(0xFF0B1312), 'Z', fg: Color(0xFF3EE0C6)),
+  'xeris': ChainBrand(Color(0xFF0019A5), 'X'),
+  // Zcash — its brand gold with a dark "Z". ZKas (above) is a deep near-black
+  // teal, so the two "Z" coins never read alike in a list.
+  'zcash': ChainBrand(Color(0xFFF4B728), 'Z', fg: Color(0xFF2B2300)),
 };
 
 /// The brand-color for [chainId], or null for an unknown / custom network.
@@ -197,6 +201,18 @@ const String _mZkas =
     '<path d="M13.7 6.9 L13.7 17.3" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="square"/>'
     '<path d="M13.7 12 L18.2 6.9" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="square"/>'
     '<path d="M13.7 12 L18.2 17.3" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="square"/>';
+// Xeris (XRS) — the OFFICIAL Xeris mark (xerisweb.com/logos/LogoDark.png): a
+// radial burst of rounded strokes — a central X crossed by four cardinal ticks.
+// Recreated here with this renderer's primitives on the Xeris-blue disc.
+const String _mXeris =
+    '<path d="M7.5 7.5L16.5 16.5M16.5 7.5L7.5 16.5" fill="none" stroke="#eef2ff" stroke-width="2" stroke-linecap="round"/>'
+    '<path d="M12 2.9v3.5M12 17.6v3.5M2.9 12h3.5M17.6 12h3.5" fill="none" stroke="#eef2ff" stroke-width="2" stroke-linecap="round"/>';
+// Zcash — a drawn "Z" letterform (a Z with top/bottom centre ticks), in the
+// brand-dark colour on the gold disc. Like the other marks here it is drawn, not
+// a reproduction of Zcash's logo artwork, keeping the icon offline + CSP-safe.
+const String _mZec =
+    '<path d="M7.8 7.6h8.4l-8.4 8.8h8.4" fill="none" stroke="#2b2300" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>'
+    '<path d="M12 5.4v2.2M12 16.4v2.2" fill="none" stroke="#2b2300" stroke-width="1.7" stroke-linecap="round"/>';
 // The Blockle mark (native BLOCK + every BLOCK-20 token).
 const String _mBlock =
     '<path d="M12 5.2l6.5 3.65v7.3L12 19.8l-6.5-3.65v-7.3z" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/>'
@@ -209,6 +225,7 @@ final Map<String, BrandMark> kChainLogos = {
   'litecoin': BrandMark('brand:litecoin', _disc('#345d9d', _mLtc)),
   'dogecoin': BrandMark('brand:dogecoin', _disc('#c2a633', _mDoge)),
   'bitcoincash': BrandMark('brand:bitcoincash', _disc('#0ac18e', _mBtc)),
+  'zcash': BrandMark('brand:zcash', _disc('#f4b728', _mZec)),
   'raptoreum': BrandMark('brand:raptoreum', _disc('#2b3a67', _mRtm)),
   'pepecoin': BrandMark('brand:pepecoin', _disc('#3fa635', _mPep)),
   'neoxa': BrandMark('brand:neoxa', _disc('#1d7a8c', _mNeox)),
@@ -217,6 +234,7 @@ final Map<String, BrandMark> kChainLogos = {
   'perbug': BrandMark('brand:perbug', _disc('#5a4ae3', _mPerbug)),
   'kaspa': BrandMark('brand:kaspa', _disc('#70c7ba', _mKaspa)),
   'zkas': BrandMark('brand:zkas', _disc('#0b1312', _mZkas)),
+  'xeris': BrandMark('brand:xeris', _disc('#0019a5', _mXeris)),
   'solana': BrandMark('brand:solana', _disc('#9945ff', _mSol)),
   'tron': BrandMark('brand:tron', _disc('#ef0027', _mTron)),
   'ton': BrandMark('brand:ton', _disc('#0098ea', _mTon)),
@@ -293,6 +311,7 @@ String canonChain(String chainId, String? symbol) {
     'ltc': 'litecoin',
     'doge': 'dogecoin',
     'bch': 'bitcoincash', 'bitcoin-cash': 'bitcoincash',
+    'zec': 'zcash',
     'sol': 'solana',
     'trx': 'tron',
     'xlm': 'stellar',
@@ -309,6 +328,7 @@ String canonChain(String chainId, String? symbol) {
     'dingo': 'dingocoin',
     'mewc': 'meowcoin',
     'kas': 'kaspa',
+    'xrs': 'xeris',
     // ZKAS is both the chain id and the ticker, like PERBUG below — no alias.
     // PERBUG is both the chain id and the ticker, so no alias is needed — it
     // is listed here only so the next reader does not go looking for one.

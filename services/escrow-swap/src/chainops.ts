@@ -23,6 +23,23 @@ export interface SendRequest {
   memo?: string;
 }
 
+/** Where/what to look for when observing a deposit. `amountExpected`, `sinceTs`
+ *  and `excludeTxids` are OPTIONAL hints (ignored by signers that don't need
+ *  them) that let a SHARED-ADDRESS signer — e.g. BLOCK, which has one hot
+ *  address for every swap — pick the right incoming tx by ADDRESS-SCAN instead
+ *  of by a unique address. */
+export interface DepositQuery {
+  address: string;
+  memo?: string;
+  txid?: string;
+  /** Minimum net the deposit must pay (base units). */
+  amountExpected?: string;
+  /** Ignore deposits seen strictly before this unix-seconds time. */
+  sinceTs?: number;
+  /** Txids already attributed elsewhere — never match these again. */
+  excludeTxids?: string[];
+}
+
 export interface SendResult {
   txid: string;
 }
@@ -34,10 +51,7 @@ export interface ChainOps {
 
   /** Observe the deposit for a side: confirmations + amount seen. Best-effort;
    *  the engine only credits at/above the configured confirmation depth. */
-  depositStatus(
-    chain: string,
-    where: { address: string; memo?: string; txid?: string },
-  ): Promise<DepositStatus>;
+  depositStatus(chain: string, where: DepositQuery): Promise<DepositStatus>;
 
   /** Estimate the network cost of a payout send, base units. Null → use config. */
   estimateGasCost?(chain: string): Promise<string | null>;
@@ -53,7 +67,7 @@ export interface ChainOps {
  *  only ever sees the [ChainOps] facade over the registry, never a key. */
 export interface ChainSigner {
   depositAddress(swapId: string, idx: number): Promise<DepositInstruction>;
-  depositStatus(where: { address: string; memo?: string; txid?: string }): Promise<DepositStatus>;
+  depositStatus(where: DepositQuery): Promise<DepositStatus>;
   estimateGasCost?(): Promise<string | null>;
   send(req: SendRequest): Promise<SendResult>;
 }
@@ -84,7 +98,7 @@ export class HotKeyChainOps implements ChainOps {
     if (!s) return { address: `UNCONFIGURED:${chain}:${swapId}:${idx}` };
     return s.depositAddress(swapId, idx);
   }
-  async depositStatus(chain: string, where: { address: string; memo?: string; txid?: string }): Promise<DepositStatus> {
+  async depositStatus(chain: string, where: DepositQuery): Promise<DepositStatus> {
     const s = this.sig(chain);
     if (!s) return { confirmations: 0, amountBaseUnits: "0" };
     return s.depositStatus(where);
@@ -130,7 +144,7 @@ export class StubChainOps implements ChainOps {
   async depositAddress(chain: string, swapId: string, idx: number): Promise<DepositInstruction> {
     return { address: `relayer:${chain}:${swapId}:${idx}`, memo: `${swapId}:${idx}` };
   }
-  async depositStatus(chain: string, where: { address: string }): Promise<DepositStatus> {
+  async depositStatus(_chain: string, where: DepositQuery): Promise<DepositStatus> {
     return this.deposits.get(where.address) ?? { confirmations: 0, amountBaseUnits: "0" };
   }
   async send(req: SendRequest): Promise<SendResult> {

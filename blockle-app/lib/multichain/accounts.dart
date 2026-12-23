@@ -20,6 +20,7 @@ import 'dart:typed_data';
 
 import 'chains/block.dart' show BlockSignerBridge;
 import 'chains/chain_adapter.dart';
+import 'chains/shielded_ffi.dart' show ShieldedFfi, ShieldedKeys;
 import 'chains/eip712.dart' show eip712Digest;
 import 'chains/evm.dart' as evm;
 import 'chains/registry.dart';
@@ -151,6 +152,29 @@ class Accounts {
     _cache[key] = acct;
     return acct;
   }
+
+  /// Derive the wallet's shielded-BLOCK keypair from the HD seed. Returns null
+  /// when shielded BLOCK is unavailable: the wallet is locked, is a single-key
+  /// import (no mnemonic → no HD seed), or the native engine didn't ship on this
+  /// platform. Deterministic — the same mnemonic always yields the same
+  /// `zblockpk…` address and spend key, so shielded funds are recoverable from
+  /// the seed phrase (non-custodial). The seed is copied into native memory for
+  /// the call only; the returned `dk` is spend-critical and is NEVER logged.
+  ShieldedKeys? shieldedBlockKeys() {
+    final seed = _root?.seed;
+    if (seed == null) return null; // locked, or single-key import
+    if (!ShieldedFfi.isAvailable) return null;
+    try {
+      return ShieldedFfi.instance.keygenFromRoot(seed);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The wallet's shielded-BLOCK (`zblockpk…`) receiving address, or null when
+  /// unavailable (see [shieldedBlockKeys]). Safe to show in the UI — it reveals
+  /// only the public encapsulation key, never the spend key.
+  String? shieldedBlockAddress() => shieldedBlockKeys()?.address;
 
   /// Best-effort balances for [chain] via its adapter. Returns the native coin +
   /// the curated/default token list, MERGED with auto-detected holdings

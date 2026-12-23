@@ -26,7 +26,7 @@ const Set<String> _evmChains = {
   'ethereum', 'base', 'arbitrum', 'optimism', 'polygon', 'bnb', 'avalanche'
 };
 const Set<String> _utxoChains = {
-  'bitcoin', 'litecoin', 'dogecoin', 'bitcoincash',
+  'bitcoin', 'litecoin', 'dogecoin', 'bitcoincash', 'zcash',
   'raptoreum', 'pepecoin', 'neoxa', 'dingocoin', 'meowcoin', 'perbug',
   'kaspa',
 };
