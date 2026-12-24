@@ -51,6 +51,35 @@ bytes cannot carry a root plus a tree size plus a nonce. Accordingly
 is rejected rather than ignored, so a tree path cannot be attached and silently
 dropped.
 
+## Alongside ZKas: three chains from one Kaspa job
+
+ZKas accepts a Kaspa block as its proof of work too, under its own tag. A pool
+that wants KAS + ZKAS + BLOCK from every hash puts both commitments in the one
+coinbase and offers each solved header to all three chains:
+
+```
+<kaspad version>/ZKM1<64 lowercase hex>BLK1<64 lowercase hex>
+```
+
+`blockle-triopool` does this whenever a miner names all three addresses and
+both a Kaspa and a ZKas node are configured. The ZKas side, for anyone building
+their own (rules from the ZKas node source, post security fork):
+
+- Fetch the ZKas template with **empty** extra data. A ZKas coinbase may not
+  itself carry `ZKM1`/`ZKMM`.
+- `ZKM1` is followed by lower-case hex of
+  `blake2b-256[key "BlockHash"]("zkas_aux_bind1" ‖ zkas_genesis ‖ H)`, where `H`
+  is the ZKas header hash with the **nonce zeroed and the timestamp kept**.
+  Exactly one `ZKM1`, and no legacy `ZKMM`.
+- When the Kaspa header's kHeavyHash meets the ZKas target, set the ZKas block's
+  nonce to the first 8 bytes (LE) of the **Kaspa header hash**, and submit it to
+  ZKas `submitBlock` with `header.auxPow` = hex of borsh
+  `AuxPow { parent_header, parent_coinbase, coinbase_merkle_branch }`.
+
+The 136 bytes of commitments leave single-digit bytes of the 204-byte payload
+spare, so the pool re-checks both tags in every template it receives rather than
+assuming they fit.
+
 ## Submitting
 
 Use `submitauxblock`'s **JSON object form**. The Namecoin hex blob cannot carry a

@@ -40,17 +40,26 @@
 //! to our header. A ZKas header satisfies all three exactly as a Kaspa one
 //! does, which is what makes `parent_prefix` the only thing that differs.
 //!
-//! (ZKas also has its own AuxPoW — the `ZKM1` tag seen in live Kaspa coinbases,
-//! which `blockle_pow::kaspa`'s payload budget already reserves 68 bytes for.
-//! Its submission wire format is not documented or exposed by any RPC on the
-//! node, so it is NOT implemented here. Guessing it would produce a proof that
-//! round-trips through this code and that ZKas rejects.)
+//! TRUE THREE-WAY MERGED MINING. ZKas also accepts a KASPA block as its proof
+//! of work (AuxPoW, the `ZKM1` tag). So when a miner wants all three coins the
+//! pool does not alternate parents at all: it builds ONE Kaspa job whose
+//! coinbase carries `ZKM1<hex>BLK1<hex>`, and every hash is offered to Kaspa,
+//! to ZKas and to BLOCK, each against its own target:
+//!
+//! ```text
+//! kaspa parent -> KAS + ZKAS (aux) + BLOCK (aux)     100% of hashrate on each
+//! ```
+//!
+//! The ZKas half is `ZkasChild` below; its byte formats live in
+//! `blockle_pow::zkas`, transcribed from the ZKas node source and checked
+//! against that node's own verifier.
 
 use blockle_core::Block;
 use blockle_pow::difficulty::{compact_to_target, hash_meets_target};
 use blockle_pow::kaspa::{
     self, format_block_commitment, KaspaCoinbase, KaspaHeader,
 };
+use blockle_pow::zkas;
 use blockle_pow::U256;
 use serde_json::Value;
 
@@ -353,6 +362,97 @@ pub fn commitment_for(block: &Block) -> String {
 /// As `commitment_for`, for a header hash already in hand.
 pub fn commitment_for_hash(block_hash: &[u8; 32]) -> String {
     format_block_commitment(block_hash)
+}
+
+// ── the ZKas child of a Kaspa parent ─────────────────────────────────────────
+
+/// A ZKas block waiting for a solved Kaspa parent.
+///
+/// Built from a ZKas `getBlockTemplate` fetched with NO extra data: from its
+/// security fork a ZKas coinbase may not itself carry a merge-mining
+/// commitment, which is what stops a ZKas block from serving as somebody
+/// else's parent.
+#[derive(Debug, Clone)]
+pub struct ZkasChild {
+    /// The template's `block` object EXACTLY as the node returned it.
+    /// Submission sends this back with only `nonce` and `auxPow` patched, so
+    /// nothing of the block body is ever re-serialised by us.
+    pub block: Value,
+    pub header: KaspaHeader,
+    /// ZKas's compact target for this block.
+    pub bits: u32,
+    /// What the Kaspa coinbase must carry after `ZKM1`.
+    pub commitment: [u8; 32],
+}
+
+/// Read a ZKas template and work out what a Kaspa parent must commit to.
+pub fn zkas_child(template: &Value, genesis: &[u8; 32]) -> Result<ZkasChild, String> {
+    if template.get("isSynced").and_then(|v| v.as_bool()) == Some(false) {
+        return Err("zkas node is NOT synced; its templates would be orphans".into());
+    }
+    let block = template
+        .get("block")
+        .ok_or("zkas template has no block (is the node synced?)")?;
+    let header = header_from_template(block.get("header").ok_or("zkas template: no header")?)?;
+    if kaspa::parse_header(&header.encode()).is_none() {
+        return Err("zkas template header does not re-serialise canonically".into());
+    }
+    // The body rule above, checked here so a violation is a refused JOB rather
+    // than a refused block.
+    let payload = block
+        .get("transactions")
+        .and_then(|t| t.get(0))
+        .and_then(|t| t.get("payload"))
+        .and_then(|p| p.as_str())
+        .and_then(unhex)
+        .ok_or("zkas template: no coinbase payload")?;
+    if payload.windows(4).any(|w| w == b"ZKM1" || w == b"ZKMM") {
+        return Err("zkas template coinbase carries a merge-mining tag; ZKas would refuse the block".into());
+    }
+    let commitment = zkas::bound_commitment(genesis, &zkas::nonce_free_hash(&header));
+    Ok(ZkasChild {
+        block: block.clone(),
+        bits: header.bits,
+        header,
+        commitment,
+    })
+}
+
+/// The ZKas block to submit once `solved_parent` exists, and the hash the ZKas
+/// chain will know it by.
+///
+/// The nonce is not found by anybody: it is DERIVED from the solved parent,
+/// which is what binds this block to that one proof. So one template yields a
+/// different ZKas block for every solving nonce.
+pub fn zkas_block_for_submit(
+    child: &ZkasChild,
+    solved_parent: &KaspaHeader,
+    parent_coinbase: &KaspaCoinbase,
+    coinbase_branch: &[[u8; 32]],
+) -> Result<(Value, [u8; 32]), String> {
+    if !kaspa::coinbase_is_in_block(solved_parent, parent_coinbase, coinbase_branch) {
+        return Err("parent coinbase does not fold to the parent's hash_merkle_root".into());
+    }
+    if zkas::find_commitment(&parent_coinbase.payload) != Some(child.commitment) {
+        return Err("parent coinbase does not carry this ZKas block's ZKM1 commitment".into());
+    }
+    let witness = zkas::borsh_aux_pow(solved_parent, parent_coinbase, coinbase_branch)
+        .ok_or("parent header cannot be encoded as a ZKas witness")?;
+    let nonce = zkas::nonce_binding(solved_parent);
+
+    let mut header = child.header.clone();
+    header.nonce = nonce;
+    let mut block = child.block.clone();
+    block["header"]["nonce"] = serde_json::json!(nonce);
+    block["header"]["auxPow"] = serde_json::json!(hex::encode(witness));
+    Ok((block, header.block_hash()))
+}
+
+/// Does a kHeavyHash result clear a compact target?
+pub fn pow_meets_bits(pow: &[u8; 32], bits: u32) -> bool {
+    compact_to_target(bits)
+        .map(|t| hash_beats_target(pow, t))
+        .unwrap_or(false)
 }
 
 /// Assemble a job from a parent template and the BLOCK work it commits to.

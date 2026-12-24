@@ -14,20 +14,28 @@
 //! serve both parents transparently, alternating jobs, with no protocol
 //! extension and nothing special asked of the miner's firmware.
 //!
-//! That gives the arrangement its real shape, which is better than a 1/3 split:
+//! That was the first arrangement — alternate the parents, 50% each — and it
+//! is no longer what a miner who names all three coins gets.
+//!
+//! TRUE MERGED MINING. ZKas, like BLOCK, accepts a KASPA block as its proof of
+//! work. So Kaspa is the one parent and both other chains ride in its coinbase:
 //!
 //! ```text
-//!   BLOCK   100% of your hashrate — merge-mined on EVERY job, either parent
-//!   KAS      50% — alternating jobs
-//!   ZKAS     50% — alternating jobs
+//!   coinbase extra data:  ZKM1<64 hex>BLK1<64 hex>
+//!
+//!   KAS     100% of your hashrate — the parent block itself
+//!   ZKAS    100% — aux block, proven by the Kaspa header
+//!   BLOCK   100% — aux block, proven by the Kaspa header
 //! ```
 //!
-//! BLOCK is not competing with the parents for hashrate. It rides along on both
-//! of them, because BLOCK accepts a Kaspa-FAMILY block as its proof of work and
-//! `check_auxpow`'s kaspa arm binds to no particular network.
+//! One job, one hash, three targets. Nothing alternates and nothing is split.
+//! Each chain still pays only when the hash clears THAT chain's target, so a
+//! small miner will see BLOCK and ZKAS blocks long before a KAS one.
 //!
-//! A miner that names only one parent gets all its work on that parent, plus
-//! BLOCK.
+//! A miner that names `kaspa:` without `zkas:` gets KAS + BLOCK. A miner that
+//! names only `zkas:` mines ZKas natively as the parent, plus BLOCK, exactly as
+//! before. If the ZKas node is unreachable the merged job is still built
+//! without its ZKas half — KAS and BLOCK keep earning, and it is logged.
 //!
 //! ──────────────────────────────────────────────────────────────────────────────
 //! THE USERNAME IS THE CONFIGURATION
@@ -96,9 +104,23 @@ struct Config {
     share_shift: u32,
     solo: bool,
     probe: bool,
+    /// The ZKas genesis hash a `ZKM1` commitment binds to. Mainnet unless a
+    /// test network is being mined.
+    zkas_genesis: [u8; 32],
 }
 
+/// The lane that can carry the other two: a Kaspa parent.
+const KASPA: &str = "kaspa";
+/// The chain that can be either a parent in its own right or a child of Kaspa.
+const ZKAS: &str = "zkas";
+
 impl Config {
+    /// Can this pool merge-mine ZKas under a Kaspa parent? Only with both
+    /// nodes configured.
+    fn can_merge(&self) -> bool {
+        self.parent(KASPA).is_some() && self.parent(ZKAS).is_some()
+    }
+
     fn parent(&self, prefix: &str) -> Option<&Parent> {
         self.parents.iter().find(|p| p.prefix == prefix)
     }
@@ -123,14 +145,16 @@ OPTIONS
   --share-shift <bits>      share target easier by 2^n  [16]
   --solo                    pay the MINER, not the pool
   --probe                   check every parent, report, exit
+  --zkas-genesis <hex>      ZKas genesis the ZKM1 commitment binds to
+                            [ZKas mainnet]
 
 STRATUM USERNAME
   kaspa:<kaspa address>block:<block address>zkas:<zkas address>
 
   Prefix-tagged, so order does not matter and no separator is needed. `+`
   between segments and a trailing `.worker` are accepted and ignored. Supply
-  only the chains you want paid: with both parents you alternate between them,
-  and BLOCK rides on every job either way."
+  only the chains you want paid. Name all three and every hash counts for all
+  three at once: Kaspa is the parent, ZKAS and BLOCK ride in its coinbase."
     );
     std::process::exit(2);
 }
@@ -146,6 +170,7 @@ fn parse_args() -> Config {
         share_shift: 16,
         solo: false,
         probe: false,
+        zkas_genesis: blockle_pow::zkas::ZKAS_MAINNET_GENESIS,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A flag's value is fetched explicitly rather than through a closure: a
@@ -201,6 +226,15 @@ fn parse_args() -> Config {
             "--info" => c.info_listen = Some(value(i)),
             "--poll" => c.poll = Duration::from_secs(value(i).parse().unwrap_or_else(|_| usage())),
             "--share-shift" => c.share_shift = value(i).parse().unwrap_or_else(|_| usage()),
+            "--zkas-genesis" => {
+                c.zkas_genesis = hex::decode(value(i))
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                    .unwrap_or_else(|| {
+                        eprintln!("--zkas-genesis wants 64 hex characters");
+                        usage()
+                    })
+            }
             "--solo" => {
                 c.solo = true;
                 took_value = false;
@@ -390,6 +424,10 @@ struct JobKey {
     lane: String,
     parent_addr: String,
     block_addr: String,
+    /// Set only on a `kaspa` lane: the ZKas address to merge-mine to. The
+    /// payout is baked into the ZKas template, so it is part of the key for
+    /// the same reason `parent_addr` is.
+    zkas_addr: Option<String>,
 }
 
 struct Job {
@@ -417,6 +455,10 @@ struct Job {
     /// Mempool transactions dropped by the coinbase-only rebuild. Reported,
     /// never hidden.
     dropped_txs: usize,
+    /// The ZKas block this Kaspa job also commits to, and that node's
+    /// endpoint. `None` on a native lane, when the miner named no `zkas:`
+    /// address, or when the ZKas node could not supply a template.
+    zkas: Option<(trio::ZkasChild, String)>,
 }
 
 /// One accepted block, kept so the public page can show real finds rather than
@@ -506,13 +548,18 @@ impl Shared {
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// The share target: the EASIER of the two real targets, shifted further easy.
+/// The share target: the EASIEST of the real targets, shifted further easy.
 ///
 /// Derived rather than configured, because the one thing it must never be is
 /// harder than a real target — that silently discards found blocks. Shifting
 /// from the easier of the two makes that impossible by construction.
-fn share_target(parent: U256, block: U256, shift: u32) -> U256 {
-    let easier = if parent > block { parent } else { block };
+fn share_target(parent: U256, block: U256, zkas: Option<U256>, shift: u32) -> U256 {
+    let mut easier = if parent > block { parent } else { block };
+    if let Some(z) = zkas {
+        if z > easier {
+            easier = z;
+        }
+    }
     // Saturate instead of letting `<<` drop the high bits: a shift too large
     // means "accept everything", which is harmless and self-correcting, where
     // shifting bits out the top would mean "accept nothing" — a pool that
@@ -553,9 +600,48 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
         .ok_or("createauxblock: hash is not 32 bytes")?;
 
+    /*
+     * THE ZKAS CHILD, fetched BEFORE the Kaspa template because its commitment
+     * has to go into that template's coinbase.
+     *
+     * A failure here does not fail the job. The miner asked for three coins;
+     * two of them are still minable without the ZKas node, and refusing all
+     * work because the smallest chain's node hiccupped would be the wrong
+     * trade. It is logged by the caller's refresh loop via `zkas_note`.
+     */
+    let mut zkas_note: Option<String> = None;
+    let zkas: Option<(trio::ZkasChild, String)> = match (&key.zkas_addr, cfg.parent(ZKAS)) {
+        (Some(addr), Some(zp)) if key.lane == KASPA => {
+            let built = parent_rpc(
+                &zp.ws,
+                "getBlockTemplate",
+                json!({ "payAddress": addr, "extraData": Vec::<u8>::new() }),
+            )
+            .and_then(|t| trio::zkas_child(&t, &cfg.zkas_genesis));
+            match built {
+                Ok(child) => Some((child, zp.ws.clone())),
+                Err(e) => {
+                    zkas_note = Some(e);
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some(e) = &zkas_note {
+        eprintln!("[triopool] ZKAS half unavailable, mining KAS + BLOCK only: {e}");
+    }
+
     // `extraData` is a BYTE ARRAY on this transport. A JSON string yields only
     // "request deserialization error", with no hint which field is at fault.
-    let tag: Vec<u8> = trio::commitment_for_hash(&block_hash).into_bytes();
+    // ZKM1 first, then BLK1 — both scanners are position-free, so the order is
+    // only a convention, the one ZKas's own documentation shows.
+    let mut tag_text = String::new();
+    if let Some((child, _)) = &zkas {
+        tag_text.push_str(&blockle_pow::zkas::format_commitment(&child.commitment));
+    }
+    tag_text.push_str(&trio::commitment_for_hash(&block_hash));
+    let tag: Vec<u8> = tag_text.into_bytes();
     let template = parent_rpc(
         &parent.ws,
         "getBlockTemplate",
@@ -626,6 +712,22 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
     if !blockle_pow::kaspa::coinbase_is_in_block(&header, &coinbase, &[]) {
         return Err("coinbase does not fold to the rebuilt hash_merkle_root".into());
     }
+    // The ZKas commitment, under ZKas's own rule (exactly one ZKM1, no ZKMM).
+    // Checked on every job: a payload that ran out of room would otherwise
+    // surface only as a refused ZKas block.
+    if let Some((child, _)) = &zkas {
+        match blockle_pow::zkas::find_commitment(&coinbase.payload) {
+            Some(got) if got == child.commitment => {}
+            Some(_) => return Err("template commits a different ZKas block".into()),
+            None => {
+                return Err(format!(
+                    "no usable ZKM1 commitment in the Kaspa coinbase ({} payload bytes) — \
+                     extraData did not survive, or the payload is full",
+                    coinbase.payload.len()
+                ))
+            }
+        }
+    }
     if blockle_pow::kaspa::parse_header(&header.encode()).is_none() {
         return Err("re-serialised parent header is not canonical".into());
     }
@@ -635,13 +737,21 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
         .ok_or_else(|| format!("parent bits {parent_bits:08x} are not a valid target"))?;
     let block_target = compact_to_target(block_bits)
         .ok_or_else(|| format!("BLOCK bits {block_bits:08x} are not a valid target"))?;
+    let zkas_target = match &zkas {
+        Some((child, _)) => Some(
+            compact_to_target(child.bits)
+                .ok_or_else(|| format!("ZKas bits {:08x} are not a valid target", child.bits))?,
+        ),
+        None => None,
+    };
 
     Ok(Job {
         key: key.clone(),
         ws: parent.ws.clone(),
         id: JOB_SEQ.fetch_add(1, Ordering::Relaxed),
         timestamp: header.timestamp,
-        share_target: share_target(parent_target, block_target, cfg.share_shift),
+        share_target: share_target(parent_target, block_target, zkas_target, cfg.share_shift),
+        zkas,
         template,
         header,
         coinbase,
@@ -676,6 +786,52 @@ fn submit_parent(job: &Job, nonce: u64) -> Result<(), String> {
         Err(format!("{} rejected the block: {report}", job.key.lane))
     } else {
         Ok(())
+    }
+}
+
+/// Submit the ZKas block this job carries, proven by the solved Kaspa header.
+/// Returns the hash ZKas will know the block by.
+fn submit_zkas(job: &Job, solved: &KaspaHeader) -> Result<[u8; 32], String> {
+    let (child, ws) = job.zkas.as_ref().ok_or("job carries no ZKas block")?;
+    let (block, hash) = trio::zkas_block_for_submit(child, solved, &job.coinbase, &[])?;
+    let reply = parent_rpc(
+        ws,
+        "submitBlock",
+        json!({ "block": block, "allowNonDAABlocks": false }),
+    )?;
+    let report = reply.get("report").map(|r| r.to_string()).unwrap_or_default();
+    if report.to_lowercase().contains("reject") {
+        Err(format!("zkas rejected the merged block: {report}"))
+    } else {
+        Ok(hash)
+    }
+}
+
+/// Does ZKas accept the SHAPE of a merged block built from this job?
+///
+/// Same idea as `structural_check`: the Kaspa header is unsolved, so the only
+/// legitimate objection is the proof of work. A complaint about the witness —
+/// its encoding, its size, the request itself — is a real defect, and this is
+/// where it is found instead of at the first ZKas block.
+fn zkas_structural_check(job: &Job) -> Result<String, String> {
+    let (child, ws) = job.zkas.as_ref().ok_or("job carries no ZKas block")?;
+    let mut unsolved = job.header.clone();
+    unsolved.nonce = 0;
+    unsolved.timestamp = job.timestamp;
+    let (block, _) = trio::zkas_block_for_submit(child, &unsolved, &job.coinbase, &[])?;
+    let ours = match parent_rpc(
+        ws,
+        "submitBlock",
+        json!({ "block": block, "allowNonDAABlocks": false }),
+    ) {
+        Ok(v) => v.to_string(),
+        Err(e) => e,
+    };
+    let flat = ours.to_lowercase().replace(['-', '_'], " ");
+    if flat.contains("proof of work") {
+        Ok(format!("witness decoded, refused for the PoW only: {ours}"))
+    } else {
+        Err(format!("did not reach the proof-of-work check: {ours}"))
     }
 }
 
@@ -809,19 +965,54 @@ impl Pool {
     /// alternate between them — and BLOCK, merge-mined on every job, gets all
     /// of their hashrate either way.
     fn keys_for(&self, p: &Payouts) -> Result<Vec<JobKey>, String> {
+        keys_for(&self.cfg, p)
+    }
+
+    /// The keys used in pool mode.
+    fn pool_keys(&self) -> Vec<JobKey> {
+        pool_keys(&self.cfg)
+    }
+}
+
+/// See [`Pool::keys_for`]. A free function so the routing — which is the whole
+/// difference between merged and alternating mining — can be tested without a
+/// running pool.
+fn keys_for(cfg: &Config, p: &Payouts) -> Result<Vec<JobKey>, String> {
+    {
         let block = p
             .block
             .clone()
-            .unwrap_or_else(|| self.cfg.block_payout.clone());
+            .unwrap_or_else(|| cfg.block_payout.clone());
         if !block.to_lowercase().starts_with("block1") {
             return Err(format!("{block:?} is not a block1… address"));
         }
 
+        // Every address is shape-checked up front, including a ZKas one that is
+        // about to become a child rather than a lane of its own.
+        for parent in &cfg.parents {
+            if let Some(addr) = p.parents.get(&parent.prefix) {
+                if !looks_like_address(addr, &parent.prefix) {
+                    return Err(format!(
+                        "{addr:?} is not a well-formed {}: address",
+                        parent.prefix
+                    ));
+                }
+            }
+        }
+        // Both parents named, both nodes configured: ONE Kaspa job carrying
+        // ZKas and BLOCK. No second key, so nothing to alternate.
+        let merged = cfg.can_merge()
+            && p.parents.contains_key(KASPA)
+            && p.parents.contains_key(ZKAS);
+
         let mut keys = Vec::new();
-        for parent in &self.cfg.parents {
+        for parent in &cfg.parents {
             let Some(addr) = p.parents.get(&parent.prefix) else {
                 continue;
             };
+            if merged && parent.prefix == ZKAS {
+                continue;
+            }
             if !looks_like_address(addr, &parent.prefix) {
                 return Err(format!(
                     "{addr:?} is not a well-formed {}: address",
@@ -832,11 +1023,15 @@ impl Pool {
                 lane: parent.prefix.clone(),
                 parent_addr: addr.clone(),
                 block_addr: block.clone(),
+                zkas_addr: if merged && parent.prefix == KASPA {
+                    p.parents.get(ZKAS).cloned()
+                } else {
+                    None
+                },
             });
         }
         if keys.is_empty() {
-            let want: Vec<String> = self
-                .cfg
+            let want: Vec<String> = cfg
                 .parents
                 .iter()
                 .map(|p| format!("{}:…", p.prefix))
@@ -848,20 +1043,31 @@ impl Pool {
         }
         Ok(keys)
     }
+}
 
-    /// The keys used in pool mode: the configured address for every parent.
-    fn pool_keys(&self) -> Vec<JobKey> {
-        self.cfg
-            .parents
+/// The keys used in pool mode: one merged Kaspa key when both nodes are
+/// configured, otherwise the configured address for every parent.
+fn pool_keys(cfg: &Config) -> Vec<JobKey> {
+    {
+        let merged = cfg.can_merge();
+        cfg.parents
             .iter()
+            .filter(|p| !(merged && p.prefix == ZKAS))
             .map(|p| JobKey {
                 lane: p.prefix.clone(),
                 parent_addr: p.payout.clone(),
-                block_addr: self.cfg.block_payout.clone(),
+                block_addr: cfg.block_payout.clone(),
+                zkas_addr: if merged && p.prefix == KASPA {
+                    cfg.parent(ZKAS).map(|z| z.payout.clone())
+                } else {
+                    None
+                },
             })
             .collect()
     }
+}
 
+impl Pool {
     /// Register interest in a key and build its first job immediately.
     ///
     /// Built here rather than on the next poll tick so a miner that has just
@@ -1251,6 +1457,25 @@ impl Pool {
                 }
             }
         }
+        if let Some((child, _)) = &job.zkas {
+            if trio::pow_meets_bits(&pow, child.bits) {
+                println!("[triopool] *** ZKAS (merged) CANDIDATE from {worker} (nonce {nonce:#x})");
+                match submit_zkas(&job, &solved) {
+                    Ok(hash) => {
+                        let mut sh = self.shared.lock().unwrap();
+                        *sh.stats.blocks.entry(ZKAS.into()).or_insert(0) += 1;
+                        sh.stats.push_found(Found {
+                            chain: ZKAS.into(),
+                            hash: hex::encode(hash),
+                            height: child.header.blue_score,
+                            at: now_secs(),
+                        });
+                        println!("[triopool] *** ZKAS block ACCEPTED (merged under Kaspa)");
+                    }
+                    Err(e) => eprintln!("[triopool] ZKAS merged submit failed: {e}"),
+                }
+            }
+        }
         if let Some(t) = compact_to_target(job.block_bits) {
             if trio::hash_beats_target(&pow, t) {
                 println!("[triopool] *** BLOCK CANDIDATE from {worker} (nonce {nonce:#x})");
@@ -1284,11 +1509,25 @@ impl Pool {
                     .parents
                     .iter()
                     .map(|p| {
-                        let job = sh.current.values().find(|j| j.key.lane == p.prefix);
+                        // A merged Kaspa key mines ZKas too, so it counts on
+                        // the ZKas row as well: that row answers "who is
+                        // mining ZKAS here", not "who uses ZKas as a parent".
+                        let on_lane = |k: &JobKey| {
+                            k.lane == p.prefix || (p.prefix == ZKAS && k.zkas_addr.is_some())
+                        };
+                        let job = sh
+                            .current
+                            .values()
+                            .find(|j| j.key.lane == p.prefix)
+                            .or_else(|| sh.current.values().find(|j| on_lane(&j.key)));
                         json!({
                             "lane": p.prefix,
-                            "miners": sh.wanted.keys().filter(|k| k.lane == p.prefix).count(),
+                            "miners": sh.wanted.keys().filter(|k| on_lane(k)).count(),
+                            "merged_miners": sh.wanted.keys()
+                                .filter(|k| k.zkas_addr.is_some() && on_lane(k)).count(),
                             "job": job.map(|j| json!({
+                                "parent": j.key.lane,
+                                "zkas_bits": j.zkas.as_ref().map(|(c, _)| format!("{:08x}", c.bits)),
                                 "id": j.id,
                                 "parent_bits": format!("{:08x}", j.parent_bits),
                                 "block_bits": format!("{:08x}", j.block_bits),
@@ -1300,6 +1539,9 @@ impl Pool {
                     .collect();
                 json!({
                     "mode": if self.cfg.solo { "solo" } else { "pool" },
+                    // True when a miner naming all three coins gets ONE Kaspa
+                    // job carrying both others, rather than alternating jobs.
+                    "merged": self.cfg.can_merge(),
                     "uptime_secs": self.started.elapsed().as_secs(),
                     "clients": sh.clients,
                     "lanes": lanes,
@@ -1310,6 +1552,7 @@ impl Pool {
                         "lane": k.lane,
                         "parent": k.parent_addr,
                         "block": k.block_addr,
+                        "zkas": k.zkas_addr,
                     })).collect::<Vec<_>>(),
                     "shares": sh.stats.shares,
                     "stale": sh.stats.stale,
@@ -1355,10 +1598,17 @@ fn main() {
     if cfg.probe {
         let mut bad = false;
         for p in &cfg.parents {
+            // The Kaspa lane is probed in its MERGED form when ZKas is
+            // configured too, since that is the job a three-coin miner gets.
             let key = JobKey {
                 lane: p.prefix.clone(),
                 parent_addr: p.payout.clone(),
                 block_addr: cfg.block_payout.clone(),
+                zkas_addr: if p.prefix == KASPA && cfg.can_merge() {
+                    cfg.parent(ZKAS).map(|z| z.payout.clone())
+                } else {
+                    None
+                },
             };
             let up = p.prefix.to_uppercase();
             match build_job(&cfg, &key) {
@@ -1389,6 +1639,31 @@ fn main() {
                             // A POSITIVE structural complaint is a real defect.
                             eprintln!("[{up}] STRUCTURAL CHECK FAILED: {e}");
                             bad = true;
+                        }
+                    }
+                    if key.zkas_addr.is_some() {
+                        match &j.zkas {
+                            Some((child, _)) => {
+                                println!(
+                                    "[{up}] OK  MERGED: ZKM1 + BLK1 both in the Kaspa coinbase · \
+                                     ZKas daa={} bits={:08x}",
+                                    child.header.daa_score, child.bits
+                                );
+                                match zkas_structural_check(&j) {
+                                    Ok(t) => println!(
+                                        "[{up}] OK  ZKas {}",
+                                        t.chars().take(140).collect::<String>()
+                                    ),
+                                    Err(e) => {
+                                        eprintln!("[{up}] ZKAS WITNESS CHECK FAILED: {e}");
+                                        bad = true;
+                                    }
+                                }
+                            }
+                            None => {
+                                eprintln!("[{up}] MERGED JOB HAS NO ZKAS HALF (see above)");
+                                bad = true;
+                            }
                         }
                     }
                 }
@@ -1432,6 +1707,7 @@ fn main() {
             lane: p.prefix.clone(),
             parent_addr: p.payout.clone(),
             block_addr: pool.cfg.block_payout.clone(),
+            zkas_addr: None,
         };
         match build_job(&pool.cfg, &key) {
             Ok(_) => println!("[triopool] {} reachable", p.prefix),
@@ -1440,6 +1716,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if pool.cfg.can_merge() {
+        println!("[triopool] merged mining ON: kaspa parent carries ZKAS + BLOCK");
     }
     if !pool.cfg.solo {
         for k in pool.pool_keys() {
@@ -1675,11 +1954,94 @@ mod tests {
         let parent = compact_to_target(0x1a02_8bd9).expect("kaspa bits");
         let block = compact_to_target(0x1953_8f60).expect("block bits");
         for shift in [0u32, 1, 8, 16, 32, 64, 200] {
-            let s = share_target(parent, block, shift);
+            let s = share_target(parent, block, None, shift);
             assert!(s >= parent, "shift {shift}: at least as easy as the parent's");
             assert!(s >= block, "shift {shift}: at least as easy as BLOCK's");
         }
-        assert_eq!(share_target(parent, block, 255), U256::MAX, "must saturate");
+        assert_eq!(share_target(parent, block, None, 255), U256::MAX, "must saturate");
+
+        // A third, EASIER target must pull the share target down with it: a
+        // share target harder than ZKas's would discard found ZKas blocks.
+        let zkas = compact_to_target(0x1c00_ffff).expect("zkas bits");
+        assert!(zkas > parent && zkas > block, "the test needs ZKas easiest");
+        for shift in [0u32, 8, 16] {
+            assert!(share_target(parent, block, Some(zkas), shift) >= zkas);
+        }
+        // And a harder one must not make anything harder.
+        let hard = compact_to_target(0x1801_0000).expect("hard bits");
+        assert_eq!(
+            share_target(parent, block, Some(hard), 16),
+            share_target(parent, block, None, 16)
+        );
+    }
+
+    fn cfg(parents: &[&str]) -> Config {
+        Config {
+            parents: parents
+                .iter()
+                .map(|p| Parent {
+                    prefix: p.to_string(),
+                    ws: "127.0.0.1:1".into(),
+                    payout: format!("{p}:{}", "s".repeat(61)),
+                })
+                .collect(),
+            block_http: "127.0.0.1:1".into(),
+            block_payout: blk(),
+            listen: None,
+            info_listen: None,
+            poll: Duration::from_secs(5),
+            share_shift: 16,
+            solo: true,
+            probe: false,
+            zkas_genesis: blockle_pow::zkas::ZKAS_MAINNET_GENESIS,
+        }
+    }
+
+    /// THE POINT OF THE WHOLE CHANGE. A miner naming all three coins gets ONE
+    /// key — a Kaspa job that carries ZKas — so there is nothing to alternate
+    /// between and every hash counts for all three.
+    #[test]
+    fn all_three_coins_are_one_merged_job_not_two_alternating_ones() {
+        let c = cfg(&["kaspa", "zkas"]);
+        let keys = keys_for(&c, &parse_payouts(&format!("{}{}{}", kas(), zks(), blk()))).unwrap();
+        assert_eq!(keys.len(), 1, "two keys would mean alternating parents");
+        assert_eq!(keys[0].lane, "kaspa");
+        assert_eq!(keys[0].parent_addr, kas());
+        assert_eq!(keys[0].zkas_addr, Some(zks()));
+        assert_eq!(keys[0].block_addr, blk());
+
+        // Pool mode is merged the same way, paying the configured addresses.
+        let pk = pool_keys(&c);
+        assert_eq!(pk.len(), 1);
+        assert_eq!(pk[0].lane, "kaspa");
+        assert!(pk[0].zkas_addr.as_deref().unwrap().starts_with("zkas:"));
+    }
+
+    #[test]
+    fn a_single_named_parent_is_mined_as_before() {
+        let c = cfg(&["kaspa", "zkas"]);
+        let k = keys_for(&c, &parse_payouts(&format!("{}{}", kas(), blk()))).unwrap();
+        assert_eq!((k.len(), k[0].lane.as_str(), k[0].zkas_addr.clone()), (1, "kaspa", None));
+
+        // ZKas alone: ZKas is the parent, natively, with BLOCK riding on it.
+        let z = keys_for(&c, &parse_payouts(&format!("{}{}", zks(), blk()))).unwrap();
+        assert_eq!((z.len(), z[0].lane.as_str(), z[0].zkas_addr.clone()), (1, "zkas", None));
+        assert_eq!(z[0].parent_addr, zks());
+    }
+
+    #[test]
+    fn without_a_zkas_node_nothing_is_merged() {
+        let c = cfg(&["kaspa"]);
+        let k = keys_for(&c, &parse_payouts(&format!("{}{}{}", kas(), zks(), blk()))).unwrap();
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[0].zkas_addr, None, "no ZKas node configured, so no ZKas half");
+    }
+
+    #[test]
+    fn a_malformed_zkas_address_is_refused_even_when_it_would_be_a_child() {
+        let c = cfg(&["kaspa", "zkas"]);
+        let bad = format!("{}zkas:short{}", kas(), blk());
+        assert!(keys_for(&c, &parse_payouts(&bad)).is_err());
     }
 
     /// `pre_pow_words` must be reconstructible from the wire alone. A word or
