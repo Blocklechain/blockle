@@ -54,7 +54,7 @@
 //! `blockle_pow::zkas`, transcribed from the ZKas node source and checked
 //! against that node's own verifier.
 
-use blockle_core::Block;
+use blockle_core::{AuxPow, Block};
 use blockle_pow::difficulty::{compact_to_target, hash_meets_target};
 use blockle_pow::kaspa::{
     self, format_block_commitment, KaspaCoinbase, KaspaHeader,
@@ -547,19 +547,51 @@ pub fn solve(job: &Job, nonce: u64, timestamp: u64) -> (KaspaHeader, Verdict) {
 /// Takes the proof's parts rather than the whole `Job`, because the BLOCK block
 /// is deliberately NOT one of them: the commitment already binds the two, and a
 /// signature that accepted the block would invite passing a different one.
+///
+/// THE WIRE SHAPE IS `AuxPow`'s OWN SERIALISATION, and is produced by
+/// serialising one rather than by writing the object out by hand. The byte
+/// fields are JSON ARRAYS OF NUMBERS, because that is what the node's
+/// deserialiser reads. The first version of this function wrote them as hex
+/// strings; every node refused that with `bad auxpow: invalid type: string`,
+/// before consensus ever saw the proof, and the unit test agreed with the bug
+/// because it decoded the hex back itself. Building the value from the struct
+/// makes that divergence impossible: if the node's type changes, so does this.
 pub fn auxpow_json(
     coinbase: &KaspaCoinbase,
     coinbase_branch: &[[u8; 32]],
     solved: &KaspaHeader,
 ) -> Value {
-    serde_json::json!({
-        "parent_algo": "kaspa",
-        "parent_header": hex::encode(solved.encode()),
-        "parent_coinbase": hex::encode(coinbase.encode()),
-        "coinbase_branch": coinbase_branch.iter().map(hex::encode).collect::<Vec<_>>(),
-        "chain_branch": Vec::<String>::new(),
-        "chain_index": 0,
+    serde_json::to_value(AuxPow {
+        parent_algo: "kaspa".into(),
+        parent_header: solved.encode(),
+        parent_coinbase: coinbase.encode(),
+        coinbase_branch: coinbase_branch.to_vec(),
+        chain_branch: Vec::new(),
+        chain_index: 0,
     })
+    .expect("an AuxPow is plain data and always serialises")
+}
+
+/// The BLOCK header hash to COMMIT, from the `hash` string `createauxblock`
+/// returned.
+///
+/// THE TWO ARE NOT THE SAME BYTES. `createauxblock` reports the hash the way
+/// every explorer and RPC displays one — byte-REVERSED, Bitcoin's convention.
+/// Consensus compares the `BLK1` commitment against the header hash in its
+/// internal order. A bridge that hex-decodes the RPC string and commits those
+/// bytes as they come has committed the reverse of the block's hash, and every
+/// proof it submits is refused with "kaspa coinbase commits a different block
+/// header" — a pool that mines KAS and ZKAS normally and never lands a BLOCK.
+///
+/// The RPC string itself is still what `submitauxblock` takes as its first
+/// argument: that is a lookup key for the pending work, not a commitment.
+pub fn aux_work_hash(rpc_hash: &str) -> Result<[u8; 32], String> {
+    let mut hash: [u8; 32] = hex::decode(rpc_hash.trim())
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| format!("aux work hash {rpc_hash:?} is not 64 hex characters"))?;
+    hash.reverse();
+    Ok(hash)
 }
 
 #[cfg(test)]
@@ -771,11 +803,39 @@ mod tests {
         assert_eq!(j["chain_branch"].as_array().unwrap().len(), 0);
         assert_eq!(j["coinbase_branch"].as_array().unwrap().len(), 0);
 
-        // The header we publish must be the one the network can re-parse.
-        let raw = hex::decode(j["parent_header"].as_str().unwrap()).unwrap();
-        assert!(kaspa::parse_header(&raw).is_some(), "parent_header must be canonical");
-        let cb_raw = hex::decode(j["parent_coinbase"].as_str().unwrap()).unwrap();
-        assert!(kaspa::parse_coinbase(&cb_raw).is_some(), "parent_coinbase must be canonical");
+        // The header we publish must be the one the network can re-parse —
+        // and it must arrive as the node reads it: through `AuxPow`'s own
+        // deserialiser, not through a decoder this test wrote for itself.
+        let ap: AuxPow = serde_json::from_value(j.clone())
+            .expect("the node must be able to deserialise what the bridge sends");
+        assert!(kaspa::parse_header(&ap.parent_header).is_some(), "parent_header must be canonical");
+        assert!(kaspa::parse_coinbase(&ap.parent_coinbase).is_some(), "parent_coinbase must be canonical");
+        assert!(
+            j["parent_header"].is_array() && j["parent_coinbase"].is_array(),
+            "byte fields go on the wire as arrays of numbers, not hex strings"
+        );
+    }
+
+    /// The commitment is the INTERNAL hash; the RPC hands out the displayed,
+    /// byte-reversed one.
+    #[test]
+    fn the_commitment_is_the_reverse_of_the_rpc_hash() {
+        let mut internal = [0u8; 32];
+        for (i, b) in internal.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let shown = blockle_core::display_hash(&internal);
+        assert_ne!(hex::encode(internal), shown, "the fixture must not be a palindrome");
+
+        let got = aux_work_hash(&shown).unwrap();
+        assert_eq!(got, internal);
+        assert_eq!(
+            kaspa::find_block_commitment(commitment_for_hash(&got).as_bytes()),
+            Some(internal),
+            "what the bridge commits must be what consensus compares against"
+        );
+        assert!(aux_work_hash("abcd").is_err());
+        assert!(aux_work_hash(&"zz".repeat(32)).is_err());
     }
 
     /// THE OTHER BUG A LIVE TEST FOUND: `bits = 0` is not "no bits".

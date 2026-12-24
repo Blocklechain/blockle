@@ -80,6 +80,53 @@ The 136 bytes of commitments leave single-digit bytes of the 204-byte payload
 spare, so the pool re-checks both tags in every template it receives rather than
 assuming they fit.
 
+## Getting work, and the byte order of its hash
+
+```json
+{"id": 1, "method": "createauxblock", "params": ["block1…", "kaspa"]}
+```
+
+returns `hash`, `bits`, `target`, `height`, `previousblockhash` and `payouts`.
+
+**`hash` is in display order — byte-reversed — and the commitment is not.** The
+64 hex characters after `BLK1` are the header hash in its *internal* byte
+order, so reverse the bytes of `hash` before committing them:
+
+```
+createauxblock  "hash": "5a79…5477"          (as displayed)
+commitment      BLK1 + hex(reverse(bytes))  = BLK17754…795a
+submitauxblock  ["5a79…5477", {…}]           (the string as returned)
+```
+
+Commit the string as it came and every proof is refused with `kaspa coinbase
+commits a different block header`, while KAS and ZKAS go on mining normally.
+`submitauxblock`'s first argument is a lookup key for the pending work, so it
+stays exactly as `createauxblock` returned it.
+
+### Splitting the reward
+
+The first parameter is either one address or a list of
+`[address, basis_points]` pairs that sum to exactly 10000:
+
+```json
+{"id": 1, "method": "createauxblock",
+ "params": [[["block1…miner", 9900], ["block1…operator", 100]], "kaspa"]}
+```
+
+Each recipient gets its own output in the same coinbase — nothing is custodial
+and nothing is paid out later. Integer rounding dust goes to the **last**
+recipient. Up to 8 recipients, each above zero, no address twice; anything else
+is an error.
+
+The reply's `payouts` echoes what the coinbase will pay. **Check it.** A node
+from before split payouts ignores a list in that position, pays its own wallet
+instead, and returns no `payouts` field — so a missing or different echo means
+the work is not paying who you asked.
+
+`blockle-triopool --block-fee <percent>` does this for you: with `--block-fee 1`
+a miner who names a `block:` address gets 99% and `--block-payout` gets 1%. It
+refuses to build work if the node does not confirm the split.
+
 ## Submitting
 
 Use `submitauxblock`'s **JSON object form**. The Namecoin hex blob cannot carry a
@@ -96,6 +143,11 @@ and a Kaspa header is neither. Both blob paths refuse a Kaspa parent and say so.
   "chain_index": 0
 }]
 ```
+
+The byte fields are JSON arrays of numbers (`[1, 255, …]`), each
+`coinbase_branch` entry an array of 32. Hex strings are accepted for the same
+fields from this release on; send arrays if the node may be older, since older
+nodes answer hex with `bad auxpow: invalid type: string`.
 
 ### The merkle proof
 

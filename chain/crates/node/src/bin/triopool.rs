@@ -98,6 +98,9 @@ struct Config {
     parents: Vec<Parent>,
     block_http: String,
     block_payout: String,
+    /// The operator's cut of each BLOCK reward a MINER is paid, in basis
+    /// points. Zero — the default — pays the miner everything.
+    block_fee_bps: u32,
     listen: Option<String>,
     info_listen: Option<String>,
     poll: Duration,
@@ -139,6 +142,11 @@ REQUIRED
 
 OPTIONS
   --block-http <host:port>  BLOCK node --aux-http       [127.0.0.1:8445]
+  --block-fee <percent>     operator's share of a BLOCK reward paid to a
+                            miner's own block: address, sent to
+                            --block-payout in the same coinbase   [0]
+                            e.g. 1 = 99% miner / 1% operator. Needs a
+                            BLOCK node that understands split payouts.
   --listen <host:port>      stratum listener            [off]
   --info <host:port>        HTTP status endpoint        [off]
   --poll <secs>             job refresh interval        [5]
@@ -164,6 +172,7 @@ fn parse_args() -> Config {
         parents: Vec::new(),
         block_http: "127.0.0.1:8445".into(),
         block_payout: String::new(),
+        block_fee_bps: 0,
         listen: None,
         info_listen: None,
         poll: Duration::from_secs(5),
@@ -222,6 +231,12 @@ fn parse_args() -> Config {
             }
             "--block-http" => c.block_http = value(i),
             "--block-payout" => c.block_payout = value(i),
+            "--block-fee" => {
+                c.block_fee_bps = parse_fee_percent(&value(i)).unwrap_or_else(|e| {
+                    eprintln!("--block-fee {e}");
+                    std::process::exit(2);
+                })
+            }
             "--listen" => c.listen = Some(value(i)),
             "--info" => c.info_listen = Some(value(i)),
             "--poll" => c.poll = Duration::from_secs(value(i).parse().unwrap_or_else(|_| usage())),
@@ -264,6 +279,55 @@ fn parse_args() -> Config {
         std::process::exit(2);
     }
     c
+}
+
+/// `--block-fee`'s percentage as basis points.
+///
+/// Parsed as decimal text rather than through a float, so `0.29` is 29 basis
+/// points and not 28.999…. Two decimal places is the whole resolution of a
+/// basis point; a third is refused rather than rounded, because a fee is the
+/// one number an operator must not have silently adjusted.
+///
+/// Capped below half. The cut comes out of a reward the MINER earned and named
+/// an address for; a bridge taking most of it is a misconfiguration, not a fee.
+fn parse_fee_percent(s: &str) -> Result<u32, String> {
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let (whole, frac) = match s.split_once('.') {
+        Some((w, f)) if digits(f) => (w, f),
+        Some(_) => ("", ""), // "1." or "1.x": refused below
+        None => (s, ""),
+    };
+    if !digits(whole) || frac.len() > 2 {
+        return Err(format!("wants a percentage with at most two decimals, got {s:?}"));
+    }
+    let whole: u32 = whole.parse().map_err(|_| format!("{s:?} is out of range"))?;
+    let frac: u32 = format!("{frac:0<2}").parse().unwrap_or(0);
+    let bps = whole.saturating_mul(100).saturating_add(frac);
+    if bps >= 5_000 {
+        return Err(format!("{s}% is not a fee: it must be below 50"));
+    }
+    Ok(bps)
+}
+
+/// What `createauxblock` is asked to pay for this job's BLOCK reward.
+///
+/// A plain address unless a fee is configured AND the miner named an address of
+/// its own. In pool mode, or for a solo miner who left `block:` out, the reward
+/// already goes to `--block-payout`, and a split of an address with itself is
+/// not a split.
+///
+/// The miner is listed FIRST and the operator LAST: the node gives integer
+/// rounding dust to the last recipient, so the operator's cut is the remainder
+/// — at most one base unit more than its exact share, never the miner's loss
+/// beyond that single unit.
+fn block_payouts(cfg: &Config, miner_addr: &str) -> Value {
+    if cfg.block_fee_bps == 0 || miner_addr.eq_ignore_ascii_case(&cfg.block_payout) {
+        return json!(miner_addr);
+    }
+    json!([
+        [miner_addr, 10_000 - cfg.block_fee_bps],
+        [cfg.block_payout, cfg.block_fee_bps],
+    ])
 }
 
 // ── the username ─────────────────────────────────────────────────────────────
@@ -580,7 +644,23 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
 
     // Algo "kaspa", NOT "kheavyhash": the latter is a different, synthetic
     // 80-byte-parent lane whose work no Kaspa header can ever satisfy.
-    let aux = block_rpc(cfg, "createauxblock", json!([key.block_addr, "kaspa"]))?;
+    let payouts = block_payouts(cfg, &key.block_addr);
+    let aux = block_rpc(cfg, "createauxblock", json!([payouts, "kaspa"]))?;
+    // A SPLIT MUST BE CONFIRMED, NOT ASSUMED. A BLOCK node from before split
+    // payouts reads only a string in that position; handed an array it falls
+    // back to ITS OWN wallet and returns perfectly good-looking work. Mining
+    // that would pay neither the miner nor the operator. A node that
+    // understood echoes the payouts back, so anything else stops the job here.
+    // Compared without regard to case: the node echoes addresses in canonical
+    // form, and a miner may have typed theirs in capitals.
+    let same = |a: &Value, b: &Value| a.to_string().eq_ignore_ascii_case(&b.to_string());
+    if payouts.is_array() && !aux.get("payouts").is_some_and(|got| same(got, &payouts)) {
+        return Err(format!(
+            "createauxblock did not confirm the --block-fee split (asked {payouts}, node said {}) \
+             — the BLOCK node is too old for split payouts; upgrade it or drop --block-fee",
+            aux.get("payouts").cloned().unwrap_or(Value::Null)
+        ));
+    }
     let block_hash_hex = aux
         .get("hash")
         .and_then(|v| v.as_str())
@@ -595,10 +675,12 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
         .ok_or("createauxblock: no bits")?;
     let block_bits = u32::from_str_radix(bits_hex, 16)
         .map_err(|_| format!("createauxblock: bad bits {bits_hex}"))?;
-    let block_hash: [u8; 32] = hex::decode(&block_hash_hex)
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-        .ok_or("createauxblock: hash is not 32 bytes")?;
+    // The hash to COMMIT is the reverse of the string just read: the RPC
+    // displays hashes byte-reversed, consensus compares the internal order.
+    // `block_hash_hex` stays as the node sent it — it is `submitauxblock`'s
+    // lookup key. See `trio::aux_work_hash`.
+    let block_hash: [u8; 32] =
+        trio::aux_work_hash(&block_hash_hex).map_err(|e| format!("createauxblock: {e}"))?;
 
     /*
      * THE ZKAS CHILD, fetched BEFORE the Kaspa template because its commitment
@@ -1542,6 +1624,9 @@ impl Pool {
                     // True when a miner naming all three coins gets ONE Kaspa
                     // job carrying both others, rather than alternating jobs.
                     "merged": self.cfg.can_merge(),
+                    // The operator's cut of a BLOCK reward paid to a miner's
+                    // own address, in basis points. 0 = the miner gets it all.
+                    "block_fee_bps": self.cfg.block_fee_bps,
                     "uptime_secs": self.started.elapsed().as_secs(),
                     "clients": sh.clients,
                     "lanes": lanes,
@@ -1987,6 +2072,7 @@ mod tests {
                 .collect(),
             block_http: "127.0.0.1:1".into(),
             block_payout: blk(),
+            block_fee_bps: 0,
             listen: None,
             info_listen: None,
             poll: Duration::from_secs(5),
@@ -2069,5 +2155,49 @@ mod tests {
             rebuilt[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
         assert_eq!(rebuilt, h.pre_pow_hash());
+    }
+
+    // ── --block-fee ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_fee_percentage_becomes_exact_basis_points() {
+        assert_eq!(parse_fee_percent("0"), Ok(0));
+        assert_eq!(parse_fee_percent("1"), Ok(100));
+        assert_eq!(parse_fee_percent("1.0"), Ok(100));
+        assert_eq!(parse_fee_percent("1.5"), Ok(150));
+        assert_eq!(parse_fee_percent("0.29"), Ok(29), "no float rounding");
+        assert_eq!(parse_fee_percent("49.99"), Ok(4999));
+        for bad in ["", "-1", "1.", ".5", "1.234", "abc", "1e1", "50", "100", "99999999999"] {
+            assert!(parse_fee_percent(bad).is_err(), "must refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn no_fee_means_a_plain_address() {
+        let c = cfg(&["kaspa"]);
+        let miner = format!("block1{}", "m".repeat(58));
+        assert_eq!(block_payouts(&c, &miner), json!(miner));
+    }
+
+    #[test]
+    fn a_one_percent_fee_is_a_99_1_split_miner_first() {
+        let mut c = cfg(&["kaspa"]);
+        c.block_fee_bps = 100;
+        let miner = format!("block1{}", "m".repeat(58));
+        assert_ne!(miner, blk());
+        assert_eq!(
+            block_payouts(&c, &miner),
+            json!([[miner, 9900], [blk(), 100]])
+        );
+    }
+
+    /// The operator's own address — pool mode, or a solo miner with no
+    /// `block:` — is never split with itself: the node refuses a duplicate.
+    #[test]
+    fn the_operators_own_address_is_not_split_with_itself() {
+        let mut c = cfg(&["kaspa"]);
+        c.block_fee_bps = 100;
+        assert_eq!(block_payouts(&c, &blk()), json!(blk()));
+        assert_eq!(block_payouts(&c, &blk().to_uppercase()), json!(blk().to_uppercase()));
     }
 }
