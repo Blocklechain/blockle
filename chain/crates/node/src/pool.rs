@@ -97,7 +97,8 @@ pub fn spawn_explorer_writer(node: Arc<Node>, path: PathBuf) {
 /// Merged-mining work interface (`createauxblock` / `submitauxblock`) for
 /// external parent-chain pools. JSON-RPC over HTTP, one method per call:
 ///
-/// - `createauxblock [payout_address, parent_algo]` → `{hash, chainid,
+/// - `createauxblock [payout, parent_algo]` — `payout` is an address or a
+///   split `[[address, basis_points], …]` summing to 10000 → `{hash, chainid,
 ///   bits, target, height}` — a BLOCK template on that algorithm's lane
 ///   whose coinbase pays the caller.
 /// - `submitauxblock [hash, auxpow]` → `true` once the parent proof is
@@ -399,12 +400,14 @@ fn createauxblock(
         .and_then(|v| v.as_str())
         .unwrap_or("sha256d")
         .to_string();
-    let address: Address = match params.get(0).and_then(|v| v.as_str()) {
-        Some(addr_s) => decode_address(addr_s).map_err(|_| "bad BLOCK payout address".to_string())?,
-        None => node
-            .config
-            .mine_to
-            .ok_or("no default payout address — pass one or start the node with a wallet")?,
+    let recipients: Vec<(Address, u32)> = match aux_payouts(params.get(0))? {
+        Some(r) => r,
+        None => vec![(
+            node.config
+                .mine_to
+                .ok_or("no default payout address — pass one or start the node with a wallet")?,
+            10_000,
+        )],
     };
     // "kaspa" is accepted here but is deliberately NOT in FIXED_HEADER_ALGOS:
     // that list means "80-byte parent header", and a Kaspa header is variable
@@ -417,7 +420,7 @@ fn createauxblock(
         return Err(format!("unknown parent algorithm {algo}"));
     }
     let mut block = node
-        .block_template_split(&[(address, 10_000)])
+        .block_template_split(&recipients)
         .map_err(|e| e.to_string())?;
     let (chain, _) = node.snapshot();
     // THE LANE, NOT THE ALGORITHM NAME. They are the same string for nine of
@@ -464,7 +467,103 @@ fn createauxblock(
         "target": target,
         "height": height,
         "previousblockhash": display_hash(&block.header.prev_hash),
+        // What this work's coinbase pays, echoed so a caller that asked for a
+        // split can CONFIRM it was understood. A node from before the split
+        // existed ignores an array in the first parameter and pays its own
+        // wallet instead; it also sends no `payouts`, which is how a bridge
+        // tells the two apart before it mines a block for the wrong address.
+        "payouts": recipients
+            .iter()
+            .map(|(a, bp)| json!([encode_address(a), bp]))
+            .collect::<Vec<_>>(),
     }))
+}
+
+/// Most recipients one aux coinbase may pay. A miner and an operator is the
+/// case this exists for; the cap only stops a caller from bloating a block.
+const AUX_MAX_PAYOUTS: usize = 8;
+
+/// The first `createauxblock` parameter: who the coinbase pays.
+///
+/// - absent / `null`     → `None`: the node's own wallet, as Namecoin-style
+///   callers expect
+/// - `"block1…"`         → that address, 100%
+/// - `[["block1…", 9900], ["block1…", 100]]` → a split, in basis points
+///
+/// A split must sum to EXACTLY 10,000, every share must be non-zero, and no
+/// address may appear twice. Rounding dust from the integer division goes to
+/// the LAST recipient, so list the party that should absorb it last.
+///
+/// Everything else is an error rather than a fallback. Quietly paying the
+/// node's wallet because a payout list was malformed would be a block mined for
+/// the wrong owner with nothing to show for it.
+fn aux_payouts(param: Option<&Value>) -> Result<Option<Vec<(Address, u32)>>, String> {
+    let addr = |s: &str| decode_address(s).map_err(|_| "bad BLOCK payout address".to_string());
+    match param {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(vec![(addr(s)?, 10_000)])),
+        Some(Value::Array(items)) => {
+            if items.is_empty() || items.len() > AUX_MAX_PAYOUTS {
+                return Err(format!("payouts: 1 to {AUX_MAX_PAYOUTS} [address, basis_points] pairs"));
+            }
+            let mut out: Vec<(Address, u32)> = Vec::with_capacity(items.len());
+            let mut total = 0u64;
+            for item in items {
+                let pair = item.as_array().filter(|p| p.len() == 2);
+                let (a, bp) = pair
+                    .and_then(|p| Some((p[0].as_str()?, p[1].as_u64()?)))
+                    .ok_or("payouts: each entry is [\"block1…\", basis_points]")?;
+                let a = addr(a)?;
+                if bp == 0 || bp > 10_000 {
+                    return Err("payouts: basis points must be 1 to 10000".into());
+                }
+                if out.iter().any(|(seen, _)| *seen == a) {
+                    return Err("payouts: an address may appear only once".into());
+                }
+                total += bp;
+                out.push((a, bp as u32));
+            }
+            if total != 10_000 {
+                return Err(format!("payouts: basis points sum to {total}, must be 10000"));
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err("params: [address | [[address, basis_points], …], algo]".into()),
+    }
+}
+
+/// `submitauxblock`'s JSON object form, read leniently.
+///
+/// The canonical shape is `AuxPow`'s own serialisation: byte fields as arrays
+/// of numbers. Hex strings are ALSO accepted for `parent_header`,
+/// `parent_coinbase` and each branch entry, because hex is what every other
+/// field on this interface uses and what an integrator reaches for first — and
+/// the alternative was a `bad auxpow: invalid type: string` that names neither
+/// the field nor the fix. Hex is a transport spelling only; the bytes validated
+/// by consensus are the same either way.
+fn auxpow_from_json(v: &Value) -> Result<AuxPow, String> {
+    fn unhex(field: &str, v: &mut Value) -> Result<(), String> {
+        if let Value::String(s) = v {
+            let raw = hex::decode(s.trim())
+                .map_err(|_| format!("bad auxpow: {field} is a string but not hex"))?;
+            *v = json!(raw);
+        }
+        Ok(())
+    }
+    let mut v = v.clone();
+    for field in ["parent_header", "parent_coinbase"] {
+        if let Some(x) = v.get_mut(field) {
+            unhex(field, x)?;
+        }
+    }
+    for field in ["coinbase_branch", "chain_branch"] {
+        if let Some(Value::Array(items)) = v.get_mut(field) {
+            for x in items {
+                unhex(field, x)?;
+            }
+        }
+    }
+    serde_json::from_value(v).map_err(|e| format!("bad auxpow: {e}"))
 }
 
 fn submitauxblock(
@@ -484,9 +583,7 @@ fn submitauxblock(
         .ok_or("unknown aux work (expired?)")?;
     let auxpow: AuxPow = match params.get(1) {
         // Our native JSON form…
-        Some(v @ Value::Object(_)) => {
-            serde_json::from_value(v.clone()).map_err(|e| format!("bad auxpow: {e}"))?
-        }
+        Some(v @ Value::Object(_)) => auxpow_from_json(v)?,
         // …or the Namecoin hex blob merged-mining software produces
         // (coinbase tx ‖ parent hash ‖ branches ‖ 80-byte parent header);
         // the parent algorithm comes from the matching createauxblock.
@@ -1272,5 +1369,103 @@ mod aux_prune_tests {
         prune_pending(&mut p, 256, |v| v.0 == 2, |v| v.1);
         assert_eq!(p.len(), 3, "all stale old-tip work cleared on new tip");
         assert!(p.keys().all(|k| k.starts_with("new")));
+    }
+}
+
+#[cfg(test)]
+mod aux_wire_tests {
+    use super::*;
+
+    // ── createauxblock payouts ───────────────────────────────────────────────
+
+    fn addr_s(tag: u8) -> String {
+        encode_address(&[tag; 32])
+    }
+
+    #[test]
+    fn a_single_address_is_the_whole_reward() {
+        let got = aux_payouts(Some(&json!(addr_s(1)))).unwrap().unwrap();
+        assert_eq!(got, vec![([1u8; 32], 10_000)]);
+        assert_eq!(aux_payouts(None).unwrap(), None, "absent means the node wallet");
+        assert_eq!(aux_payouts(Some(&Value::Null)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_99_1_split_is_read_in_order() {
+        let got = aux_payouts(Some(&json!([[addr_s(1), 9900], [addr_s(2), 100]])))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, vec![([1u8; 32], 9900), ([2u8; 32], 100)]);
+    }
+
+    /// Every malformed split is an ERROR. None of them may fall back to the
+    /// node's wallet, which is what an unrecognised first parameter used to do.
+    #[test]
+    fn a_malformed_split_is_refused_not_defaulted() {
+        let bad = [
+            json!([]),
+            json!([[addr_s(1), 9900]]),                        // sums to 9900
+            json!([[addr_s(1), 9900], [addr_s(2), 200]]),      // sums to 10100
+            json!([[addr_s(1), 10_000], [addr_s(2), 0]]),      // a zero share
+            json!([[addr_s(1), 5000], [addr_s(1), 5000]]),     // same address twice
+            json!([[addr_s(1), "9900"], [addr_s(2), 100]]),    // bps as a string
+            json!([[addr_s(1), 9900, 1], [addr_s(2), 100]]),   // not a pair
+            json!([["not-an-address", 9900], [addr_s(2), 100]]),
+            json!([addr_s(1), addr_s(2)]),
+            json!(42),
+            json!({ "address": addr_s(1) }),
+        ];
+        for b in bad {
+            assert!(aux_payouts(Some(&b)).is_err(), "must refuse {b}");
+        }
+        let many: Vec<Value> = (0..9u8).map(|i| json!([addr_s(i + 1), 1])).collect();
+        assert!(aux_payouts(Some(&json!(many))).is_err(), "more than the cap");
+    }
+
+    // ── submitauxblock's JSON form ───────────────────────────────────────────
+
+    fn sample_auxpow() -> AuxPow {
+        AuxPow {
+            parent_algo: "kaspa".into(),
+            parent_header: vec![1, 2, 3, 0xff],
+            parent_coinbase: vec![9, 8, 7],
+            coinbase_branch: vec![[0xabu8; 32]],
+            chain_branch: vec![],
+            chain_index: 0,
+        }
+    }
+
+    #[test]
+    fn auxpow_is_read_as_byte_arrays() {
+        let ap = sample_auxpow();
+        let v = serde_json::to_value(&ap).unwrap();
+        assert!(v["parent_header"].is_array());
+        assert_eq!(auxpow_from_json(&v).unwrap(), ap);
+    }
+
+    #[test]
+    fn auxpow_is_also_read_as_hex_strings() {
+        let ap = sample_auxpow();
+        let v = json!({
+            "parent_algo": "kaspa",
+            "parent_header": hex::encode(&ap.parent_header),
+            "parent_coinbase": hex::encode(&ap.parent_coinbase),
+            "coinbase_branch": [hex::encode(ap.coinbase_branch[0])],
+            "chain_branch": [],
+            "chain_index": 0,
+        });
+        assert_eq!(auxpow_from_json(&v).unwrap(), ap);
+    }
+
+    #[test]
+    fn bad_auxpow_hex_names_the_field() {
+        let mut v = serde_json::to_value(sample_auxpow()).unwrap();
+        v["parent_coinbase"] = json!("not hex");
+        let e = auxpow_from_json(&v).unwrap_err();
+        assert!(e.contains("parent_coinbase"), "{e}");
+        // A branch entry of the wrong length is still refused.
+        let mut v = serde_json::to_value(sample_auxpow()).unwrap();
+        v["coinbase_branch"] = json!(["abcd"]);
+        assert!(auxpow_from_json(&v).is_err());
     }
 }
