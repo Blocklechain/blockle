@@ -3811,9 +3811,9 @@ fn page_mine_kaspa() -> String {
     let body = format!(
         r##"<h1>Kaspa + ZKAS + BLOCK <span class="badge">solo · non-custodial</span></h1>
 
-<p class="lede">kHeavyHash ASICs mine Kaspa. <b>BLOCK accepts a Kaspa-family block as its own
-proof of work</b>, so every share you send is worth a parent block <i>and</i> a BLOCK block — no
-extra power, no second rig, no split hashrate.</p>
+<p class="lede">kHeavyHash ASICs mine Kaspa. <b>BLOCK and ZKas both accept a Kaspa block as their
+own proof of work</b>, so every hash you compute is offered to all three chains at once — no extra
+power, no second rig, no split hashrate.</p>
 
 <div style="background:#0d1a12;border:1px solid #1f5136;border-radius:12px;padding:14px 18px;margin:16px 0">
   <b style="color:#7fe0a8">Open now.</b>
@@ -3826,17 +3826,19 @@ extra power, no second rig, no split hashrate.</p>
 <pre><code>url:      stratum+tcp://{domain}:3350
 username: kaspa:&lt;kaspa address&gt;block:&lt;block address&gt;zkas:&lt;zkas address&gt;
 password: x</code></pre>
-<p class="sub">One connection. The pool alternates jobs between the Kaspa and ZKas parents for
-you, and BLOCK is merge-mined on <i>every</i> job either way:</p>
+<p class="sub">One connection, one job. Kaspa is the parent block; ZKas and BLOCK are both
+merge-mined inside its coinbase, so nothing alternates and nothing is divided:</p>
 <table>
 <tr><th>coin</th><th>share of your hashrate</th><th>why</th></tr>
-<tr><td><b>BLOCK</b></td><td><b>100%</b></td><td>merge-mined on every job, whichever parent it came from</td></tr>
-<tr><td><b>KAS</b></td><td>50%</td><td>alternating jobs</td></tr>
-<tr><td><b>ZKAS</b></td><td>50%</td><td>alternating jobs</td></tr>
+<tr><td><b>KAS</b></td><td><b>100%</b></td><td>the parent block itself</td></tr>
+<tr><td><b>ZKAS</b></td><td><b>100%</b></td><td>merge-mined: the Kaspa coinbase carries a <code class="mono">ZKM1</code> commitment</td></tr>
+<tr><td><b>BLOCK</b></td><td><b>100%</b></td><td>merge-mined: the same coinbase carries a <code class="mono">BLK1</code> commitment</td></tr>
 </table>
-<p class="sub">BLOCK is not competing with the other two for hashrate — it rides along on both.
-Name only the chains you want: give just <code class="mono">kaspa:…</code> and you get 100% of your
-hashrate on KAS <i>and</i> 100% on BLOCK. Same for ZKas alone.</p>
+<p class="sub">Each chain still pays only when a hash beats <b>that chain's own</b> difficulty.
+Kaspa's is by far the highest, so expect BLOCK and ZKAS blocks long before a KAS one.
+Name only the chains you want: <code class="mono">kaspa:…</code> without
+<code class="mono">zkas:…</code> mines KAS + BLOCK, and <code class="mono">zkas:…</code> alone mines
+ZKas natively with BLOCK riding on it.</p>
 
 <h2>Why the username looks like that</h2>
 <p class="sub">Each segment is <b>prefix-tagged</b>, so the order does not matter and you do not
@@ -3877,9 +3879,13 @@ because there is no pooled reward to share.</p>
 <tr><td>Solo payouts route to the miner's own address</td>
     <td><b style="color:#7fe0a8">verified</b> — separate payout keys per miner, each job built for
     its own address</td></tr>
-<tr><td>One connection really earns on both parents</td>
-    <td><b style="color:#7fe0a8">verified</b> — 996 shares accepted / 0 rejected from a single
-    username, with both lanes serving that miner at once and interleaved job ids</td></tr>
+<tr><td>One job really carries all three chains</td>
+    <td><b style="color:#7fe0a8">verified</b> — a three-address username gets a single Kaspa job
+    whose coinbase holds both commitments, checked on every job the pool hands out</td></tr>
+<tr><td>ZKas accepts a merged block built by this pool</td>
+    <td><b style="color:#7fe0a8">verified</b> — a block assembled from live mainnet templates was
+    run through the ZKas node's own acceptance code and accepted, and the live ZKas node decodes the
+    pool's proof and objects only to the (deliberately unsolved) proof of work</td></tr>
 <tr><td>BLOCK consensus accepts a real Kaspa parent as proof of work</td>
     <td><b style="color:#7fe0a8">verified</b> — a mainnet Kaspa header driven through the actual
     consensus check, plus five refusal cases</td></tr>
@@ -3900,10 +3906,11 @@ that Kaspa block as proof of work provided its kHeavyHash meets <b>BLOCK's own</
 hash you were computing for Kaspa anyway is checked a second time against a second target. This
 activated at BLOCK height 115,000 in
 <a href="https://github.com/Blocklechain/blockle/releases/tag/v1.1.6">v1.1.6</a>.</p>
-<p class="sub">A single solved header cannot win both Kaspa <i>and</i> ZKas at the same instant:
-the proof of work covers a hash of the parent set and merkle root, and those differ per chain. So the
-pool alternates between them on your behalf rather than pretending one share pays three coins — over
-any real stretch of time you earn all three, and BLOCK on every single share.</p>
+<p class="sub">ZKas works the same way. Its commitment is <code class="mono">ZKM1</code> + a hash
+binding the ZKas block to ZKas's genesis, and when your Kaspa hash meets <b>ZKas's</b> difficulty the
+pool submits the ZKas block with the solved Kaspa header attached as its proof. One Kaspa header can
+therefore be a Kaspa block, a ZKas block and a BLOCK block at once — three targets, one hash. If the
+ZKas node is ever unavailable the pool keeps mining KAS + BLOCK and says so in its log.</p>
 
 {found_section}
 
@@ -3942,8 +3949,8 @@ fn page_mine(_reg: &Registry) -> String {
   <div style="font-weight:800;color:#e8ebf2;font-size:17px;margin-bottom:4px">Kaspa + ZKAS + BLOCK &mdash; one endpoint, solo, non-custodial</div>
   <div style="color:#9aa3b4;font-size:14px;line-height:1.5">One connection earns
   <b style="color:#cfd6e4">KAS</b>, <b style="color:#cfd6e4">ZKAS</b> and <b style="color:#cfd6e4">BLOCK</b>
-  &mdash; the pool alternates the two parents for you, and BLOCK is merge-mined on
-  <b style="color:#cfd6e4">every</b> job. The coinbase pays
+  &mdash; true merged mining: Kaspa is the parent and both ZKAS and BLOCK ride in its
+  coinbase, so <b style="color:#cfd6e4">every</b> hash counts for all three. The coinbase pays
   <b style="color:#cfd6e4">your own address</b>: no pool wallet, <b style="color:#cfd6e4">no fee</b>,
   nothing to withdraw.
   <span style="color:#7fe0a8">Open now — one endpoint on :3350.</span></div>
