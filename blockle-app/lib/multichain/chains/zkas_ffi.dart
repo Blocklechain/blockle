@@ -34,6 +34,8 @@ typedef _ScannerNewC = Pointer<Void> Function(Pointer<Uint8>, IntPtr);
 typedef _ScannerNewDart = Pointer<Void> Function(Pointer<Uint8>, int);
 typedef _IngestSegmentC = Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr, Uint64);
 typedef _IngestSegmentDart = int Function(Pointer<Void>, Pointer<Uint8>, int, int);
+typedef _IngestPageC = Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr);
+typedef _IngestPageDart = int Function(Pointer<Void>, Pointer<Uint8>, int);
 typedef _ScannerBalanceC = Uint64 Function(Pointer<Void>);
 typedef _ScannerBalanceDart = int Function(Pointer<Void>);
 typedef _ScannerFreeC = Void Function(Pointer<Void>);
@@ -151,6 +153,10 @@ class ZkasFfi {
         _scannerIngestSegment =
             lib.lookupFunction<_IngestSegmentC, _IngestSegmentDart>(
                 'zkas_scanner_ingest_segment'),
+        _scannerIngestPage = lib.providesSymbol('zkas_scanner_ingest_page')
+            ? lib.lookupFunction<_IngestPageC, _IngestPageDart>(
+                'zkas_scanner_ingest_page')
+            : null,
         _scannerBalance =
             lib.lookupFunction<_ScannerBalanceC, _ScannerBalanceDart>(
                 'zkas_scanner_balance'),
@@ -239,6 +245,7 @@ class ZkasFfi {
   final _KaspaSendDart? _kaspaBuildSignedTx;
   final _ScannerNewDart _scannerNewFromRoot;
   final _IngestSegmentDart _scannerIngestSegment;
+  final _IngestPageDart? _scannerIngestPage;
   final _ScannerBalanceDart _scannerBalance;
   final _ScannerFreeDart _scannerFree;
   final _ScannerFromCpDart _scannerFromCheckpoint;
@@ -413,6 +420,32 @@ class ZkasFfi {
         // -1 null handle, -2 decode/network/index mismatch.
         throw StateError('ZKas segment $index rejected (rc=$rc)');
       }
+    } finally {
+      malloc.free(buf);
+    }
+  }
+
+  /// Whether the linked engine exports the gateway page-ingest entrypoint.
+  bool get hasIngestPage => _scannerIngestPage != null;
+
+  /// Ingest ONE recent gateway page (the `chain_files::encode_page` bytes the
+  /// chain gateway serves at `/blocks?after=<hash>`) — the live blocks past the
+  /// manifest tip that advance the tree toward the chain tip so a matured anchor
+  /// lands inside the consensus maturity window. Returns the native rc:
+  /// 0 = clean ingest, 1 = the page was REORGED (nothing ingested; resync from the
+  /// signed manifest). Throws on a null handle (-1) or a decode error (-2), or if
+  /// the engine build lacks the symbol.
+  int ingestPage(Pointer<Void> handle, Uint8List bytes) {
+    final fn = _scannerIngestPage;
+    if (fn == null) {
+      throw StateError('this engine build lacks shielded page ingest');
+    }
+    final buf = malloc<Uint8>(bytes.length);
+    try {
+      buf.asTypedList(bytes.length).setAll(0, bytes);
+      final rc = fn(handle, buf, bytes.length);
+      if (rc < 0) throw StateError('ZKas page rejected (rc=$rc)');
+      return rc;
     } finally {
       malloc.free(buf);
     }

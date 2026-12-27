@@ -1,0 +1,18 @@
+[package]
+name = "blockle-shielded-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "C-ABI FFI over blockle-shielded-wallet so the Flutter mobile wallet can generate shielded BLOCK addresses, scan notes, and build on-device STARK spend proofs (iOS xcframework / Android .so, like libzkas_mobile_ffi)"
+
+[lib]
+# staticlib -> iOS xcframework; cdylib -> Android .so / desktop dylib.
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+blockle-shielded-wallet = { workspace = true }
+hex = { workspace = true }

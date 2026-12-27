@@ -202,6 +202,10 @@ const Map<String, String> kMoonPayNativeCodes = {
   'litecoin': 'ltc',
   'dogecoin': 'doge',
   'bitcoincash': 'bch',
+  // Zcash — MoonPay lists ZEC, but availability is region-gated on MoonPay's
+  // side (privacy-coin restrictions vary); this code map is config-overridable,
+  // like the others, and never asserts availability on its own.
+  'zcash': 'zec',
   'solana': 'sol',
   'tron': 'trx',
   'ton': 'ton',

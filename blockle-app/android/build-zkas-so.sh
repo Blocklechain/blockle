@@ -25,15 +25,27 @@ echo "[zkas-android] out: $OUT"
 
 mkdir -p "$OUT"
 cd "$RUSTY"
+export PROTOC="${PROTOC:-/opt/homebrew/bin/protoc}"
 # cargo-ndk writes jniLibs/<abi>/libzkas_mobile_ffi.so for each -t target.
 # NOTE: x86_64 (the emulator ABI) is intentionally omitted — kaspa-hashes'
 # asm build.rs panics "Unsupported OS" for x86_64-linux-android. arm64-v8a +
 # armeabi-v7a cover every real Android phone; add x86_64 only if an upstream
 # fix lands and you need the emulator.
-cargo ndk \
-  -t arm64-v8a -t armeabi-v7a \
-  -o "$OUT" \
-  build --release -p zkas-mobile-ffi
+#
+# SEND (piece A) needs the `circuit` feature (on-device Orchard/Halo 2 proving).
+# It is built for arm64-v8a ONLY — every modern Android phone — because the Halo 2
+# proving path (orchard/multicore) is a 64-bit path. armeabi-v7a (old 32-bit
+# devices) ships the cheap SCAN-ONLY engine: the Dart binding resolves the send
+# symbols with providesSymbol, so a 32-bit device simply reports hasShieldedSend
+# == false and hides shielded send (receive + balance still work).
+echo "[zkas-android] arm64-v8a WITH circuit (shielded send)"
+cargo ndk -t arm64-v8a -o "$OUT" build --release -p zkas-mobile-ffi --features circuit
+
+echo "[zkas-android] armeabi-v7a scan-only (no circuit)"
+cargo ndk -t armeabi-v7a -o "$OUT" build --release -p zkas-mobile-ffi
 
 echo "[zkas-android] built:"
 find "$OUT" -name 'libzkas_mobile_ffi.so' -exec ls -la {} \;
+echo "[zkas-android] arm64-v8a send symbols:"
+"$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm -gU \
+  "$OUT/arm64-v8a/libzkas_mobile_ffi.so" 2>/dev/null | grep -c "zkas_build_send\|zkas_scanner_reclaim_expired" || true

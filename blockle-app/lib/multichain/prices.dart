@@ -28,6 +28,7 @@ const Map<String, String> kCoingeckoIds = {
   'LTC': 'litecoin',
   'DOGE': 'dogecoin',
   'BCH': 'bitcoin-cash',
+  'ZEC': 'zcash',
   'SOL': 'solana',
   'TRX': 'tron',
   'TON': 'the-open-network',

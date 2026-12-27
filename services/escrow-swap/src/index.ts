@@ -6,6 +6,7 @@ import { loadConfig } from "./config";
 import { openDb } from "./db";
 import { EscrowEngine } from "./escrow";
 import { HotKeyChainOps, type ChainOps, type ChainSigner } from "./chainops";
+import { blockChainEnv, makeBlockHotSigner } from "./chains/block";
 import { buildServer } from "./server";
 
 function makeChainOps(): ChainOps {
@@ -15,7 +16,22 @@ function makeChainOps(): ChainOps {
   // funds). Example:
   //   signers.set('ethereum', new EvmHotSigner(loadHotKeyHex('ethereum'), rpcUrl));
   const signers = new Map<string, ChainSigner>();
-  // (left empty until the operator wires per-chain signers — fail-closed)
+
+  // BLOCK relayer leg — LIVE only when ESCROW_HOTKEY_BLOCK (a usable ML-DSA key
+  // pair) AND ESCROW_NODE_BLOCK are BOTH set; otherwise left out (fail-closed).
+  // The key is read inside chains/block and NEVER logged. The in-repo SDK (sdk/)
+  // must be built; if it isn't we warn and leave BLOCK out rather than run
+  // key-less.
+  const blockEnv = blockChainEnv(process.env);
+  if (blockEnv) {
+    try {
+      signers.set("block", makeBlockHotSigner(blockEnv, { siteUrl: process.env.ESCROW_SITE_BLOCK }));
+    } catch (e) {
+      // Never interpolate blockEnv (holds the key) into the log.
+      console.warn(`[escrow-swap] BLOCK signer not enabled: ${(e as Error).message}`);
+    }
+  }
+
   return new HotKeyChainOps(signers);
 }
 

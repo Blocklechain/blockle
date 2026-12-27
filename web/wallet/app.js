@@ -633,6 +633,29 @@
         location.hash = '#swap';
       }
     } catch (_) {}
+    // Deep-link from a merchant store (/business/store/*): a BLOCK payment.
+    // ?pay=<block address>&amt=<amount>&asset=block opens the NORMAL gated send
+    // view prefilled — the user still reviews and signs, and the amount shown is
+    // the one the store server resolved (never computed by this page). Only the
+    // BLOCK chain is handled on the web wallet; ZKAS pay is pay-by-address on the
+    // store (sent from the Blockle mobile wallet).
+    try {
+      var _mp = new URLSearchParams(location.search);
+      var _payTo = (_mp.get('pay') || '').trim();
+      var _payAsset = (_mp.get('asset') || 'block').toLowerCase();
+      if (_payTo && _payAsset === 'block' && /^block1[0-9a-z]{6,}$/i.test(_payTo)) {
+        var _payAmt = (_mp.get('amt') || _mp.get('amount') || '').replace(/[^\d.]/g, '');
+        S.chain = 'block';
+        location.hash = '#send';
+        setTimeout(function () {
+          try {
+            var t = $('#s-to'); if (t) t.value = _payTo;
+            var am = $('#s-amt'); if (am && _payAmt) am.value = _payAmt;
+          } catch (_) {}
+          toast('Review and confirm your payment' + (_payAmt ? ' of ' + _payAmt + ' BLOCK' : ''), 'good');
+        }, 400);
+      }
+    } catch (_) {}
     // Deep-link from the home strategy board + the leaderboard/profile into the
     // bot-create sheet: ?strategy=<name> preselects a strategy; ?copyBot=<id>
     // clones another trader's bot CONFIG (config-only, never funds/live state).

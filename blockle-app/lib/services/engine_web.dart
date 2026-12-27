@@ -21,6 +21,8 @@ extension type _EngineJS._(JSObject _) implements JSObject {
   external JSPromise<JSBoolean> verify(JSString p, JSString m, JSString sig);
   external JSPromise<JSString> buildTransfer(
       JSString s, JSString p, JSString utxos, JSString to, JSString amt, JSString fee);
+  external JSPromise<JSString> buildShieldTransfer(JSString s, JSString p, JSString utxos,
+      JSString commitment, JSString value, JSString fee);
   external JSPromise<JSString> buildDeploy(
       JSString s, JSString p, JSString utxos, JSString code, JSString gl, JSString gp);
   external JSPromise<JSString> buildTokenTransfer(JSString s, JSString p, JSString utxos,
@@ -95,6 +97,13 @@ class Engine {
     await ensureStarted();
     return _json(await _str(_engine.buildTransfer(secretHex.toJS, publicHex.toJS,
         utxosJson.toJS, toAddr.toJS, amountBase.toJS, feeBase.toJS)));
+  }
+
+  Future<Map<String, dynamic>> buildShieldTransfer(String secretHex, String publicHex,
+      String utxosJson, String commitmentHex, String valueBase, String feeBase) async {
+    await ensureStarted();
+    return _json(await _str(_engine.buildShieldTransfer(secretHex.toJS, publicHex.toJS,
+        utxosJson.toJS, commitmentHex.toJS, valueBase.toJS, feeBase.toJS)));
   }
 
   Future<Map<String, dynamic>> buildDeploy(String secretHex, String publicHex,

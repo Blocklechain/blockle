@@ -222,6 +222,10 @@ export class EscrowEngine {
         address: s.deposit_address,
         memo: s.memo ?? undefined,
         txid: s.deposit_txid ?? undefined,
+        // Hints for a shared-address signer (e.g. BLOCK) to address-scan for the
+        // right incoming tx. Ignored by signers that key off a unique address.
+        amountExpected: s.deposit_amount,
+        sinceTs: swap.created,
       });
       const need = this.cfg.chains[s.deposit_chain]?.confirmations ?? Number.MAX_SAFE_INTEGER;
       const enough =

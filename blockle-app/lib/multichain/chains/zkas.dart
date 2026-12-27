@@ -238,6 +238,13 @@ void _zkasScanIsolate(SendPort toMain) {
           toMain.send(const ['op_ok']);
         case 'tip_info':
           toMain.send(['op_tip', ffi!.scannerTreeSize(handle!), ffi!.lastDaa(handle!)]);
+        case 'ingest_page':
+          // One gateway page of live blocks past the manifest tip. rc 0 = applied,
+          // 1 = reorged (nothing ingested). Advances the tree toward the chain tip
+          // so a matured anchor can land inside the consensus maturity window.
+          final pbytes =
+              (m[1] as TransferableTypedData).materialize().asUint8List();
+          toMain.send(['op_int', ffi!.ingestPage(handle!, pbytes)]);
         case 'spendable':
           final notes = ffi!.spendableNotes(handle!, m[1] as int);
           toMain.send(['op_json', jsonEncode([
@@ -321,6 +328,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     this.explorerBase = '',
     this.chainFilesBase = 'https://zkas.info/shielded-chain',
     this.submitRelayBase = 'https://the.blockle.org/zkas',
+    this.gatewayBase = 'https://the.blockle.org/zkas-gw',
     Future<Directory?> Function()? cacheRoot,
     http.Client? httpClient,
   })  : _ffiOverride = ffi,
@@ -332,12 +340,16 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   /// `$submitRelayBase/api/shielded/submit`; the relay wraps + forwards it to a
   /// zkasd node. No secret; it only broadcasts already-proven bytes.
   final String submitRelayBase;
-  final http.Client _http;
 
-  /// How many of the newest leaves to treat as UNMATURED when selecting a spend
-  /// anchor. A spend roots at `tree_size - this`, comfortably behind any plausible
-  /// reorg so the anchor is one every honest node already agrees on.
-  static const int _reorgMargin = 200;
+  /// The shielded chain gateway (chain_gateway) — the node's public shielded
+  /// reads over HTTPS. The signed manifest/segments only reach ~12 h behind the
+  /// tip, but the consensus maturity window is ~[600, 27000] blocks, so after the
+  /// Oct-2026 security fork a manifest-only anchor is "out of the maturity window".
+  /// The gateway closes the gap: `/tip` (live DAA), `/blocks?after=<hash>` (the
+  /// recent pages the engine ingests to advance its tree), and `/tree?below=<daa>`
+  /// (the node-authoritative in-window anchor {size, leaf}). Public chain data only.
+  final String gatewayBase;
+  final http.Client _http;
 
   /// A pending (parked) spend older than this many DAA with no sign of landing is
   /// reclaimed. Set well beyond mempool lifetime so "old and unseen" means dropped;
@@ -500,11 +512,31 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     final segs = (mf['segments'] as List).cast<Map<String, dynamic>>();
     final tip = segs.isEmpty ? '' : segs.last['file'] as String;
 
+    // The hook that runs on the LIVE scanner after all segments, before finish.
+    // SEND passes its own (anchor + build). A pure BALANCE scan gets one that
+    // pages the live window past the signed-manifest tip, so notes received in
+    // the manifest's ~12 h trailing lag are counted (see [_pageLiveWindow]) — the
+    // segment scan alone would show 0 for funds that are on-chain but too recent
+    // to be in a signed segment. Gated on the engine actually having page ingest
+    // and on there genuinely being a live window; otherwise null (segment-only,
+    // exactly the previous behaviour — fail-safe for old engines / offline).
+    Future<void> Function(SendPort, Future<dynamic> Function())? effectiveOp =
+        preFinishOp;
+    if (preFinishOp == null && segs.isNotEmpty && _ffi.hasIngestPage) {
+      final mfDaa = ((segs.last['to'] as Map?)?['daa'] as num?)?.toInt() ?? 0;
+      final liveTip = await _gatewayTipDaa(); // 0 on any failure (offline)
+      if (liveTip > mfDaa) {
+        effectiveOp = (toWorker, next) => _pageLiveWindow(toWorker, next, segs);
+      }
+    }
+
     // Serve a memoized result if nothing changed. After _loadMemo this also
     // fires on the FIRST call of a fresh launch, so an unchanged chain tip costs
     // a single (conditional) manifest GET instead of any scan.
-    // A SEND op needs a LIVE scanner, so it never takes the memo short-circuit.
-    if (preFinishOp == null &&
+    // A SEND op — or a balance scan with a live window to page in — needs a LIVE
+    // scanner, so it never takes the memo short-circuit (the memo would hide the
+    // recent-receipt delta). The memo still serves the offline / at-tip case.
+    if (effectiveOp == null &&
         _memoAddress == address &&
         _memoTip == tip &&
         _memoSompi != null) {
@@ -621,7 +653,7 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           onSnapshot: (uptoIndex, cpBytes, treeSize, leaf) => _persistCheckpoint(
               dir, address, segs, uptoIndex, cpBytes, treeSize, leaf),
           onHistory: (blob) => _mergeHistory(dir, address, blob),
-          preFinishOp: preFinishOp,
+          preFinishOp: effectiveOp,
         );
       } finally {
         await prefetch; // let the prefetcher settle before the pass returns
@@ -1524,6 +1556,110 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
   @override
   Future<List<Balance>> discoverTokens(String address) async => const [];
 
+  /// The matured-anchor leaf count the node accepts for a spend. The node commits
+  /// a shielded accumulator root ONLY at BLOCK boundaries, and only once it is
+  /// `shielded_anchor_depth` (600, + slack) deep. An arbitrary mid-chain leaf
+  /// count is a root the node never committed, so it rejects the payment as
+  /// "anchor not final (non-canonical source)"; a too-recent one as "out of the
+  /// maturity window". The device's known CANONICAL block boundaries are the
+  /// SIGNED manifest segment frontiers, so anchor at the newest segment boundary
+  /// that is both matured (its end-DAA at least anchor_depth+slack below the tip)
+  /// and within the scanned tree. Returns 0 when none qualifies yet — the engine
+  /// then reports a clear "could not build" instead of a rejected broadcast.
+  /// INTERIM: segment granularity is coarse (~one segment back); a precise finer
+  /// anchor needs the mobile engine to expose per-block boundary leaf counts
+  /// (zkas-walletd keeps exactly such a map).
+  /// The live tip DAA score from the chain gateway (`/tip`). 0 on any failure.
+  Future<int> _gatewayTipDaa() async {
+    try {
+      final resp = await _http
+          .get(Uri.parse('$gatewayBase/tip'))
+          .timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) return 0;
+      final j = jsonDecode(resp.body) as Map<String, dynamic>;
+      return (j['virtual_daa_score'] as num?)?.toInt() ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// The node's shielded tree frontier at/below [belowDaa] (`/tree?below=`):
+  /// `{block, daa, size, leaf, ommers}` — the matured anchor a spend roots at.
+  Future<Map<String, dynamic>> _gatewayTree(int belowDaa) async {
+    final resp = await _http
+        .get(Uri.parse('$gatewayBase/tree?below=$belowDaa'))
+        .timeout(const Duration(seconds: 20));
+    if (resp.statusCode != 200) {
+      throw StateError('anchor lookup failed (HTTP ${resp.statusCode})');
+    }
+    return jsonDecode(resp.body) as Map<String, dynamic>;
+  }
+
+  /// One gateway page of live blocks after [after] (`/blocks?after=&limit=`), in
+  /// the engine's `ingest_page` wire format, with the next cursor + at-tip flag
+  /// the gateway names in its `x-next-after` / `x-at-tip` response headers.
+  Future<({Uint8List bytes, String? nextAfter, bool atTip})> _gatewayPage(
+      String after, int limit) async {
+    final resp = await _http
+        .get(Uri.parse('$gatewayBase/blocks?after=$after&limit=$limit'))
+        .timeout(const Duration(seconds: 30));
+    if (resp.statusCode != 200) {
+      throw StateError('page fetch failed (HTTP ${resp.statusCode})');
+    }
+    return (
+      bytes: resp.bodyBytes,
+      nextAfter: resp.headers['x-next-after'],
+      atTip: resp.headers['x-at-tip'] == '1',
+    );
+  }
+
+  /// Advance a BALANCE scanner from the signed-manifest tip to the live chain tip
+  /// by paging the gateway's recent blocks (`ingest_page`) after the segment scan.
+  ///
+  /// WHY THIS EXISTS: the signed manifest/segments trail the live tip by up to
+  /// ~12 h (one `segment_daa` window). The segment scan alone therefore stops at
+  /// the manifest tip, so a note RECEIVED in that trailing window is invisible to
+  /// the displayed balance — the wallet shows 0 for funds that are safely on-chain
+  /// (verified: a watch-only FVK scan of just the live window surfaced a real
+  /// balance the segment scan missed). This pages those recent blocks into the
+  /// live scanner so recent receipts are counted. It mirrors the SEND path's
+  /// catch-up, but for DISPLAY balance: the credited notes may not be spendable
+  /// yet (a spend's anchor must be matured, ≥600 blocks deep) — that is expected;
+  /// received-but-not-yet-spendable is still balance the user owns.
+  ///
+  /// Best-effort and fail-SAFE: any gateway error just stops paging and leaves the
+  /// balance at the manifest tip (the previous behaviour) rather than failing the
+  /// whole scan; a gateway-signalled reorg (rc 1) stops too, so the uncertain tail
+  /// is never folded into the balance.
+  Future<void> _pageLiveWindow(
+    SendPort toWorker,
+    Future<dynamic> Function() next,
+    List<Map<String, dynamic>> segs,
+  ) async {
+    final mfTo = segs.isNotEmpty ? (segs.last['to'] as Map?) : null;
+    var cursor = mfTo?['block'] as String?;
+    if (cursor == null || cursor.isEmpty) return;
+    _progress.emit(const ZkasScanProgress('Syncing recent', 0, 1));
+    for (var i = 0; i < 400; i++) {
+      ({Uint8List bytes, String? nextAfter, bool atTip}) page;
+      try {
+        page = await _gatewayPage(cursor!, 1000);
+      } catch (_) {
+        return; // offline / gateway down — keep the segment-tip balance
+      }
+      toWorker.send([
+        'ingest_page',
+        TransferableTypedData.fromList([page.bytes]),
+      ]);
+      final pr = await _expectOp(next, 'op_int');
+      if ((pr[1] as int) == 1) return; // reorged — don't fold the uncertain tail in
+      if (page.atTip || page.nextAfter == null || page.nextAfter!.isEmpty) {
+        return;
+      }
+      cursor = page.nextAfter;
+    }
+  }
+
   @override
   Future<BuiltTx> buildSend(DerivedAccount account, SendRequest req) async {
     if (!_ffi.hasShieldedSend) {
@@ -1540,6 +1676,13 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     }
     final amount = int.tryParse(req.amount) ?? 0;
     if (amount <= 0) throw StateError('Enter an amount greater than zero');
+
+    // Signed manifest (cached / 304-cheap): its newest segment boundary is the
+    // tree position the scan reached, and the starting cursor for gateway paging.
+    final anchorMf = (await _fetchManifest(await _cacheDirectory()))['segments'];
+    final segs = anchorMf is List
+        ? anchorMf.cast<Map<String, dynamic>>()
+        : const <Map<String, dynamic>>[];
 
     // One serialized send per wallet: the native scanner handle is a single
     // mutable pointer; concurrent build/park/reclaim would race it.
@@ -1561,33 +1704,140 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
           // note an unconfirmed send already spent.
           final pending = await _loadPendingSends();
           toWorker.send(['reapply_pending', jsonEncode(pending)]);
-          await _expectOp(next, 'op_ok');
-          // Tip tree size + DAA → a matured anchor behind the reorg margin.
-          toWorker.send(const ['tip_info']);
-          final tipMsg = await _expectOp(next, 'op_tip');
-          final treeSize = tipMsg[1] as int;
-          final tipDaa = tipMsg[2] as int;
-          if (tipDaa <= 0) {
-            throw StateError('the wallet has no confirmed chain position yet; try again after it syncs');
+          await _expectOp(next, 'op_ok').timeout(
+            const Duration(seconds: 30),
+            onTimeout: () => throw StateError(
+                'the wallet stopped responding while preparing the send; please try again'),
+          );
+          // ANCHOR (post Oct-2026 security fork): a shielded spend's anchor must sit
+          // inside the consensus maturity window (~[600, 27000] blocks below the
+          // tip) or the node rejects it as "out of the maturity window". The signed
+          // manifest the segment scan built the tree from can be anywhere from fresh
+          // to ~12 h behind, so:
+          //   • FAST PATH — the manifest tip is already in-window: anchor there
+          //     directly ({block, size} from the signed segment), no network.
+          //   • CATCH-UP — the manifest tip is too deep: advance the tree to the live
+          //     tip with gateway pages, then anchor on the node's own in-window state.
+          //
+          // SELF-ANCHOR, not a supplied root. The gateway/manifest expose a FRONTIER
+          // ({size, leaf, ommers}) — `leaf` is the frontier's RIGHTMOST LEAF, NOT the
+          // tree's Merkle root (the root is GlobalTree::from_state(size,leaf,ommers)
+          // .root(), which only the engine can hash). Supplying `leaf` as
+          // anchor_root_hex made build_send recompute its own root and reject the
+          // mismatch ("this wallet's tree disagrees with the signed anchor"). So we
+          // pass an EMPTY anchor_root_hex: the engine then self-anchors, deriving the
+          // canonical root from its OWN matured tree at `matured_leaves`
+          // (witness_path_at). That is byte-identical to the node's root at
+          // `anchor_block_hex` (same WalletDb core the web wallet ships), which the
+          // node validates the bundle against. We still bind the exact in-window
+          // block + leaf count, so a drifted tree fails loudly rather than silently.
+          final liveTip = await _gatewayTipDaa();
+          if (liveTip <= 0) {
+            throw StateError('could not reach the shielded network; try again in a moment');
           }
-          final matured = treeSize > _reorgMargin ? treeSize - _reorgMargin : 0;
+          final mfTo = segs.isNotEmpty ? (segs.last['to'] as Map?) : null;
+          final mfDaa = (mfTo?['daa'] as num?)?.toInt() ?? 0;
+          final mfDepth = liveTip - mfDaa;
+          int maturedLeaves;
+          String anchorRoot;
+          String anchorBlock;
+          // Stay a touch inside [600, 27000] for reorg/rounding headroom.
+          if (mfTo != null && mfDaa > 0 && mfDepth >= 700 && mfDepth <= 26000) {
+            maturedLeaves = (mfTo['size'] as num?)?.toInt() ?? 0;
+            anchorRoot = ''; // self-anchor — engine derives the canonical root
+            anchorBlock = (mfTo['block'] as String?) ?? '';
+          } else {
+            // Page forward from the manifest's newest segment boundary block until
+            // the engine's tree reaches the tip, then take the node's in-window anchor.
+            var cursor = mfTo?['block'] as String?;
+            if (cursor != null && cursor.isNotEmpty) {
+              // Rough page estimate (~1000 blocks/page) for a real progress bar so
+              // a long catch-up isn't a blank spinner.
+              final estPages = mfDaa > 0
+                  ? ((liveTip - mfDaa) / 1000).ceil().clamp(1, 400)
+                  : 1;
+              _progress.emit(ZkasScanProgress('Catching up', 0, estPages));
+              for (var i = 0; i < 400; i++) {
+                final page = await _gatewayPage(cursor!, 1000);
+                toWorker.send([
+                  'ingest_page',
+                  TransferableTypedData.fromList([page.bytes])
+                ]);
+                // Bound the wait on the native ingest so a stalled worker fails
+                // with a clear message instead of an eternal spinner.
+                final pr = await _expectOp(next, 'op_int').timeout(
+                  const Duration(seconds: 90),
+                  onTimeout: () => throw StateError(
+                      'syncing the shielded chain stalled on this device; please try the send again'),
+                );
+                if ((pr[1] as int) == 1) {
+                  throw StateError(
+                      'the shielded chain reorged while syncing — please try the send again');
+                }
+                _progress.emit(ZkasScanProgress('Catching up', i + 1, estPages));
+                if (page.atTip ||
+                    page.nextAfter == null ||
+                    page.nextAfter!.isEmpty) {
+                  break;
+                }
+                cursor = page.nextAfter;
+              }
+            }
+            // /tree gives {block, leaf (root), size} ~700 blocks deep; build binds
+            // the block into the sighash and witnesses every input against the root.
+            final anchor = await _gatewayTree(liveTip > 800 ? liveTip - 700 : liveTip);
+            maturedLeaves = (anchor['size'] as num?)?.toInt() ?? 0;
+            anchorRoot = ''; // self-anchor — engine derives the canonical root
+            anchorBlock = (anchor['block'] as String?) ?? '';
+          }
+          if (maturedLeaves <= 0 || anchorBlock.isEmpty) {
+            throw StateError('the network did not return a usable anchor; try again shortly');
+          }
+          // The engine must have ingested at least up to the anchor's leaf count.
+          toWorker.send(const ['tip_info']);
+          final tipMsg = await _expectOp(next, 'op_tip').timeout(
+            const Duration(seconds: 30),
+            onTimeout: () => throw StateError(
+                'the wallet stopped responding while syncing; please try the send again'),
+          );
+          final treeSize = tipMsg[1] as int;
+          if (treeSize < maturedLeaves) {
+            throw StateError(
+                'the wallet is still catching up to the network — try again in a moment');
+          }
           final reqJson = jsonEncode({
             'payees': [
               {'to': req.to, 'amount': amount, 'memo': req.memo ?? ''}
             ],
-            'matured_leaves': matured,
-            // Self-anchor: the engine uses its own matured root (no manifest root
-            // to fetch); the node is the final authority. anchor_root_hex omitted.
+            'matured_leaves': maturedLeaves,
+            'anchor_root_hex': anchorRoot,
+            'anchor_block_hex': anchorBlock,
           });
+          // Generating the Halo 2 zero-knowledge proof. Single-threaded on-device
+          // it is seconds, not the old multicore hang — but it is the slowest step,
+          // so surface it rather than leave a blank spinner, and bound it so a future
+          // regression fails legibly instead of looping forever with no error.
+          _progress.emit(const ZkasScanProgress('Proving payment', 0, 1));
           toWorker.send(['build_send', root, reqJson]);
-          final r = await _expectOp(next, 'op_json');
+          final r = await _expectOp(next, 'op_json').timeout(
+            const Duration(minutes: 4),
+            onTimeout: () => throw StateError(
+                'proving the payment timed out on this device; please try again'),
+          );
           final out = jsonDecode(r[1] as String) as Map<String, dynamic>;
           if (out['error'] != null) {
             throw StateError('could not build the payment: ${out['error']}');
           }
-          out['submittedDaa'] = tipDaa;
+          out['submittedDaa'] = liveTip;
           built = out;
         },
+      ).timeout(
+        // Final safety net: the individual steps (scan, catch-up paging, proving)
+        // each have their own bound; this guarantees the whole build can NEVER
+        // spin forever with no feedback — the earlier "eternal load, no error".
+        const Duration(minutes: 8),
+        onTimeout: () => throw StateError(
+            'the send timed out while syncing to the network; please try again'),
       );
       final b = built;
       if (b == null) throw StateError('the send could not be built');
@@ -1703,11 +1953,20 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
             final tip = await _expectOp(next, 'op_tip');
             final tipDaa = tip[2] as int;
             if (tipDaa <= 0) return;
-            // stillInMempool is empty: reclaim is fund-safe regardless (a late-
-            // mining spend is re-removed on the next scan), so we don't need a
-            // per-tx node mempool probe — the generous max-age already clears
-            // anything still live. See _reclaimMaxAgeDaa.
-            toWorker.send(['reclaim_pass', tipDaa, _reclaimMaxAgeDaa, const <String>[]]);
+            // Ask the engine which parked spends are old enough to reclaim, then ask
+            // the NODE (via the relay) whether each is still in a mempool. One that
+            // is isn't lost — it is renewed, not reclaimed. (Reclaim is fund-safe
+            // even without this: a late-mining spend is re-removed on the next scan
+            // and the node rejects any re-use meanwhile — this just avoids briefly
+            // un-parking a live tx.)
+            toWorker.send(['expiring', tipDaa, _reclaimMaxAgeDaa]);
+            final exp = await _expectOp(next, 'op_json');
+            final expiring = (jsonDecode(exp[1] as String) as List).cast<String>();
+            final stillInMempool = <String>[];
+            for (final txid in expiring) {
+              if (await _relayMempoolHas(txid)) stillInMempool.add(txid);
+            }
+            toWorker.send(['reclaim_pass', tipDaa, _reclaimMaxAgeDaa, stillInMempool]);
             final r = await _expectOp(next, 'op_json');
             final list = (jsonDecode(r[1] as String) as List).cast<Map>();
             reclaimedTxids = [for (final e in list) e['txid'] as String];
@@ -1770,6 +2029,22 @@ class ZkasAdapter implements ChainAdapter, TxHistorySource {
     final list = await _loadPendingSends();
     list.removeWhere((e) => txids.contains(e['txid']));
     await _savePendingSends(list);
+  }
+
+  /// Ask the relay whether [txidHex] is still in the node's mempool. Best-effort:
+  /// any failure returns false (reclaim is fund-safe when it treats a tx as not-in-
+  /// mempool — see runReclaimPass). Never throws into the reclaim pass.
+  Future<bool> _relayMempoolHas(String txidHex) async {
+    try {
+      final resp = await _http
+          .get(Uri.parse('$submitRelayBase/api/shielded/mempool-has?txid=$txidHex'))
+          .timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) return false;
+      final j = jsonDecode(resp.body);
+      return j is Map && j['present'] == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Await the next worker message and assert its tag, surfacing worker errors.

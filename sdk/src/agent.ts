@@ -15,6 +15,12 @@ import { ExchangeClient } from "./exchange";
 import { GAS, GAS_PRICE, feeFor } from "./gas";
 import { quote as quoteMath } from "./quote";
 import { toDisplayTxid } from "./hex";
+import {
+  resolveShieldedSend,
+  type PrivacyMode,
+  type ShieldedProver,
+  type ShieldedSendRequest,
+} from "./shielded";
 import type {
   HtlcSigner,
   HtlcLockParams,
@@ -55,6 +61,19 @@ export interface SwapOptions {
   minOut?: bigint;
 }
 
+export interface SendOptions {
+  /** fee for the send, base units (default 1000). */
+  fee?: bigint;
+  /**
+   * `transparent` (default) is the ordinary public send. `shielded` routes the
+   * send through BLOCK's native post-quantum shielded pool so the amount is
+   * hidden on-chain; it requires a recipient shielded address (`zblockpk…`) and
+   * a configured ShieldedProver (see setShieldedProver). A shielded request with
+   * no prover throws — it is never silently downgraded to a public send.
+   */
+  privacy?: PrivacyMode;
+}
+
 export interface SellBlockOptions {
   /** Base (0x…) USDC payout address. Defaults to the injected EVM signer's
    *  address when present. */
@@ -70,6 +89,7 @@ export class BlockleAgent {
   private site: HttpClient;
   private cfg: BlockleConfig;
   private signer: BlockSigner | null = null;
+  private shieldedProver: ShieldedProver | null = null;
   private _exchange: ExchangeClient | null = null;
   private _x402: X402Client | null = null;
   private settlement: SettlementClient;
@@ -195,11 +215,59 @@ export class BlockleAgent {
 
   // ---- transfer -------------------------------------------------------------
 
-  /** Send BLOCK to an address. amount + fee in base units. */
-  async send(to: string, amount: bigint, fee = 1000n): Promise<SubmitResult> {
+  /**
+   * Send BLOCK. amount + fee in base units.
+   *
+   * By default this is a transparent (public) send. Pass
+   * `{ privacy: "shielded" }` to route through BLOCK's native shielded pool —
+   * `to` must then be a shielded address (`zblockpk…`) and a ShieldedProver must
+   * be configured (setShieldedProver), or the call throws. A shielded send is
+   * never silently downgraded to a transparent one.
+   *
+   * `fee` may be passed positionally (back-compat) or inside opts.
+   */
+  async send(
+    to: string,
+    amount: bigint,
+    fee: bigint = 1000n,
+    opts: SendOptions = {},
+  ): Promise<SubmitResult> {
+    const effFee = opts.fee ?? fee;
+    if (opts.privacy === "shielded") {
+      return this.shieldedSend(to, amount, effFee);
+    }
     const utxos = await this.getUtxos();
-    const built = this.requireSigner().buildTransfer(utxos, to, amount, fee);
+    const built = this.requireSigner().buildTransfer(utxos, to, amount, effFee);
     return this.submitBuilt(built);
+  }
+
+  // ---- shielded (private) sends ---------------------------------------------
+
+  /**
+   * Install the backend that builds shielded transactions (holds the note
+   * store + runs the winterfell STARK prover). Note secrets stay inside it, in
+   * the agent's own process — never in a shared service (AGENTS.md key custody).
+   */
+  setShieldedProver(prover: ShieldedProver | null): void {
+    this.shieldedProver = prover;
+  }
+
+  /** Whether a shielded send can be built right now. */
+  canSendShielded(): boolean {
+    return this.shieldedProver != null;
+  }
+
+  /**
+   * Send BLOCK privately through the native shielded pool (hidden amount). The
+   * recipient must be a shielded address (`zblockpk…`). Fails closed if no
+   * ShieldedProver is configured — it will NOT fall back to a public send.
+   */
+  async shieldedSend(to: string, amount: bigint, fee: bigint = 1000n): Promise<SubmitResult> {
+    const req: ShieldedSendRequest = { to, amount, fee };
+    const prover = resolveShieldedSend(this.shieldedProver, req);
+    const built = await prover.buildShieldedSend(req);
+    const { accepted } = await this.submit(built.raw);
+    return { txid: built.txid, raw: built.raw, accepted, fee: built.fee };
   }
 
   // ---- token launch ---------------------------------------------------------

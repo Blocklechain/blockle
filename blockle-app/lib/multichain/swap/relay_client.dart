@@ -1,4 +1,4 @@
-// relay_client.dart — thin client for the non-custodial atomic-swap relay
+// relay_client.dart — thin client for the custodial, relayer-settled swap relay
 // (exchange/server). Speaks the HTTP contract in exchange/server/AGENTS.md:
 // signature auth → order book → the /swaps/:id/step FSM. Built on the app's
 // injectable [HttpSend] seam so tests stub it offline.

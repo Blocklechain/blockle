@@ -15,9 +15,11 @@ import 'stellar.dart';
 import 'tezos.dart';
 import 'ton.dart';
 import 'kaspa.dart';
+import 'xeris.dart';
 import 'tron.dart';
 import 'utxo.dart';
 import 'xrp.dart';
+import 'zcash.dart';
 import 'zkas.dart';
 
 export 'custom_network.dart';
@@ -147,6 +149,10 @@ const Map<String, EndpointCfg> defaultEndpoints = {
   // Esplora/Fulcrum hosts are all dead/bot-walled; the UtxoAdapter's 'haskoin'
   // apiStyle (on the bitcoincash network) speaks this host's shape.
   'bitcoincash': EndpointCfg(esplora: 'https://api.haskoin.com/bch'),
+  // Zcash (transparent) — Blockbook (Trezor) REST base, operator-overridable.
+  // The ZcashAdapter speaks the Blockbook v2 shape (/api/v2/address,
+  // /api/v2/utxo, /api/v2/sendtx). Read-only + broadcast; no secret here.
+  'zcash': EndpointCfg(esplora: 'https://zec1.trezor.io'),
   /*
    * THE BLOCKLE-LISTED SMALL PoW COINS, served from our own nodes.
    *
@@ -438,6 +444,11 @@ class ChainRegistry {
     JsonRpcFn Function(String url)? alchemyBuilder,
     HttpGetFn Function(String base)? getBuilder,
     HttpPostFn Function(String base)? postBuilder,
+    // Per-chain POST builders, keyed by adapter id, that OVERRIDE the generic
+    // [postBuilder] for chains whose provider needs a specific content-type
+    // (the account-model chains: Cardano/Stellar/Tezos — see buildWiredRegistry).
+    // A chain absent here falls back to [postBuilder].
+    Map<String, HttpPostFn Function(String base)>? postBuilders,
   }) {
     final ep = {...defaultEndpoints, ...?endpoints};
     final tk = {...defaultTokens, ...?tokens};
@@ -450,6 +461,7 @@ class ChainRegistry {
             'litecoin',
             'dogecoin',
             'bitcoincash',
+            'zcash',
             'raptoreum',
             'pepecoin',
             'neoxa',
@@ -464,7 +476,8 @@ class ChainRegistry {
             'tezos',
             'cardano',
             'kaspa',
-            'zkas'
+            'zkas',
+            'xeris'
           ]),
       'block', // BLOCK is always enabled
     };
@@ -477,6 +490,14 @@ class ChainRegistry {
         (getBuilder != null && base != null) ? getBuilder(base) : null;
     HttpPostFn? postFor(String? base) =>
         (postBuilder != null && base != null) ? postBuilder(base) : null;
+    // Prefer a chain-specific POST builder (content-type-correct) when one is
+    // registered; otherwise fall back to the generic [postBuilder].
+    HttpPostFn? postForChain(String chain, String? base) {
+      if (base == null) return null;
+      final b = postBuilders?[chain];
+      if (b != null) return b(base);
+      return postFor(base);
+    }
 
     final adapters = <String, ChainAdapter>{};
     // effective chainId -> adapter id, so user-added custom networks can be
@@ -564,6 +585,12 @@ class ChainRegistry {
         esplora: ep['bitcoincash']?.esplora,
         httpGet: getFor(ep['bitcoincash']?.esplora),
         httpPost: postFor(ep['bitcoincash']?.esplora));
+    // Zcash (transparent t-addresses). NOT the UTXO adapter: its own v4/ZIP-243
+    // signing + 2-byte address prefix + Blockbook dialect live in zcash.dart.
+    adapters['zcash'] = ZcashAdapter(
+        esplora: ep['zcash']?.esplora,
+        httpGet: getFor(ep['zcash']?.esplora),
+        httpPost: postFor(ep['zcash']?.esplora));
     // ZKas — shielded (Orchard/Halo2), crypto runs on-device via the native
     // zkas-mobile-ffi lib. Receive is live; scan/send land in later phases.
     adapters['zkas'] = ZkasAdapter(explorerBase: ep['zkas']?.api ?? '');
@@ -573,6 +600,10 @@ class ChainRegistry {
       httpGet: getFor(ep['kaspa']?.api ?? 'https://api.kaspa.org'),
       httpPost: postFor(ep['kaspa']?.api ?? 'https://api.kaspa.org'),
     );
+    // Xeris (XRS) — native coin of the Xeris L1 (non-EVM, Ed25519/base58, Solana
+    // wire format). Reads via the node explorer RPC, submits to the node RPC.
+    adapters['xeris'] =
+        XerisAdapter(host: ep['xeris']?.api ?? 'http://rpc.xerisweb.com');
     // The Blockle-listed small PoW coins. Same adapter, same dialect — the
     // only thing that differs per coin is the base URL and the chain params
     // in utxo.dart.
@@ -630,7 +661,9 @@ class ChainRegistry {
     adapters['stellar'] = StellarAdapter(
       horizon: ep['stellar']?.horizon,
       get: getFor(ep['stellar']?.horizon),
-      post: postFor(ep['stellar']?.horizon),
+      // Horizon POST /transactions requires application/x-www-form-urlencoded —
+      // the generic text/plain poster is rejected, so use the chain-specific one.
+      post: postForChain('stellar', ep['stellar']?.horizon),
     );
     // Tezos (account-model ed25519): own adapter + RPC transport. Uses the
     // injectable HttpGetFn (branch/counter/balance reads) + HttpPostFn (POST
@@ -640,7 +673,9 @@ class ChainRegistry {
     adapters['tezos'] = TezosAdapter(
       rpc: ep['tezos']?.rpcUrl,
       get: getFor(ep['tezos']?.rpcUrl),
-      post: postFor(ep['tezos']?.rpcUrl),
+      // octez POST /injection/operation requires application/json — the generic
+      // text/plain poster is rejected, so use the chain-specific one.
+      post: postForChain('tezos', ep['tezos']?.rpcUrl),
     );
     // Cardano (BIP32-Ed25519 / Icarus): own adapter. Default KEYLESS Koios REST
     // (GET /tip, POST /address_utxos, POST /submittx); Blockfrost is an alt when
@@ -652,7 +687,11 @@ class ChainRegistry {
       blockfrostUrl: ep['cardano']?.blockfrostUrl,
       blockfrostProjectId: ep['cardano']?.blockfrostProjectId,
       get: getFor(ep['cardano']?.koios),
-      post: postFor(ep['cardano']?.koios),
+      // Koios POST reads (/address_utxos) require application/json — text/plain
+      // 404s, which broke getBalance AND buildSend. Use the chain-specific
+      // poster. (Broadcast /submittx needs application/cbor + raw bytes and goes
+      // through the adapter's own package:http path, see CardanoAdapter.broadcast.)
+      post: postForChain('cardano', ep['cardano']?.koios),
     );
     if (block != null) adapters['block'] = BlockAdapter(block);
 

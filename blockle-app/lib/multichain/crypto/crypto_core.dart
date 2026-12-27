@@ -94,6 +94,25 @@ Uint8List blake2b(List<int> msg, {int outLen = 32}) {
   return out;
 }
 
+/// BLAKE2b with a 16-byte PERSONALIZATION field (unkeyed, unsalted). Zcash's
+/// transaction-signature digests (ZIP-243 for Sapling v4) are BLAKE2b-256 keyed
+/// by a personalization string — e.g. "ZcashSigHash" || consensusBranchId for
+/// the overall sighash, and "ZcashPrevoutHash"/"ZcashOutputsHash"/… for the
+/// prevout/sequence/output sub-hashes. `personal` MUST be exactly 16 bytes.
+/// Backed by the same audited PointyCastle Blake2bDigest as [blake2b].
+Uint8List blake2bPersonal(List<int> msg, List<int> personal, {int outLen = 32}) {
+  final p = toBytes(personal);
+  if (p.length != 16) {
+    throw ArgumentError('blake2b personalization must be exactly 16 bytes');
+  }
+  final d = Blake2bDigest(digestSize: outLen, personalization: p);
+  final input = Uint8List.fromList(msg);
+  d.update(input, 0, input.length);
+  final out = Uint8List(outLen);
+  d.doFinal(out, 0);
+  return out;
+}
+
 Uint8List _hmac(pc.Digest digest, int blockSize, List<int> key, List<int> msg) {
   final mac = pc.HMac(digest, blockSize)..init(pc.KeyParameter(toBytes(key)));
   return mac.process(Uint8List.fromList(msg));

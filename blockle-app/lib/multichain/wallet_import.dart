@@ -38,7 +38,8 @@ enum ImportKind { auto, evm, wif, xrp, solana, stellar, tezos, cardano, ed25519R
 /// Chains a given import scheme controls (one key → these addresses).
 const List<String> kSecpImportChains = [
   'ethereum', 'base', 'arbitrum', 'optimism', 'polygon', 'bnb', 'avalanche',
-  'hyperevm', 'bitcoin', 'litecoin', 'dogecoin', 'bitcoincash', 'tron', 'xrp',
+  'hyperevm', 'bitcoin', 'litecoin', 'dogecoin', 'bitcoincash', 'zcash', 'tron',
+  'xrp',
 ];
 const List<String> kEd25519ImportChains = ['solana', 'ton', 'stellar', 'tezos'];
 const List<String> kCardanoImportChains = ['cardano'];

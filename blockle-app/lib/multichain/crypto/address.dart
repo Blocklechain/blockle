@@ -293,6 +293,19 @@ String p2pkh(List<int> pubKeyBytes, int versionByte) {
   ]));
 }
 
+/// P2PKH base58check with a MULTI-byte version prefix. Zcash transparent
+/// addresses use a TWO-byte prefix (mainnet t1 = 0x1C 0xB8, t3 P2SH =
+/// 0x1C 0xBD), unlike the single-byte prefixes above — so the version cannot be
+/// passed as one int. `pubKeyBytes` MUST be compressed secp256k1 (33 bytes).
+String p2pkhVersioned(List<int> pubKeyBytes, List<int> versionBytes) {
+  final pub = c.toBytes(pubKeyBytes);
+  final h160 = c.hash160(pub);
+  return c.base58checkEncode(c.concatBytes([
+    c.toBytes(versionBytes),
+    h160,
+  ]));
+}
+
 // ---- WIF -------------------------------------------------------------------
 String toWIF(List<int> privBytes,
     {int versionByte = 0x80, bool compressed = true}) {

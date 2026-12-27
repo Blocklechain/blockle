@@ -12,7 +12,26 @@
 //   await agent.send("block1…", 100_000_000n);           // 1 BLOCK
 
 export { BlockleAgent } from "./agent";
-export type { LaunchTokenParams, SwapOptions, SellBlockOptions } from "./agent";
+export type { LaunchTokenParams, SwapOptions, SellBlockOptions, SendOptions } from "./agent";
+
+export {
+  ZADDR_PREFIX,
+  KEM_EK_LEN,
+  KEM_CT_LEN,
+  KEM_DK_LEN,
+  MEMO_LEN,
+  parseShieldedAddress,
+  isShieldedAddress,
+  resolveShieldedSend,
+  ShieldedProverUnavailableError,
+} from "./shielded";
+export type {
+  PrivacyMode,
+  ShieldedAddress,
+  ShieldedSendRequest,
+  ShieldedBuiltTx,
+  ShieldedProver,
+} from "./shielded";
 
 export { BlockSigner } from "./signer";
 export type { Keys, BuiltTx } from "./signer";

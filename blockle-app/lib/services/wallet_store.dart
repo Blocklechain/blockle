@@ -187,12 +187,30 @@ class WalletStore {
           String message, String publicKeyHex, String signatureHex) =>
       _engine.verify(publicKeyHex, message, signatureHex);
 
+  /// The BLOCK address a public key derives to. Pure (no secret touched) — used
+  /// by the signature verifier to BIND a public key to the address it claims,
+  /// so a valid signature over a different key cannot be passed off as proof of
+  /// ownership of someone else's address.
+  Future<String> addressFromPubkey(String publicKeyHex) =>
+      _engine.addressFromPubkey(publicKeyHex);
+
   Future<Map<String, dynamic>> buildTransfer(
       String utxosJson, String toAddress, String amountBase, String feeBase) {
     if (!isUnlocked) throw Exception('locked');
     _touch();
     return _engine.buildTransfer(
         _session.secret!, _session.pub!, utxosJson, toAddress, amountBase, feeBase);
+  }
+
+  /// Build + sign a SHIELD tx: transparent UTXOs -> one shielded note output
+  /// (commitment from the shielded engine). Runs the WASM signer against the
+  /// in-session ML-DSA secret; returns {raw, txid, change}.
+  Future<Map<String, dynamic>> buildShieldTransfer(String utxosJson,
+      String commitmentHex, String valueBase, String feeBase) {
+    if (!isUnlocked) throw Exception('locked');
+    _touch();
+    return _engine.buildShieldTransfer(
+        _session.secret!, _session.pub!, utxosJson, commitmentHex, valueBase, feeBase);
   }
 
   Future<Map<String, dynamic>> buildDeploy(

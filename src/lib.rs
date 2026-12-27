@@ -13,6 +13,7 @@ pub mod explorer;
 pub mod genadapter;
 pub mod http;
 pub mod ledger;
+pub mod marketplace;
 pub mod miner;
 pub mod probe;
 pub mod rpc;

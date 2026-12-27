@@ -84,6 +84,13 @@ class AppState extends ChangeNotifier {
   /// Index of the in-app Browser tab in HomeScreen's navigation.
   static const browserTabIndex = 3;
 
+  /// Index of the Blockle Pay tab — the Marketplace routes its "Pay" affordance
+  /// here rather than building a second payment path.
+  static const payTabIndex = 10;
+
+  /// Index of the Marketplace tab (the raised center bottom-bar button).
+  static const marketTabIndex = 11;
+
   // The Exchange deep-link state lived here (exchangeTabIndex == 9, plus
   // pendingExchangeSection/Market and openExchange). It went when the custodial
   // exchange was removed and `_pages` shrank to 9 entries: nothing called

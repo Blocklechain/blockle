@@ -41,6 +41,7 @@ import 'chains/ton_cell.dart' as tcell;
 import 'chains/tron.dart' as tron;
 import 'chains/utxo.dart' as utxo;
 import 'chains/xrpl_codec.dart' as xrp;
+import 'chains/zcash.dart' as zcash;
 import 'crypto/address.dart' as addr;
 import 'crypto/bip32_ed25519.dart' as b32;
 import 'crypto/crypto_core.dart' as c;
@@ -160,6 +161,24 @@ ChainKey utxoKey(String chainId, dynamic seed, [int index = 0]) {
     index: index,
     path: path,
     address: _utxoAddress(net, node),
+    wif: addr.toWIF(node.privateKey!, versionByte: net.wif, compressed: true),
+    wifVersion: net.wif,
+    publicKey: c.bytesToHex(node.publicKey),
+  );
+}
+
+/// Transparent Zcash (t1 P2PKH) key. NOT a utxo.dart network: Zcash uses a
+/// two-byte base58check version prefix, so it has its own address encoder. The
+/// WIF (version 0x80, compressed) imports into zcashd/zecwallet unchanged.
+ChainKey zcashKey(dynamic seed, [int index = 0]) {
+  const net = zcash.zcashMainnet;
+  final path = '${net.path}/$index';
+  final node = hd.derivePath(_toSeed(seed), path);
+  return ChainKey(
+    chain: 'zcash',
+    index: index,
+    path: path,
+    address: addr.p2pkhVersioned(node.publicKey, net.p2pkhPrefix),
     wif: addr.toWIF(node.privateKey!, versionByte: net.wif, compressed: true),
     wifVersion: net.wif,
     publicKey: c.bytesToHex(node.publicKey),
@@ -366,6 +385,7 @@ Map<String, ChainKey> privateKeys(dynamic seed, [int index = 0]) {
     'litecoin': utxoKey('litecoin', s, index),
     'dogecoin': utxoKey('dogecoin', s, index),
     'bitcoincash': utxoKey('bitcoincash', s, index),
+    'zcash': zcashKey(s, index),
     'evm': evmKey(s, index),
     'solana': solanaKey(s, index),
     'tron': tronKey(s, index),

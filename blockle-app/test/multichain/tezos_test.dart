@@ -180,6 +180,13 @@ void main() {
       expect(built.extra?['counter'], '1');
       expect(built.extra?['forgedHex'], texp['forgedHex']);
     });
+    test('default RPC points at the live tzkt node, not the defunct host', () {
+      // Guards against regressing to mainnet.api.tez.ie, which is dead. A
+      // TezosAdapter constructed outside the registry must still reach a live
+      // node for branch/counter/balance reads.
+      expect(tezos.tezosDefaultRpc, 'https://rpc.tzkt.io/mainnet');
+      expect(tezos.tezosDefaultRpc.contains('tez.ie'), isFalse);
+    });
     test('getBalance parses mutez -> 6dp display', () async {
       Future<String> get(String apiPath) async => jsonEncode('12300000');
       final a = tezos.TezosAdapter(get: get);

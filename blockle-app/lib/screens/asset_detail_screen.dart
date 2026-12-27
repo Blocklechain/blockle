@@ -50,6 +50,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../multichain/chains/chain_adapter.dart'
     show AssetRef, Balance, formatUnits;
+import '../multichain/asset_links.dart';
 import '../multichain/denomination.dart' show isBlockDenominated;
 import '../multichain/portfolio.dart' as pf;
 import '../multichain/prices.dart' show PriceService, priceKey;
@@ -183,8 +184,7 @@ class AssetDetailScreen extends StatefulWidget {
 class _AssetDetailScreenState extends State<AssetDetailScreen> {
   // ---- identity ------------------------------------------------------------
   AssetRef get _asset => widget.asset;
-  String get _symbol =>
-      _asset.symbol.isEmpty ? _chainTicker : _asset.symbol;
+  String get _symbol => _asset.symbol.isEmpty ? _chainTicker : _asset.symbol;
   bool get _isToken =>
       _asset.kind != 'native' && (_asset.address ?? '').isNotEmpty;
 
@@ -563,8 +563,18 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
   }
 
   static const List<String> _months = [
-    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
   ];
 
   /// "4 Mar" for daily ranges, "4 Mar, 14:20" otherwise. Local time, no intl
@@ -786,6 +796,8 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
         _activitySection(),
         BkSpace.gapXl,
         _detailsSection(),
+        BkSpace.gapXl,
+        _linksSection(),
       ],
     );
   }
@@ -1013,9 +1025,7 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
   Widget _changeBadge(PriceSeries s) {
     final pct = s.changePct;
     final up = s.direction;
-    final tone = up > 0
-        ? BkTone.good
-        : (up < 0 ? BkTone.bad : BkTone.neutral);
+    final tone = up > 0 ? BkTone.good : (up < 0 ? BkTone.bad : BkTone.neutral);
     final label = up == 0
         ? 'Unchanged'
         : '${up > 0 ? 'Up' : 'Down'}'
@@ -1025,7 +1035,9 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
       tone: tone,
       icon: up > 0
           ? Icons.trending_up_rounded
-          : (up < 0 ? Icons.trending_down_rounded : Icons.trending_flat_rounded),
+          : (up < 0
+              ? Icons.trending_down_rounded
+              : Icons.trending_flat_rounded),
     );
   }
 
@@ -1113,8 +1125,7 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
         const BkNotice(
           tone: BkTone.info,
           icon: Icons.info_outline_rounded,
-          message:
-              'Blockle-chain assets are shown in BLOCK only. There is no '
+          message: 'Blockle-chain assets are shown in BLOCK only. There is no '
               'BLOCK/US-dollar price feed, so this wallet never estimates a '
               'dollar value for them — what you see is what the chain says.',
         ),
@@ -1126,6 +1137,8 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
         _activitySection(),
         BkSpace.gapXl,
         _detailsSection(),
+        BkSpace.gapXl,
+        _linksSection(),
       ],
     );
   }
@@ -1217,7 +1230,8 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
       if (spendable != null && !_isToken)
         BkKeyValue(
           label: 'Spendable now',
-          hint: 'Mining rewards and very new coins mature before they can move.',
+          hint:
+              'Mining rewards and very new coins mature before they can move.',
           text: '${assetAmountText(spendable, dec)} $_symbol',
         ),
       if (!_isToken && acct?['received'] != null)
@@ -1246,7 +1260,8 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
         BkKeyValue(
           label: 'Token supply',
           hint: 'Every unit of this token that exists.',
-          text: '${assetAmountText('${_blockToken!['totalSupply']}', dec)} $_symbol',
+          text:
+              '${assetAmountText('${_blockToken!['totalSupply']}', dec)} $_symbol',
         ),
     ];
 
@@ -1380,7 +1395,9 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
           final addr = _address ?? '';
           final url = addr.isEmpty
               ? ''
-              : ctx.read<WalletController>().explorerAddressUrl(_asset.chain, addr);
+              : ctx
+                  .read<WalletController>()
+                  .explorerAddressUrl(_asset.chain, addr);
           if (url.isEmpty) return const SizedBox.shrink();
           return Padding(
             padding: const EdgeInsets.only(top: BkSpace.md),
@@ -1417,7 +1434,8 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
         : assetAmountText(row.amountBase, row.decimals);
     final sub = <String>[
       if (row.tsMs != null) _dateTimeLabel(row.tsMs),
-      if (row.confirmations != null) '${_group('${row.confirmations}')} confirmations',
+      if (row.confirmations != null)
+        '${_group('${row.confirmations}')} confirmations',
       if (row.confirmations == null && (row.status ?? '').isNotEmpty)
         row.status!,
     ].join(' · ');
@@ -1545,6 +1563,91 @@ class _AssetDetailScreenState extends State<AssetDetailScreen> {
       if (mc.chainTicker(c).toUpperCase() == mine) out.add(mc.chainLabel(c));
     }
     return out;
+  }
+
+  /// Websites & references for this asset — the same for every chain the wallet
+  /// supports. Four kinds of link, each shown only when it resolves to a real
+  /// http(s) URL (validated by [isSafeHttpUrl], never launched otherwise):
+  ///   • the user's own ADDRESS on the chain's explorer (full authoritative
+  ///     history — omitted where there is no address explorer, e.g. shielded
+  ///     ZKas, whose adapter returns ''),
+  ///   • the coin / network's OFFICIAL website,
+  ///   • the block explorer's HOME page,
+  ///   • the asset's CoinGecko page — priced coins only, never for a
+  ///     BLOCK-denominated asset (there is no BLOCK/USD oracle).
+  /// A custom EVM network has no [kChainLinks] entry; it still gets its address
+  /// explorer link, so the section is useful there too.
+  Widget _linksSection() {
+    final wc = context.read<WalletController>();
+    final addr = _address ?? '';
+    final links = chainLinksFor(_asset.chain);
+
+    final addrExplorer =
+        addr.isEmpty ? '' : wc.explorerAddressUrl(_asset.chain, addr);
+
+    final tiles = <Widget>[
+      if (isSafeHttpUrl(addrExplorer))
+        _linkTile(
+          icon: Icons.account_balance_wallet_outlined,
+          title: 'Your address on the explorer',
+          url: addrExplorer,
+        ),
+      if (links != null && isSafeHttpUrl(links.officialSite))
+        _linkTile(
+          icon: Icons.public_rounded,
+          title: 'Official website',
+          url: links.officialSite,
+        ),
+      if (links != null && isSafeHttpUrl(links.explorerHome))
+        _linkTile(
+          icon: Icons.travel_explore_rounded,
+          title: 'Block explorer',
+          url: links.explorerHome,
+        ),
+      if (!_blockDenom &&
+          links?.coingecko != null &&
+          isSafeHttpUrl(links!.coingecko))
+        _linkTile(
+          icon: Icons.show_chart_rounded,
+          title: 'Price on CoinGecko',
+          url: links.coingecko!,
+        ),
+    ];
+
+    if (tiles.isEmpty) return const SizedBox.shrink();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const BkSectionHeader(
+          title: 'Links',
+          subtitle: 'Websites and explorers for this asset — opens outside the '
+              'wallet.',
+          padding: EdgeInsets.zero,
+        ),
+        BkSpace.gapMd,
+        BkTileGroup(children: tiles),
+      ],
+    );
+  }
+
+  /// One external-link row: a leading glyph, the human title, the bare host as
+  /// a subtitle (so the destination is visible before tapping) and an
+  /// open-in-new affordance. Opens via the app's shared external-URL launcher.
+  Widget _linkTile({
+    required IconData icon,
+    required String title,
+    required String url,
+  }) {
+    final host = Uri.tryParse(url)?.host ?? '';
+    return BkTile(
+      icon: icon,
+      title: title,
+      subtitle: host.isEmpty ? url : host,
+      trailing: const Icon(Icons.open_in_new_rounded,
+          size: 18, color: Bk.textTertiary),
+      onTap: () => openExternal(url),
+    );
   }
 
   String _tokenKindLabel() => switch (_asset.kind) {
