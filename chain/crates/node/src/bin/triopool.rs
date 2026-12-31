@@ -34,8 +34,18 @@
 //!
 //! A miner that names `kaspa:` without `zkas:` gets KAS + BLOCK. A miner that
 //! names only `zkas:` mines ZKas natively as the parent, plus BLOCK, exactly as
-//! before. If the ZKas node is unreachable the merged job is still built
-//! without its ZKas half — KAS and BLOCK keep earning, and it is logged.
+//! before.
+//!
+//! A JOB IS COMPLETE OR IT IS NOT HANDED OUT. If a node behind one of the
+//! chains a miner named is unreachable, the pool does not quietly issue work
+//! with that chain missing: no job is built, work that has gone stale is
+//! withdrawn, and the miner is disconnected so its failover pool takes over.
+//! An operator who would rather keep the remaining chains earning opts in with
+//! `--allow-partial`, and every degraded job is then logged.
+//!
+//! A CHAIN A MINER DID NOT NAME IS NOT MINED FOR ANYONE ELSE. A solo miner who
+//! leaves `block:` out gets a job with no BLOCK commitment at all. The reward
+//! is never redirected to the operator's wallet.
 //!
 //! ──────────────────────────────────────────────────────────────────────────────
 //! THE USERNAME IS THE CONFIGURATION
@@ -46,6 +56,25 @@
 //! required — which is what makes this safe in a field plenty of ASIC firmware
 //! mangles. `+` between segments and a trailing `.worker` are both accepted and
 //! ignored. Supply only the chains you want paid.
+//!
+//! Three addresses are ~200 characters and some firmware stops at 127 (the
+//! IceRiver KS0 Ultra does). Two ways around it, both optional:
+//!
+//!   * THE PASSWORD FIELD is scanned for the same tags, so the addresses can
+//!     be spread across both fields.
+//!   * AN ALIAS: a short name that stands for a whole username. The operator
+//!     defines them (`--alias`, `--alias-file`), or a miner registers its own
+//!     over the info port (`/alias?u=<username>`) and is handed a 16-character
+//!     name derived from the addresses themselves — so a name can only ever
+//!     resolve to the addresses it was computed from.
+//!
+//! ──────────────────────────────────────────────────────────────────────────────
+//! TWO JOB FORMATS
+//! ──────────────────────────────────────────────────────────────────────────────
+//! kHeavyHash stratum has two `mining.notify` payloads in the wild: four u64
+//! words plus a timestamp, and one 80-character hex string (IceRiver ASICs,
+//! BzMiner). The miner announces itself in `mining.subscribe`, and the format
+//! follows from that; `fmt=hex` or `fmt=words` in the password overrides it.
 //!
 //! ──────────────────────────────────────────────────────────────────────────────
 //! THREE THRESHOLDS, ONE HASH
@@ -110,6 +139,13 @@ struct Config {
     /// The ZKas genesis hash a `ZKM1` commitment binds to. Mainnet unless a
     /// test network is being mined.
     zkas_genesis: [u8; 32],
+    /// Hand out a job that is missing a chain whose node is down, instead of
+    /// refusing to build it. Off unless the operator asks.
+    allow_partial: bool,
+    /// Operator-defined aliases, lower-cased name -> full username.
+    aliases: HashMap<String, String>,
+    /// Where aliases are read from, and where registered ones are appended.
+    alias_file: Option<String>,
 }
 
 /// The lane that can carry the other two: a Kaspa parent.
@@ -137,8 +173,9 @@ REQUIRED
   --parent <prefix>=<ws>,<payout>   repeatable, once per parent chain
        e.g. --parent kaspa=127.0.0.1:18110,kaspa:qq…
             --parent zkas=127.0.0.1:18210,zkas:qq…
-  --block-payout <block1…>          BLOCK payout (pool mode, and the solo
-                                    fallback when a miner omits block:)
+  --block-payout <block1…>          BLOCK payout in pool mode, and where
+                                    --block-fee is sent. NEVER a fallback: a
+                                    solo miner who omits block: mines no BLOCK
 
 OPTIONS
   --block-http <host:port>  BLOCK node --aux-http       [127.0.0.1:8445]
@@ -155,6 +192,12 @@ OPTIONS
   --probe                   check every parent, report, exit
   --zkas-genesis <hex>      ZKas genesis the ZKM1 commitment binds to
                             [ZKas mainnet]
+  --allow-partial           when a chain's node is down, keep handing out
+                            jobs without that chain. Default: no incomplete
+                            jobs — the miner is refused/disconnected instead
+  --alias <name>=<username> a short name for a full username; repeatable
+  --alias-file <path>       aliases, one `name username` per line; names
+                            registered over the info port are appended here
 
 STRATUM USERNAME
   kaspa:<kaspa address>block:<block address>zkas:<zkas address>
@@ -162,7 +205,16 @@ STRATUM USERNAME
   Prefix-tagged, so order does not matter and no separator is needed. `+`
   between segments and a trailing `.worker` are accepted and ignored. Supply
   only the chains you want paid. Name all three and every hash counts for all
-  three at once: Kaspa is the parent, ZKAS and BLOCK ride in its coinbase."
+  three at once: Kaspa is the parent, ZKAS and BLOCK ride in its coinbase.
+
+SHORT USERNAMES (firmware with a username length limit)
+  * put some of the addresses in the PASSWORD field, same tags; or
+  * use an alias:  <alias>.<worker>
+    register one with   curl 'http://<info>/alias?u=<full username>'
+
+PASSWORD OPTIONS (comma separated, all optional)
+  fmt=hex | fmt=words       force the mining.notify job format
+                            [by miner: IceRiver/BzMiner hex, others words]"
     );
     std::process::exit(2);
 }
@@ -180,6 +232,9 @@ fn parse_args() -> Config {
         solo: false,
         probe: false,
         zkas_genesis: blockle_pow::zkas::ZKAS_MAINNET_GENESIS,
+        allow_partial: false,
+        aliases: HashMap::new(),
+        alias_file: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A flag's value is fetched explicitly rather than through a closure: a
@@ -250,6 +305,25 @@ fn parse_args() -> Config {
                         usage()
                     })
             }
+            "--alias" => {
+                let spec = value(i);
+                match parse_alias_line(&spec) {
+                    Some((name, user)) => {
+                        c.aliases.insert(name, user);
+                    }
+                    None => {
+                        eprintln!(
+                            "--alias wants <name>=<username>, the name 1-32 of a-z 0-9 _ -, got {spec:?}"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--alias-file" => c.alias_file = Some(value(i)),
+            "--allow-partial" => {
+                c.allow_partial = true;
+                took_value = false;
+            }
             "--solo" => {
                 c.solo = true;
                 took_value = false;
@@ -312,9 +386,9 @@ fn parse_fee_percent(s: &str) -> Result<u32, String> {
 /// What `createauxblock` is asked to pay for this job's BLOCK reward.
 ///
 /// A plain address unless a fee is configured AND the miner named an address of
-/// its own. In pool mode, or for a solo miner who left `block:` out, the reward
-/// already goes to `--block-payout`, and a split of an address with itself is
-/// not a split.
+/// its own. In pool mode the reward already goes to `--block-payout`, and a
+/// split of an address with itself is not a split. (A solo miner who left
+/// `block:` out never reaches this: their job carries no BLOCK work at all.)
 ///
 /// The miner is listed FIRST and the operator LAST: the node gives integer
 /// rounding dust to the last recipient, so the operator's cut is the remainder
@@ -438,6 +512,236 @@ fn looks_like_address(addr: &str, prefix: &str) -> bool {
         && body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
+// ── short usernames: aliases and the password field ──────────────────────────
+
+/// The most aliases one pool will hold. Registration is open to anyone who can
+/// reach the info port, so it needs a ceiling; this one is ~15 MB of text.
+const ALIAS_CAP: usize = 50_000;
+
+/// Is this usable as an alias name?
+///
+/// Short, lower-case, and free of every address tag: a name containing
+/// `block1` or `kaspa:` would be read as an address by `parse_payouts` before
+/// it was ever looked up.
+fn alias_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && !TAGS.iter().any(|(tag, _)| name.contains(tag))
+}
+
+/// One alias definition: `name=username` or `name username`.
+fn parse_alias_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (name, user) = line.split_once(|c: char| c == '=' || c.is_whitespace())?;
+    let (name, user) = (name.trim().to_lowercase(), user.trim());
+    if !alias_name_ok(&name) || user.is_empty() {
+        return None;
+    }
+    Some((name, user.to_string()))
+}
+
+fn load_alias_file(path: &str) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().filter_map(parse_alias_line).collect())
+        .unwrap_or_default()
+}
+
+/// The username these payouts spell, in one fixed order.
+///
+/// This is what an alias stores and what its name is derived from, so the same
+/// three addresses always give the same alias however the miner typed them.
+fn canonical_username(p: &Payouts) -> String {
+    let mut out = String::new();
+    for prefix in [KASPA, ZKAS] {
+        if let Some(a) = p.parents.get(prefix) {
+            out.push_str(a);
+        }
+    }
+    if let Some(b) = &p.block {
+        out.push_str("block:");
+        out.push_str(&b.to_lowercase());
+    }
+    out
+}
+
+/// The alias a set of payouts registers under: `trio` + 12 hex characters of a
+/// hash of the addresses.
+///
+/// DERIVED, NOT CHOSEN, and that is the security property. Registration is
+/// open, so a chosen name could be squatted or pointed somewhere else; a
+/// derived one can only ever stand for the addresses it was computed from.
+/// Hex contains none of the letters an address tag needs, so the name can
+/// never be mistaken for an address.
+fn alias_code(p: &Payouts) -> String {
+    let h = blockle_core::hash::blake2b_256(canonical_username(p).as_bytes());
+    format!("trio{}", hex::encode(&h[..6]))
+}
+
+/// What the password field asked for, beyond addresses.
+#[derive(Default, Debug, Clone, PartialEq)]
+struct LoginOpts {
+    format: Option<JobFormat>,
+}
+
+/// Turn the two `mining.authorize` fields into payouts.
+///
+///   1. The username is scanned for address tags, as it always was.
+///   2. A username naming NO address is looked up as an alias.
+///   3. The password is scanned for the same tags, and fills in any chain the
+///      username left out. It never overrides the username: two different
+///      addresses for one chain is a typo to be refused, not resolved.
+///
+/// `lookup` is a parameter so all of this is testable without a pool.
+fn resolve_login(
+    user: &str,
+    pass: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Payouts, LoginOpts), String> {
+    let mut p = parse_payouts(user);
+    if p.parents.is_empty() && p.block.is_none() {
+        let name = user.split('.').next().unwrap_or("").trim().to_lowercase();
+        if alias_name_ok(&name) {
+            if let Some(full) = lookup(&name) {
+                let worker = p.worker.take();
+                p = parse_payouts(&full);
+                if worker.is_some() {
+                    p.worker = worker;
+                }
+            }
+        }
+    }
+
+    let mut opts = LoginOpts::default();
+    let mut rest = String::new();
+    for token in pass.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let lower = token.to_lowercase();
+        if let Some(v) = lower.strip_prefix("fmt=") {
+            opts.format = Some(match v {
+                "hex" | "iceriver" | "big" => JobFormat::Hex,
+                "words" | "int" | "legacy" => JobFormat::Words,
+                _ => return Err(format!("password option fmt={v:?} is not hex or words")),
+            });
+        } else {
+            rest.push_str(token);
+        }
+    }
+    let q = parse_payouts(&rest.replace('.', ""));
+    for (prefix, addr) in q.parents {
+        match p.parents.get(&prefix) {
+            Some(have) if *have != addr => {
+                return Err(format!(
+                    "username and password name two different {prefix}: addresses"
+                ))
+            }
+            Some(_) => {}
+            None => {
+                p.parents.insert(prefix, addr);
+            }
+        }
+    }
+    match (&p.block, q.block) {
+        (Some(have), Some(b)) if !have.eq_ignore_ascii_case(&b) => {
+            return Err("username and password name two different block: addresses".into())
+        }
+        (None, Some(b)) => p.block = Some(b),
+        _ => {}
+    }
+    Ok((p, opts))
+}
+
+// ── miner dialects ───────────────────────────────────────────────────────────
+
+/// How `mining.notify` carries the work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JobFormat {
+    /// `[job_id, [u64; 4], timestamp]` — the original kaspa-stratum layout.
+    Words,
+    /// `[job_id, <80 hex chars>]` — IceRiver ASICs and BzMiner.
+    Hex,
+}
+
+/// The format a miner wants, from the name it gave in `mining.subscribe`.
+///
+/// The same rule every public Kaspa stratum bridge uses, because the firmware
+/// was written against those bridges: IceRiver and BzMiner take the hex string,
+/// everything else takes the words.
+fn format_for_app(app: &str) -> JobFormat {
+    let a = app.to_lowercase();
+    if a.contains("iceriver") || a.contains("icemining") || a.contains("icm") || a.contains("bzminer")
+    {
+        JobFormat::Hex
+    } else {
+        JobFormat::Words
+    }
+}
+
+/// Bitmain firmware takes its extranonce in the subscribe REPLY and rejects a
+/// pool that assigns one any other way.
+fn is_bitmain(app: &str) -> bool {
+    let a = app.to_lowercase();
+    a.contains("godminer") || a.contains("bitmain") || a.contains("antminer")
+}
+
+/// The 80-character job string: `pre_pow_hash` as plain hex, then the
+/// timestamp as 8 little-endian bytes.
+fn job_hex(header: &KaspaHeader, timestamp: u64) -> String {
+    let mut s = hex::encode(header.pre_pow_hash());
+    s.push_str(&hex::encode(timestamp.to_le_bytes()));
+    s
+}
+
+/// The 64-bit nonce a submission means.
+///
+/// A miner that honours the extranonce sends only ITS part — the low bytes —
+/// and expects the pool to put the assigned prefix back. One that ignores it
+/// sends all 16 hex characters. Length tells them apart: anything short enough
+/// to fit beside the prefix is a suffix.
+fn full_nonce(raw: &str, extranonce: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if s.is_empty() || s.len() > 16 {
+        return Err(format!("unparseable nonce {raw:?}"));
+    }
+    let joined = if !extranonce.is_empty() && s.len() + extranonce.len() <= 16 {
+        format!("{extranonce}{s:0>width$}", width = 16 - extranonce.len())
+    } else {
+        s.to_string()
+    };
+    u64::from_str_radix(&joined, 16).map_err(|_| format!("unparseable nonce {raw:?}"))
+}
+
+/// Decode `%XX` in a query-string value. `+` is left alone: it is a legal
+/// separator inside a username, and the parser ignores it either way.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let pair = (b[i] == b'%')
+            .then(|| b.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match pair {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 // ── RPC ──────────────────────────────────────────────────────────────────────
 
 /// One JSON wRPC round trip to a Kaspa-family node.
@@ -487,7 +791,10 @@ fn block_rpc(cfg: &Config, method: &str, params: Value) -> Result<Value, String>
 struct JobKey {
     lane: String,
     parent_addr: String,
-    block_addr: String,
+    /// Where this job's BLOCK reward goes. `None` means the job carries NO
+    /// BLOCK work: a solo miner who named no `block:` address is not mined
+    /// for on anyone else's behalf.
+    block_addr: Option<String>,
     /// Set only on a `kaspa` lane: the ZKas address to merge-mine to. The
     /// payout is baked into the ZKas template, so it is part of the key for
     /// the same reason `parent_addr` is.
@@ -506,11 +813,10 @@ struct Job {
     template: Value,
     header: KaspaHeader,
     coinbase: KaspaCoinbase,
-    block_hash_hex: String,
-    /// The height `createauxblock` minted this work for, so an accepted BLOCK
-    /// can be reported with a height instead of just a hash.
-    block_height: u64,
-    block_bits: u32,
+    /// The BLOCK aux work this job commits to. `None` when the miner named no
+    /// `block:` address, or — under `--allow-partial` only — when the BLOCK
+    /// node could not supply any.
+    block: Option<BlockHalf>,
     parent_bits: u32,
     share_target: U256,
     /// The timestamp handed to the miner. Validation uses this value, not the
@@ -523,6 +829,16 @@ struct Job {
     /// endpoint. `None` on a native lane, when the miner named no `zkas:`
     /// address, or when the ZKas node could not supply a template.
     zkas: Option<(trio::ZkasChild, String)>,
+}
+
+/// The BLOCK aux work one job commits to.
+struct BlockHalf {
+    /// The hash as `createauxblock` returned it: `submitauxblock`'s lookup key.
+    hash_hex: String,
+    /// The height the work was minted for, so an accepted BLOCK can be
+    /// reported with a height instead of just a hash.
+    height: u64,
+    bits: u32,
 }
 
 /// One accepted block, kept so the public page can show real finds rather than
@@ -596,8 +912,24 @@ struct Shared {
     /// How many clients need each key. A key nobody is mining stops being
     /// refreshed, so a disconnected miner costs nothing.
     wanted: HashMap<JobKey, usize>,
+    /// Keys whose refresh is currently failing: since when, and why.
+    failing: HashMap<JobKey, (Instant, String)>,
+    /// Keys whose work has been WITHDRAWN because it could not be refreshed
+    /// for `stale_after`. Every client on such a key is disconnected.
+    down: HashMap<JobKey, String>,
     stats: Stats,
     clients: u64,
+}
+
+/// How long a key may go without a fresh job before its work is withdrawn.
+///
+/// A miner left on the last good job after a node dies is hashing a template
+/// that gets staler by the second, for blocks that will be orphaned or refused
+/// — while reporting a perfectly healthy hashrate. Three missed refreshes is
+/// past any blip; after that the honest thing is to let go of the miner so its
+/// failover pool takes it.
+fn stale_after(poll: Duration) -> Duration {
+    (poll * 3).max(Duration::from_secs(15))
 }
 
 impl Shared {
@@ -617,11 +949,11 @@ static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Derived rather than configured, because the one thing it must never be is
 /// harder than a real target — that silently discards found blocks. Shifting
 /// from the easier of the two makes that impossible by construction.
-fn share_target(parent: U256, block: U256, zkas: Option<U256>, shift: u32) -> U256 {
-    let mut easier = if parent > block { parent } else { block };
-    if let Some(z) = zkas {
-        if z > easier {
-            easier = z;
+fn share_target(parent: U256, block: Option<U256>, zkas: Option<U256>, shift: u32) -> U256 {
+    let mut easier = parent;
+    for other in [block, zkas].into_iter().flatten() {
+        if other > easier {
+            easier = other;
         }
     }
     // Saturate instead of letting `<<` drop the high bits: a shift too large
@@ -638,14 +970,12 @@ fn share_target(parent: U256, block: U256, zkas: Option<U256>, shift: u32) -> U2
 /// Ask BLOCK for aux work, ask the parent for a template committing to it, and
 /// validate the result the way consensus will.
 fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
-    let parent = cfg
-        .parent(&key.lane)
-        .ok_or_else(|| format!("no --parent configured for {}", key.lane))?;
+    build_job_inner(cfg, key)
+}
 
-    // Algo "kaspa", NOT "kheavyhash": the latter is a different, synthetic
-    // 80-byte-parent lane whose work no Kaspa header can ever satisfy.
-    let payouts = block_payouts(cfg, &key.block_addr);
-    let aux = block_rpc(cfg, "createauxblock", json!([payouts, "kaspa"]))?;
+/// Read `createauxblock`'s reply into the work a job commits to, and the hash
+/// to commit.
+fn block_half(aux: &Value, payouts: &Value) -> Result<(BlockHalf, [u8; 32]), String> {
     // A SPLIT MUST BE CONFIRMED, NOT ASSUMED. A BLOCK node from before split
     // payouts reads only a string in that position; handed an array it falls
     // back to ITS OWN wallet and returns perfectly good-looking work. Mining
@@ -654,42 +984,82 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
     // Compared without regard to case: the node echoes addresses in canonical
     // form, and a miner may have typed theirs in capitals.
     let same = |a: &Value, b: &Value| a.to_string().eq_ignore_ascii_case(&b.to_string());
-    if payouts.is_array() && !aux.get("payouts").is_some_and(|got| same(got, &payouts)) {
+    if payouts.is_array() && !aux.get("payouts").is_some_and(|got| same(got, payouts)) {
         return Err(format!(
             "createauxblock did not confirm the --block-fee split (asked {payouts}, node said {}) \
              — the BLOCK node is too old for split payouts; upgrade it or drop --block-fee",
             aux.get("payouts").cloned().unwrap_or(Value::Null)
         ));
     }
-    let block_hash_hex = aux
+    let hash_hex = aux
         .get("hash")
         .and_then(|v| v.as_str())
         .ok_or("createauxblock: no hash")?
         .to_string();
     // Absent rather than fatal: a height is for display, and refusing to build
     // work because a cosmetic field moved would stop the pool mining.
-    let block_height = aux.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+    let height = aux.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
     let bits_hex = aux
         .get("bits")
         .and_then(|v| v.as_str())
         .ok_or("createauxblock: no bits")?;
-    let block_bits = u32::from_str_radix(bits_hex, 16)
+    let bits = u32::from_str_radix(bits_hex, 16)
         .map_err(|_| format!("createauxblock: bad bits {bits_hex}"))?;
     // The hash to COMMIT is the reverse of the string just read: the RPC
     // displays hashes byte-reversed, consensus compares the internal order.
-    // `block_hash_hex` stays as the node sent it — it is `submitauxblock`'s
-    // lookup key. See `trio::aux_work_hash`.
-    let block_hash: [u8; 32] =
-        trio::aux_work_hash(&block_hash_hex).map_err(|e| format!("createauxblock: {e}"))?;
+    // `hash_hex` stays as the node sent it — it is `submitauxblock`'s lookup
+    // key. See `trio::aux_work_hash`.
+    let commit: [u8; 32] =
+        trio::aux_work_hash(&hash_hex).map_err(|e| format!("createauxblock: {e}"))?;
+    Ok((BlockHalf { hash_hex, height, bits }, commit))
+}
+
+fn build_job_inner(cfg: &Config, key: &JobKey) -> Result<Job, String> {
+    let parent = cfg
+        .parent(&key.lane)
+        .ok_or_else(|| format!("no --parent configured for {}", key.lane))?;
+
+    /*
+     * THE BLOCK HALF. Skipped entirely when the miner named no BLOCK address.
+     *
+     * An UNREACHABLE node is the one failure `--allow-partial` may paper over.
+     * A node that answers but cannot be trusted with the payout (see the split
+     * check below) always stops the job: degrading there would not be mining
+     * fewer coins, it would be mining them to the wrong wallet.
+     */
+    let block: Option<(BlockHalf, [u8; 32])> = match &key.block_addr {
+        None => None,
+        Some(block_addr) => {
+            // Algo "kaspa", NOT "kheavyhash": the latter is a different,
+            // synthetic 80-byte-parent lane whose work no Kaspa header can
+            // ever satisfy.
+            let payouts = block_payouts(cfg, block_addr);
+            match block_rpc(cfg, "createauxblock", json!([payouts, "kaspa"])) {
+                Ok(aux) => Some(block_half(&aux, &payouts)?),
+                Err(e) if cfg.allow_partial => {
+                    eprintln!("[triopool] BLOCK half unavailable, job built without it: {e}");
+                    None
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "BLOCK node unavailable, and a job without its BLOCK half is not \
+                         handed out (--allow-partial changes that): {e}"
+                    ))
+                }
+            }
+        }
+    };
 
     /*
      * THE ZKAS CHILD, fetched BEFORE the Kaspa template because its commitment
      * has to go into that template's coinbase.
      *
-     * A failure here does not fail the job. The miner asked for three coins;
-     * two of them are still minable without the ZKas node, and refusing all
-     * work because the smallest chain's node hiccupped would be the wrong
-     * trade. It is logged by the caller's refresh loop via `zkas_note`.
+     * A failure here FAILS THE JOB unless the operator passed
+     * `--allow-partial`. The miner asked for three coins; a job carrying two
+     * looks identical on the wire, so handing it out means the miner loses a
+     * chain without any way to know. Refusing lets its failover pool take
+     * over. A node that is up but not synced counts as down: a block built on
+     * its template would be an orphan.
      */
     let mut zkas_note: Option<String> = None;
     let zkas: Option<(trio::ZkasChild, String)> = match (&key.zkas_addr, cfg.parent(ZKAS)) {
@@ -699,19 +1069,31 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
                 "getBlockTemplate",
                 json!({ "payAddress": addr, "extraData": Vec::<u8>::new() }),
             )
-            .and_then(|t| trio::zkas_child(&t, &cfg.zkas_genesis));
+            .and_then(|t| {
+                if t.get("isSynced").and_then(|v| v.as_bool()) == Some(false) {
+                    Err("the ZKas node is NOT synced".to_string())
+                } else {
+                    trio::zkas_child(&t, &cfg.zkas_genesis)
+                }
+            });
             match built {
                 Ok(child) => Some((child, zp.ws.clone())),
-                Err(e) => {
+                Err(e) if cfg.allow_partial => {
                     zkas_note = Some(e);
                     None
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "ZKAS node unavailable, and a job without its ZKAS half is not \
+                         handed out (--allow-partial changes that): {e}"
+                    ))
                 }
             }
         }
         _ => None,
     };
     if let Some(e) = &zkas_note {
-        eprintln!("[triopool] ZKAS half unavailable, mining KAS + BLOCK only: {e}");
+        eprintln!("[triopool] ZKAS half unavailable, job built without it: {e}");
     }
 
     // `extraData` is a BYTE ARRAY on this transport. A JSON string yields only
@@ -722,7 +1104,9 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
     if let Some((child, _)) = &zkas {
         tag_text.push_str(&blockle_pow::zkas::format_commitment(&child.commitment));
     }
-    tag_text.push_str(&trio::commitment_for_hash(&block_hash));
+    if let Some((_, commit)) = &block {
+        tag_text.push_str(&trio::commitment_for_hash(commit));
+    }
     let tag: Vec<u8> = tag_text.into_bytes();
     let template = parent_rpc(
         &parent.ws,
@@ -782,13 +1166,16 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
     template["block"]["transactions"] = json!([txs[0].clone()]);
     template["block"]["header"]["hashMerkleRoot"] = json!(hex::encode(header.hash_merkle_root));
 
-    match blockle_pow::kaspa::find_block_commitment(&coinbase.payload) {
-        Some(got) if got == block_hash => {}
-        Some(_) => return Err("template commits a different BLOCK header".into()),
-        None => {
-            return Err(
-                "no BLK1 commitment in the template coinbase — extraData did not survive".into(),
-            )
+    if let Some((_, commit)) = &block {
+        match blockle_pow::kaspa::find_block_commitment(&coinbase.payload) {
+            Some(got) if got == *commit => {}
+            Some(_) => return Err("template commits a different BLOCK header".into()),
+            None => {
+                return Err(
+                    "no BLK1 commitment in the template coinbase — extraData did not survive"
+                        .into(),
+                )
+            }
         }
     }
     if !blockle_pow::kaspa::coinbase_is_in_block(&header, &coinbase, &[]) {
@@ -817,8 +1204,14 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
     let parent_bits = header.bits;
     let parent_target = compact_to_target(parent_bits)
         .ok_or_else(|| format!("parent bits {parent_bits:08x} are not a valid target"))?;
-    let block_target = compact_to_target(block_bits)
-        .ok_or_else(|| format!("BLOCK bits {block_bits:08x} are not a valid target"))?;
+    let block = block.map(|(half, _)| half);
+    let block_target = match &block {
+        Some(b) => Some(
+            compact_to_target(b.bits)
+                .ok_or_else(|| format!("BLOCK bits {:08x} are not a valid target", b.bits))?,
+        ),
+        None => None,
+    };
     let zkas_target = match &zkas {
         Some((child, _)) => Some(
             compact_to_target(child.bits)
@@ -837,9 +1230,7 @@ fn build_job(cfg: &Config, key: &JobKey) -> Result<Job, String> {
         template,
         header,
         coinbase,
-        block_hash_hex,
-        block_height,
-        block_bits,
+        block,
         parent_bits,
         dropped_txs,
     })
@@ -919,8 +1310,9 @@ fn zkas_structural_check(job: &Job) -> Result<String, String> {
 
 /// Submit the BLOCK auxpow proving this parent did the work.
 fn submit_block(cfg: &Config, job: &Job, solved: &KaspaHeader) -> Result<(), String> {
+    let half = job.block.as_ref().ok_or("job carries no BLOCK work")?;
     let auxpow = trio::auxpow_json(&job.coinbase, &[], solved);
-    block_rpc(cfg, "submitauxblock", json!([job.block_hash_hex, auxpow])).map(|_| ())
+    block_rpc(cfg, "submitauxblock", json!([half.hash_hex, auxpow])).map(|_| ())
 }
 
 // ── stratum ──────────────────────────────────────────────────────────────────
@@ -953,11 +1345,14 @@ fn send_line(sock: &mut TcpStream, v: &Value) -> std::io::Result<()> {
     sock.write_all(s.as_bytes())
 }
 
-fn notify_for(job: &Job) -> Value {
-    json!({
-        "method": "mining.notify",
-        "params": [job.id.to_string(), pre_pow_words(&job.header), job.timestamp],
-    })
+fn notify_for(job: &Job, format: JobFormat) -> Value {
+    let params = match format {
+        JobFormat::Words => {
+            json!([job.id.to_string(), pre_pow_words(&job.header), job.timestamp])
+        }
+        JobFormat::Hex => json!([job.id.to_string(), job_hex(&job.header, job.timestamp)]),
+    };
+    json!({ "method": "mining.notify", "params": params })
 }
 
 /// Does the parent accept the SHAPE of our rebuilt coinbase-only block?
@@ -1037,6 +1432,9 @@ fn structural_check(job: &Job) -> Result<String, String> {
 struct Pool {
     cfg: Config,
     shared: Mutex<Shared>,
+    /// Lower-cased alias -> full username: the operator's, the file's, and
+    /// whatever has been registered since.
+    aliases: Mutex<HashMap<String, String>>,
     started: Instant,
 }
 
@@ -1061,12 +1459,17 @@ impl Pool {
 /// running pool.
 fn keys_for(cfg: &Config, p: &Payouts) -> Result<Vec<JobKey>, String> {
     {
-        let block = p
-            .block
-            .clone()
-            .unwrap_or_else(|| cfg.block_payout.clone());
-        if !block.to_lowercase().starts_with("block1") {
-            return Err(format!("{block:?} is not a block1… address"));
+        /*
+         * NO FALLBACK. A miner who names no `block:` address gets a job with
+         * no BLOCK work in it. This used to default to `--block-payout`, which
+         * meant a miner who forgot a segment — or whose firmware truncated it —
+         * mined BLOCK for the operator without either side being told.
+         */
+        let block = p.block.clone();
+        if let Some(b) = &block {
+            if !b.to_lowercase().starts_with("block1") {
+                return Err(format!("{b:?} is not a block1… address"));
+            }
         }
 
         // Every address is shape-checked up front, including a ZKas one that is
@@ -1138,7 +1541,7 @@ fn pool_keys(cfg: &Config) -> Vec<JobKey> {
             .map(|p| JobKey {
                 lane: p.prefix.clone(),
                 parent_addr: p.payout.clone(),
-                block_addr: cfg.block_payout.clone(),
+                block_addr: Some(cfg.block_payout.clone()),
                 zkas_addr: if merged && p.prefix == KASPA {
                     cfg.parent(ZKAS).map(|z| z.payout.clone())
                 } else {
@@ -1155,21 +1558,84 @@ impl Pool {
     /// Built here rather than on the next poll tick so a miner that has just
     /// authorized is not idle for up to `--poll` seconds. In solo mode that is
     /// every single connection.
-    fn want(self: &Arc<Self>, key: &JobKey) {
+    ///
+    /// An `Err` means there is NO work for this key right now. Interest is
+    /// still registered, so the caller either `unwant`s it (and refuses the
+    /// miner) or leaves the refresh loop to keep trying.
+    fn want(self: &Arc<Self>, key: &JobKey) -> Result<(), String> {
         let fresh = {
             let mut sh = self.shared.lock().unwrap();
             *sh.wanted.entry(key.clone()).or_insert(0) += 1;
             !sh.current.contains_key(key)
         };
         if fresh {
-            match build_job(&self.cfg, key) {
-                Ok(j) => self.shared.lock().unwrap().publish(Arc::new(j)),
-                Err(e) => eprintln!(
-                    "[triopool] cannot build a first {} job for {}: {e}",
-                    key.lane, key.parent_addr
-                ),
+            let job = build_job(&self.cfg, key)?;
+            let mut sh = self.shared.lock().unwrap();
+            sh.failing.remove(key);
+            sh.down.remove(key);
+            sh.publish(Arc::new(job));
+        }
+        Ok(())
+    }
+
+    /// The username an alias stands for. A miss re-reads the alias file once,
+    /// so an operator can add a line without restarting the pool.
+    fn lookup_alias(&self, name: &str) -> Option<String> {
+        if let Some(u) = self.aliases.lock().unwrap().get(name) {
+            return Some(u.clone());
+        }
+        let path = self.cfg.alias_file.as_ref()?;
+        let fresh = load_alias_file(path);
+        let mut map = self.aliases.lock().unwrap();
+        for (k, v) in fresh {
+            map.entry(k).or_insert(v);
+        }
+        map.get(name).cloned()
+    }
+
+    /// Register the alias for a full username and say what it is.
+    ///
+    /// Open to anyone who can reach the info port, which is safe because the
+    /// name is derived from the addresses: registering can only ever create
+    /// the one name that already belongs to those addresses.
+    fn register_alias(&self, username: &str) -> Result<Value, String> {
+        if !self.cfg.solo {
+            return Err("aliases only mean something in --solo mode".into());
+        }
+        let p = parse_payouts(username.split('.').next().unwrap_or(""));
+        // The same checks an authorize would run, so a name is never handed
+        // out for a username the pool would then refuse.
+        keys_for(&self.cfg, &p)?;
+        let (name, full) = (alias_code(&p), canonical_username(&p));
+        let mut map = self.aliases.lock().unwrap();
+        match map.get(&name) {
+            Some(have) if *have == full => {}
+            Some(_) => return Err(format!("alias {name} is taken by other addresses")),
+            None => {
+                if map.len() >= ALIAS_CAP {
+                    return Err("this pool's alias table is full".into());
+                }
+                if let Some(path) = &self.cfg.alias_file {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .and_then(|mut f| writeln!(f, "{name} {full}"))
+                        .map_err(|e| format!("cannot save the alias: {e}"))?;
+                }
+                map.insert(name.clone(), full);
             }
         }
+        Ok(json!({
+            "alias": name,
+            "username": format!("{name}.<worker>"),
+            "kaspa": p.parents.get(KASPA),
+            "zkas": p.parents.get(ZKAS),
+            "block": p.block,
+            // False means it lives in memory only and is gone at the next
+            // restart: the operator did not pass --alias-file.
+            "persistent": self.cfg.alias_file.is_some(),
+        }))
     }
 
     /// Drop interest. The last client to leave takes the key's work with it.
@@ -1185,6 +1651,8 @@ impl Pool {
         if gone {
             sh.wanted.remove(key);
             sh.current.remove(key);
+            sh.failing.remove(key);
+            sh.down.remove(key);
             // `history` is deliberately left alone: a share for the job this
             // miner was working on may still be in flight.
         }
@@ -1213,14 +1681,40 @@ impl Pool {
         // they are unknown until `mining.authorize` names the addresses.
         let mut keys: Vec<JobKey> = if self.cfg.solo { Vec::new() } else { self.pool_keys() };
         for k in &keys {
-            self.want(k);
+            if let Err(e) = self.want(k) {
+                eprintln!("[triopool] no {} job for miner {id} yet: {e}", k.lane);
+            }
         }
         let mut sent: HashMap<JobKey, u64> = HashMap::new();
         let mut rr = 0usize;
         let mut worker = String::new();
         let mut line = String::new();
+        // What the miner said it is, in `mining.subscribe`. Decides the job
+        // format and how the extranonce is delivered.
+        let mut app = String::new();
+        let mut format_override: Option<JobFormat> = None;
+        let mut extranonce = String::new();
+        let mut authorized = false;
 
         loop {
+            /*
+             * WITHDRAWN WORK ENDS THE CONNECTION.
+             *
+             * If a chain this miner asked for has been unreachable long enough
+             * for its work to be withdrawn, there is nothing honest left to
+             * send: not the stale job, and not a fresh one with a chain
+             * missing. Closing the socket is the only signal every firmware
+             * understands, and it is what makes a failover pool take over.
+             */
+            let dead = {
+                let sh = self.shared.lock().unwrap();
+                keys.iter().find_map(|k| sh.down.get(k).cloned())
+            };
+            if let Some(why) = dead {
+                println!("[triopool] miner {id} dropped — no complete job available: {why}");
+                break;
+            }
+
             /*
              * ROUND-ROBIN, ONE KEY PER TICK.
              *
@@ -1252,7 +1746,11 @@ impl Pool {
                         &json!({ "method": "mining.set_difficulty", "params": [diff] }),
                     )
                     .is_err()
-                        || send_line(&mut out, &notify_for(&job)).is_err()
+                        || send_line(
+                            &mut out,
+                            &notify_for(&job, format_override.unwrap_or_else(|| format_for_app(&app))),
+                        )
+                        .is_err()
                     {
                         break;
                     }
@@ -1284,23 +1782,43 @@ impl Pool {
 
             match method {
                 "mining.subscribe" => {
-                    let ok = send_line(
+                    app = msg
+                        .get("params")
+                        .and_then(|p| p.get(0))
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let bitmain = is_bitmain(&app);
+                    println!(
+                        "[triopool] miner {id} is {app:?} -> {:?} jobs",
+                        format_for_app(&app)
+                    );
+                    /*
+                     * A per-connection extranonce keeps two miners off the
+                     * same nonce range. Two bytes, delivered after authorize —
+                     * except to Bitmain firmware, which takes it in this reply
+                     * and is given none, so it owns the whole nonce.
+                     */
+                    extranonce = if bitmain { String::new() } else { format!("{:04x}", id & 0xffff) };
+                    let result = if bitmain {
+                        json!([null, "", 8])
+                    } else {
+                        json!([true, "EthereumStratum/1.0.0"])
+                    };
+                    let mut ok = send_line(
                         &mut out,
-                        &json!({ "id": req_id, "result": true, "error": null }),
+                        &json!({ "id": req_id, "result": result, "error": null }),
                     )
-                    .is_ok()
-                        // A per-connection extranonce keeps two miners off the
-                        // same nonce range. Advisory: a miner that ignores it
-                        // still validates, because the full nonce is parsed
-                        // from the submission either way.
-                        && send_line(
+                    .is_ok();
+                    // Subscribed AFTER authorizing: the extranonce is already
+                    // overdue, so it goes out now.
+                    if ok && authorized && !extranonce.is_empty() {
+                        ok = send_line(
                             &mut out,
-                            &json!({
-                                "method": "mining.set_extranonce",
-                                "params": [format!("{:04x}", id & 0xffff), 2],
-                            }),
+                            &json!({ "method": "mining.set_extranonce", "params": [extranonce] }),
                         )
                         .is_ok();
+                    }
                     if !ok {
                         break;
                     }
@@ -1314,43 +1832,88 @@ impl Pool {
                         .unwrap_or("")
                         .to_string();
 
+                    let pass = msg
+                        .get("params")
+                        .and_then(|p| p.get(1))
+                        .and_then(|w| w.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    // The reply, then the extranonce, then — at the top of the
+                    // loop — difficulty and the first job. IceRiver firmware
+                    // wants exactly that order and drops a pool that makes it
+                    // wait for work.
+                    let accept = |out: &mut TcpStream| -> bool {
+                        send_line(out, &json!({ "id": req_id, "result": true, "error": null }))
+                            .is_ok()
+                            && (extranonce.is_empty()
+                                || send_line(
+                                    out,
+                                    &json!({
+                                        "method": "mining.set_extranonce",
+                                        "params": [extranonce],
+                                    }),
+                                )
+                                .is_ok())
+                    };
+
                     if !self.cfg.solo {
                         println!("[triopool] miner {id} authorized as {worker:?}");
-                        if send_line(
-                            &mut out,
-                            &json!({ "id": req_id, "result": true, "error": null }),
-                        )
-                        .is_err()
-                        {
+                        // Addresses mean nothing in pool mode, but the format
+                        // option does. A password that is not options is fine.
+                        if let Ok((_, opts)) = resolve_login("", &pass, &|_| None) {
+                            format_override = opts.format;
+                        }
+                        if !accept(&mut out) {
                             break;
                         }
+                        authorized = true;
                         sent.clear();
                         continue;
                     }
 
-                    let payouts = parse_payouts(&worker);
-                    match self.keys_for(&payouts) {
-                        Ok(k) => {
+                    // Authorizing twice replaces the first set of payouts.
+                    for k in keys.drain(..) {
+                        self.unwant(&k);
+                    }
+                    let ready = resolve_login(&worker, &pass, &|n| self.lookup_alias(n))
+                        .and_then(|(p, o)| self.keys_for(&p).map(|k| (p, o, k)))
+                        .and_then(|(p, o, k)| {
+                            /*
+                             * EVERY key must have work before the miner is let
+                             * in. A miner authorized onto a key whose node is
+                             * down would sit connected and idle — which its
+                             * firmware reports as "pool alive", so it never
+                             * fails over.
+                             */
+                            for (n, key) in k.iter().enumerate() {
+                                if let Err(e) = self.want(key) {
+                                    for wanted in &k[..=n] {
+                                        self.unwant(wanted);
+                                    }
+                                    return Err(format!("no complete job available: {e}"));
+                                }
+                            }
+                            Ok((p, o, k))
+                        });
+                    match ready {
+                        Ok((payouts, opts, k)) => {
                             let lanes: Vec<&str> = k.iter().map(|x| x.lane.as_str()).collect();
                             println!(
                                 "[triopool] miner {id} SOLO on [{}] -> block {} (worker {:?})",
                                 lanes.join(", "),
-                                k[0].block_addr,
+                                k[0].block_addr.as_deref().unwrap_or(
+                                    "NOT MINED: no block: address named, and nobody else is paid instead"
+                                ),
                                 payouts.worker.clone().unwrap_or_default()
                             );
-                            for key in &k {
-                                self.want(key);
-                            }
                             keys = k;
+                            format_override = opts.format;
                             sent.clear();
-                            if send_line(
-                                &mut out,
-                                &json!({ "id": req_id, "result": true, "error": null }),
-                            )
-                            .is_err()
-                            {
+                            if !accept(&mut out) {
                                 break;
                             }
+                            authorized = true;
                         }
                         Err(e) => {
                             /*
@@ -1380,15 +1943,19 @@ impl Pool {
                     }
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     let job_id = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
-                    let nonce_raw = params.get(2).and_then(|v| v.as_str()).unwrap_or("");
-                    let reply = match self.handle_submit(job_id, nonce_raw, &worker) {
+                    // Three params put the nonce third; the five-param
+                    // EthereumStratum layout puts it last.
+                    let n_params = params.as_array().map(|a| a.len()).unwrap_or(0);
+                    let nonce_at = if n_params >= 5 { 4 } else { 2 };
+                    let nonce_raw = params.get(nonce_at).and_then(|v| v.as_str()).unwrap_or("");
+                    let reply = match self.handle_submit(job_id, nonce_raw, &worker, &extranonce) {
                         Ok(()) => json!({ "id": req_id, "result": true, "error": null }),
                         Err((code, text)) => {
                             /*
                              * THE SUBMIT AS IT ARRIVED, for the first few
                              * rejections only.
                              *
-                             * This reads params[1] and params[2] and nothing
+                             * This reads the job id and the nonce and nothing
                              * else, so a miner rolling its own timestamp in
                              * params[3] is silently ignored and every share it
                              * sends then hashes to something the pool did not
@@ -1403,8 +1970,8 @@ impl Pool {
                                 let n = params.as_array().map(|a| a.len()).unwrap_or(0);
                                 println!(
                                     "[triopool] reject detail {}/{}: {} param(s) = {} \
-                                     (only [1]=job and [2]=nonce are read)",
-                                    sh.stats.submit_logs, REJECT_LOG_CAP, n, params
+                                     (only [1]=job and [{}]=nonce are read)",
+                                    sh.stats.submit_logs, REJECT_LOG_CAP, n, params, nonce_at
                                 );
                             }
                             drop(sh);
@@ -1444,9 +2011,9 @@ impl Pool {
         job_id: &str,
         nonce_raw: &str,
         worker: &str,
+        extranonce: &str,
     ) -> Result<(), (i32, String)> {
-        let nonce = u64::from_str_radix(nonce_raw.trim().trim_start_matches("0x"), 16)
-            .map_err(|_| (20, format!("unparseable nonce {nonce_raw:?}")))?;
+        let nonce = full_nonce(nonce_raw, extranonce).map_err(|e| (20, e))?;
 
         let job = {
             let mut sh = self.shared.lock().unwrap();
@@ -1558,7 +2125,11 @@ impl Pool {
                 }
             }
         }
-        if let Some(t) = compact_to_target(job.block_bits) {
+        if let Some((half, t)) = job
+            .block
+            .as_ref()
+            .and_then(|b| compact_to_target(b.bits).map(|t| (b, t)))
+        {
             if trio::hash_beats_target(&pow, t) {
                 println!("[triopool] *** BLOCK CANDIDATE from {worker} (nonce {nonce:#x})");
                 match submit_block(&self.cfg, &job, &solved) {
@@ -1567,8 +2138,8 @@ impl Pool {
                         *sh.stats.blocks.entry("block".into()).or_insert(0) += 1;
                         sh.stats.push_found(Found {
                             chain: "block".into(),
-                            hash: job.block_hash_hex.clone(),
-                            height: job.block_height,
+                            hash: half.hash_hex.clone(),
+                            height: half.height,
                             at: now_secs(),
                         });
                         println!("[triopool] *** BLOCK block ACCEPTED");
@@ -1584,7 +2155,28 @@ impl Pool {
     fn serve_info(self: &Arc<Self>, listener: TcpListener) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { continue };
-            let body = {
+            /*
+             * One request at a time on one thread, so a client that connects
+             * and says nothing must not be able to hold the endpoint: both
+             * directions time out, and the request is read through a cap.
+             */
+            sock.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            sock.set_write_timeout(Some(Duration::from_secs(5))).ok();
+            let mut path = String::new();
+            {
+                let mut r = BufReader::new(std::io::Read::take(&sock, 16 * 1024));
+                let mut first = String::new();
+                if r.read_line(&mut first).is_ok() {
+                    path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                }
+                // Drain the headers: closing on unread input can reset the
+                // connection before the client has read the reply.
+                let mut h = String::new();
+                while matches!(r.read_line(&mut h), Ok(n) if n > 2) {
+                    h.clear();
+                }
+            }
+            let info_body = || {
                 let sh = self.shared.lock().unwrap();
                 let lanes: Vec<Value> = self
                     .cfg
@@ -1612,7 +2204,7 @@ impl Pool {
                                 "zkas_bits": j.zkas.as_ref().map(|(c, _)| format!("{:08x}", c.bits)),
                                 "id": j.id,
                                 "parent_bits": format!("{:08x}", j.parent_bits),
-                                "block_bits": format!("{:08x}", j.block_bits),
+                                "block_bits": j.block.as_ref().map(|b| format!("{:08x}", b.bits)),
                                 "share_difficulty": trio::target_to_difficulty(j.share_target),
                                 "dropped_txs": j.dropped_txs,
                             })),
@@ -1627,6 +2219,18 @@ impl Pool {
                     // The operator's cut of a BLOCK reward paid to a miner's
                     // own address, in basis points. 0 = the miner gets it all.
                     "block_fee_bps": self.cfg.block_fee_bps,
+                    // False — the default — means a job is never handed out
+                    // with a chain missing because that chain's node is down.
+                    "allow_partial": self.cfg.allow_partial,
+                    // Payout keys that cannot be refreshed right now. Once
+                    // `withdrawn`, their miners have been disconnected.
+                    "failing": sh.failing.iter().map(|(k, (since, why))| json!({
+                        "lane": k.lane,
+                        "for_secs": since.elapsed().as_secs(),
+                        "withdrawn": sh.down.contains_key(k),
+                        "reason": why,
+                    })).collect::<Vec<_>>(),
+                    "aliases": self.aliases.lock().unwrap().len(),
                     "uptime_secs": self.started.elapsed().as_secs(),
                     "clients": sh.clients,
                     "lanes": lanes,
@@ -1654,8 +2258,25 @@ impl Pool {
                 })
                 .to_string()
             };
+            // `/alias?u=<full username>` registers a short name for it; every
+            // other path is the status document, as it always was.
+            let (status, body) = match path.strip_prefix("/alias") {
+                Some(query) => {
+                    let user = query
+                        .trim_start_matches('?')
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("u="))
+                        .map(percent_decode)
+                        .unwrap_or_default();
+                    match self.register_alias(&user) {
+                        Ok(v) => ("200 OK", v.to_string()),
+                        Err(e) => ("400 Bad Request", json!({ "error": e }).to_string()),
+                    }
+                }
+                None => ("200 OK", info_body()),
+            };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -1688,7 +2309,7 @@ fn main() {
             let key = JobKey {
                 lane: p.prefix.clone(),
                 parent_addr: p.payout.clone(),
-                block_addr: cfg.block_payout.clone(),
+                block_addr: Some(cfg.block_payout.clone()),
                 zkas_addr: if p.prefix == KASPA && cfg.can_merge() {
                     cfg.parent(ZKAS).map(|z| z.payout.clone())
                 } else {
@@ -1700,7 +2321,7 @@ fn main() {
                 Ok(j) => {
                     println!(
                         "[{up}] OK  BLOCK bits={:08x} · parent daa={} bits={:08x} · payload={}B",
-                        j.block_bits,
+                        j.block.as_ref().map(|b| b.bits).unwrap_or(0),
                         j.header.daa_score,
                         j.parent_bits,
                         j.coinbase.payload.len()
@@ -1764,12 +2385,23 @@ fn main() {
     let poll = cfg.poll;
     let listen = cfg.listen.clone();
     let info_listen = cfg.info_listen.clone();
+    // The file first, then the command line on top: an operator's explicit
+    // --alias outranks a line somebody registered.
+    let mut aliases = cfg.alias_file.as_deref().map(load_alias_file).unwrap_or_default();
+    aliases.extend(cfg.aliases.clone());
+    if !aliases.is_empty() || cfg.alias_file.is_some() {
+        println!("[triopool] {} username alias(es) loaded", aliases.len());
+    }
+    let withdraw_after = stale_after(cfg.poll);
     let pool = Arc::new(Pool {
         cfg,
+        aliases: Mutex::new(aliases),
         shared: Mutex::new(Shared {
             current: HashMap::new(),
             history: VecDeque::with_capacity(JOB_HISTORY),
             wanted: HashMap::new(),
+            failing: HashMap::new(),
+            down: HashMap::new(),
             stats: Stats::default(),
             clients: 0,
         }),
@@ -1791,7 +2423,7 @@ fn main() {
         let key = JobKey {
             lane: p.prefix.clone(),
             parent_addr: p.payout.clone(),
-            block_addr: pool.cfg.block_payout.clone(),
+            block_addr: Some(pool.cfg.block_payout.clone()),
             zkas_addr: None,
         };
         match build_job(&pool.cfg, &key) {
@@ -1805,9 +2437,19 @@ fn main() {
     if pool.cfg.can_merge() {
         println!("[triopool] merged mining ON: kaspa parent carries ZKAS + BLOCK");
     }
+    println!(
+        "[triopool] a chain whose node is down: {}",
+        if pool.cfg.allow_partial {
+            "jobs go out WITHOUT it (--allow-partial)"
+        } else {
+            "no incomplete jobs — affected miners are refused and disconnected"
+        }
+    );
     if !pool.cfg.solo {
         for k in pool.pool_keys() {
-            pool.want(&k);
+            if let Err(e) = pool.want(&k) {
+                eprintln!("[triopool] no first {} job: {e}", k.lane);
+            }
         }
         println!("[triopool] pool-mode jobs ready for every parent");
     }
@@ -1879,18 +2521,50 @@ fn main() {
                     // have disconnected during the RPC, and re-inserting here
                     // would resurrect work nobody asked for.
                     if sh.wanted.contains_key(&key) {
+                        if sh.down.remove(&key).is_some() {
+                            println!("[triopool] {} work is back", key.lane);
+                        }
+                        sh.failing.remove(&key);
                         sh.publish(Arc::new(j));
                     }
                 }
                 Err(e) => {
-                    let n = {
+                    let (n, withdrawn) = {
                         let mut sh = pool.shared.lock().unwrap();
                         sh.stats.refresh_failures += 1;
-                        sh.stats.refresh_failures
+                        let n = sh.stats.refresh_failures;
+                        let mut withdrawn = false;
+                        if sh.wanted.contains_key(&key) {
+                            let since = sh
+                                .failing
+                                .entry(key.clone())
+                                .or_insert_with(|| (Instant::now(), e.clone()))
+                                .0;
+                            /*
+                             * PAST THE GRACE PERIOD THE OLD JOB IS WITHDRAWN.
+                             * Leaving it current would keep every miner on
+                             * this key hashing a dead template indefinitely.
+                             * Removing it and marking the key `down` is what
+                             * makes their connections close.
+                             */
+                            if since.elapsed() >= withdraw_after {
+                                sh.current.remove(&key);
+                                withdrawn = sh.down.insert(key.clone(), e.clone()).is_none();
+                            }
+                        }
+                        (n, withdrawn)
                     };
                     // Every failure is printed. A pool that quietly stops
                     // producing valid work looks exactly like an idle one.
                     eprintln!("[triopool] {} refresh failed ({n}): {e}", key.lane);
+                    if withdrawn {
+                        eprintln!(
+                            "[triopool] {} work WITHDRAWN after {}s without a complete job — \
+                             disconnecting its miners",
+                            key.lane,
+                            withdraw_after.as_secs()
+                        );
+                    }
                 }
             }
         }
@@ -1911,8 +2585,6 @@ mod tests {
         format!("block1{}", "y".repeat(50))
     }
 
-    /// The username format the pool is documented with.
-    #[test]
     #[test]
     fn the_found_log_is_bounded_and_newest_first() {
         /*
@@ -1947,6 +2619,8 @@ mod tests {
         );
     }
 
+    /// The username format the pool is documented with.
+    #[test]
     fn the_documented_username_parses() {
         let p = parse_payouts(&format!("{}block:{}{}", kas(), blk(), zks()));
         assert_eq!(p.parents.get("kaspa"), Some(&kas()));
@@ -1998,7 +2672,7 @@ mod tests {
         assert!(p.parents.get("kaspa").is_none());
         assert!(
             p.block.is_none(),
-            "no block: segment means fall back to the pool's address"
+            "no block: segment means no BLOCK address — and no fallback"
         );
     }
 
@@ -2039,24 +2713,24 @@ mod tests {
         let parent = compact_to_target(0x1a02_8bd9).expect("kaspa bits");
         let block = compact_to_target(0x1953_8f60).expect("block bits");
         for shift in [0u32, 1, 8, 16, 32, 64, 200] {
-            let s = share_target(parent, block, None, shift);
+            let s = share_target(parent, Some(block), None, shift);
             assert!(s >= parent, "shift {shift}: at least as easy as the parent's");
             assert!(s >= block, "shift {shift}: at least as easy as BLOCK's");
         }
-        assert_eq!(share_target(parent, block, None, 255), U256::MAX, "must saturate");
+        assert_eq!(share_target(parent, Some(block), None, 255), U256::MAX, "must saturate");
 
         // A third, EASIER target must pull the share target down with it: a
         // share target harder than ZKas's would discard found ZKas blocks.
         let zkas = compact_to_target(0x1c00_ffff).expect("zkas bits");
         assert!(zkas > parent && zkas > block, "the test needs ZKas easiest");
         for shift in [0u32, 8, 16] {
-            assert!(share_target(parent, block, Some(zkas), shift) >= zkas);
+            assert!(share_target(parent, Some(block), Some(zkas), shift) >= zkas);
         }
         // And a harder one must not make anything harder.
         let hard = compact_to_target(0x1801_0000).expect("hard bits");
         assert_eq!(
-            share_target(parent, block, Some(hard), 16),
-            share_target(parent, block, None, 16)
+            share_target(parent, Some(block), Some(hard), 16),
+            share_target(parent, Some(block), None, 16)
         );
     }
 
@@ -2080,6 +2754,9 @@ mod tests {
             solo: true,
             probe: false,
             zkas_genesis: blockle_pow::zkas::ZKAS_MAINNET_GENESIS,
+            allow_partial: false,
+            aliases: HashMap::new(),
+            alias_file: None,
         }
     }
 
@@ -2094,7 +2771,7 @@ mod tests {
         assert_eq!(keys[0].lane, "kaspa");
         assert_eq!(keys[0].parent_addr, kas());
         assert_eq!(keys[0].zkas_addr, Some(zks()));
-        assert_eq!(keys[0].block_addr, blk());
+        assert_eq!(keys[0].block_addr, Some(blk()));
 
         // Pool mode is merged the same way, paying the configured addresses.
         let pk = pool_keys(&c);
@@ -2199,5 +2876,246 @@ mod tests {
         c.block_fee_bps = 100;
         assert_eq!(block_payouts(&c, &blk()), json!(blk()));
         assert_eq!(block_payouts(&c, &blk().to_uppercase()), json!(blk().to_uppercase()));
+    }
+
+    // ── a chain the miner did not name ───────────────────────────────────────
+
+    /// THE REDIRECT THIS REMOVES. A solo miner who omits `block:` used to be
+    /// given `--block-payout` — the operator's wallet — as their BLOCK
+    /// address. Now the job has no BLOCK address at all.
+    #[test]
+    fn an_omitted_block_address_is_never_replaced_by_the_operators() {
+        let c = cfg(&["kaspa", "zkas"]);
+        for user in [kas(), zks(), format!("{}{}", kas(), zks())] {
+            let keys = keys_for(&c, &parse_payouts(&user)).unwrap();
+            for k in &keys {
+                assert_eq!(k.block_addr, None, "{user}: no block: named, none mined");
+                assert_ne!(k.block_addr.as_deref(), Some(c.block_payout.as_str()));
+            }
+        }
+        // Pool mode is the operator's own hashrate contract and still pays it.
+        assert_eq!(pool_keys(&c)[0].block_addr, Some(c.block_payout.clone()));
+    }
+
+    /// With no BLOCK half the share target comes from the chains that remain.
+    #[test]
+    fn the_share_target_works_without_a_block_half() {
+        let parent = compact_to_target(0x1a02_8bd9).expect("kaspa bits");
+        assert_eq!(share_target(parent, None, None, 0), parent);
+        let zkas = compact_to_target(0x1c00_ffff).expect("zkas bits");
+        assert!(share_target(parent, None, Some(zkas), 4) >= zkas);
+    }
+
+    // ── the 80-character job ─────────────────────────────────────────────────
+
+    fn header() -> KaspaHeader {
+        KaspaHeader {
+            version: 2,
+            parents_by_level: vec![vec![[0xcc; 32]]],
+            hash_merkle_root: [0xa0; 32],
+            accepted_id_merkle_root: [0x92; 32],
+            utxo_commitment: [0u8; 32],
+            timestamp: 1_796_344_708_588,
+            bits: 436_373_442,
+            nonce: 0,
+            daa_score: 11_271_246,
+            blue_score: 11_231_828,
+            blue_work: vec![0x31, 0xa1, 0xed],
+            pruning_point: [0u8; 32],
+        }
+    }
+
+    /// Decoded from the WIRE side, the way firmware does: 32 raw bytes of
+    /// pre-pow hash, then the timestamp as a little-endian u64.
+    #[test]
+    fn the_hex_job_is_80_chars_of_pre_pow_hash_then_le_timestamp() {
+        let h = header();
+        let s = job_hex(&h, h.timestamp);
+        assert_eq!(s.len(), 80);
+        assert_eq!(s, s.to_lowercase());
+        let raw = hex::decode(&s).unwrap();
+        assert_eq!(&raw[..32], &h.pre_pow_hash()[..]);
+        assert_eq!(u64::from_le_bytes(raw[32..].try_into().unwrap()), h.timestamp);
+
+        // And it is the SAME work as the four-word form, so a share found on
+        // either format validates against the one header the pool holds.
+        let mut from_words = Vec::new();
+        for w in pre_pow_words(&h) {
+            from_words.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(&raw[..32], &from_words[..]);
+    }
+
+    #[test]
+    fn iceriver_and_bzminer_get_hex_everything_else_gets_words() {
+        for app in ["IceRiverMiner-v1.1", "iceriverminer/ks0ultra", "BzMiner-v21", "ICM"] {
+            assert_eq!(format_for_app(app), JobFormat::Hex, "{app}");
+        }
+        for app in ["", "GodMiner/2.0", "lolMiner 1.88", "kaspa-miner/0.2", "Goldshell"] {
+            assert_eq!(format_for_app(app), JobFormat::Words, "{app}");
+        }
+        assert!(is_bitmain("GodMiner/2.0.0") && is_bitmain("Antminer KS3"));
+        assert!(!is_bitmain("IceRiverMiner"));
+    }
+
+    /// A miner that honours the extranonce sends only its own low bytes.
+    #[test]
+    fn a_short_nonce_gets_its_extranonce_back_a_full_one_is_left_alone() {
+        assert_eq!(full_nonce("0123456789ab", "00ff"), Ok(0x00ff_0123_4567_89ab));
+        assert_eq!(full_nonce("89ab", "00ff"), Ok(0x00ff_0000_0000_89ab), "left-padded");
+        assert_eq!(full_nonce("0x00ff0123456789ab", "1234"), Ok(0x00ff_0123_4567_89ab));
+        assert_eq!(full_nonce("00ff0123456789ab", ""), Ok(0x00ff_0123_4567_89ab));
+        assert_eq!(full_nonce("1f", ""), Ok(0x1f), "no extranonce assigned (Bitmain)");
+        for bad in ["", "0x", "zz", "00ff0123456789ab00"] {
+            assert!(full_nonce(bad, "00ff").is_err(), "{bad:?}");
+        }
+    }
+
+    // ── short usernames ──────────────────────────────────────────────────────
+
+    fn no_alias(_: &str) -> Option<String> {
+        None
+    }
+
+    /// The KS0 Ultra's 127-character field cannot hold three addresses. Each
+    /// field can hold some, and the two together must mean the same thing as
+    /// one long username.
+    #[test]
+    fn addresses_split_across_username_and_password_are_merged() {
+        let whole = parse_payouts(&format!("{}{}block:{}", kas(), zks(), blk()));
+        let (p, o) = resolve_login(
+            &format!("{}.rig7", kas()),
+            &format!("{},block:{}", zks(), blk()),
+            &no_alias,
+        )
+        .unwrap();
+        assert_eq!(p.parents, whole.parents);
+        assert_eq!(p.block, whole.block);
+        assert_eq!(p.worker.as_deref(), Some("rig7"));
+        assert_eq!(o.format, None);
+
+        // The conventional throwaway passwords change nothing.
+        for pass in ["", "x", "123", "d=4096"] {
+            let (p, _) = resolve_login(&kas(), pass, &no_alias).unwrap();
+            assert_eq!(p.parents.len(), 1, "{pass:?}");
+            assert_eq!(p.block, None, "{pass:?}");
+        }
+    }
+
+    /// Two different addresses for one chain is a mistake somebody made, and
+    /// guessing which field they meant pays the wrong wallet half the time.
+    #[test]
+    fn a_password_never_overrides_the_username() {
+        let other = format!("kaspa:{}", "z".repeat(61));
+        assert!(resolve_login(&kas(), &other, &no_alias).is_err());
+        let other_block = format!("block1{}", "z".repeat(50));
+        assert!(resolve_login(&format!("{}{}", kas(), blk()), &other_block, &no_alias).is_err());
+        // The same address twice is merely redundant.
+        assert!(resolve_login(&kas(), &kas(), &no_alias).is_ok());
+    }
+
+    #[test]
+    fn the_password_can_force_the_job_format() {
+        let (_, o) = resolve_login(&kas(), "x,fmt=hex", &no_alias).unwrap();
+        assert_eq!(o.format, Some(JobFormat::Hex));
+        let (p, o) = resolve_login(&kas(), &format!("fmt=words;{}", blk()), &no_alias).unwrap();
+        assert_eq!(o.format, Some(JobFormat::Words));
+        assert_eq!(p.block, Some(blk()), "an option does not swallow an address");
+        assert!(resolve_login(&kas(), "fmt=banana", &no_alias).is_err());
+    }
+
+    /// An alias stands for a whole username, and the miner's own worker suffix
+    /// survives the substitution.
+    #[test]
+    fn an_alias_expands_to_the_username_it_stands_for() {
+        let full = format!("{}{}block:{}", kas(), zks(), blk());
+        let table = |n: &str| (n == "farm1").then(|| full.clone());
+        let (p, _) = resolve_login("FARM1.ks0-3", "x", &table).unwrap();
+        assert_eq!(p.parents.get("kaspa"), Some(&kas()));
+        assert_eq!(p.parents.get("zkas"), Some(&zks()));
+        assert_eq!(p.block, Some(blk()));
+        assert_eq!(p.worker.as_deref(), Some("ks0-3"));
+
+        // An unknown name names nothing, and `keys_for` then refuses it.
+        let (p, _) = resolve_login("farm2.ks0-3", "x", &table).unwrap();
+        assert!(p.parents.is_empty() && p.block.is_none());
+        assert!(keys_for(&cfg(&["kaspa", "zkas"]), &p).is_err());
+
+        // A real address is never looked up as an alias.
+        let hijack = |_: &str| Some(format!("kaspa:{}", "z".repeat(61)));
+        let (p, _) = resolve_login(&kas(), "x", &hijack).unwrap();
+        assert_eq!(p.parents.get("kaspa"), Some(&kas()));
+    }
+
+    /// The registered name is a function of the addresses and nothing else —
+    /// which is what makes open registration safe — and it fits, with a worker
+    /// name, in a fraction of the 127 characters.
+    #[test]
+    fn a_registered_alias_is_derived_from_the_addresses_alone() {
+        let b = format!("block:{}", blk());
+        let a = alias_code(&parse_payouts(&format!("{}{}{}", kas(), zks(), b)));
+        let same = alias_code(&parse_payouts(&format!("{}+{}+{}.rig9", b, kas(), zks())));
+        assert_eq!(a, same, "order, separators and worker do not matter");
+        assert_eq!(a.len(), 16);
+        assert!(alias_name_ok(&a), "{a}");
+        assert!(parse_payouts(&a).parents.is_empty(), "never reads as an address");
+
+        let other = alias_code(&parse_payouts(&format!("{}{}", kas(), zks())));
+        assert_ne!(a, other, "different payouts, different name");
+
+        // What it stores parses back to exactly the same payouts.
+        let p = parse_payouts(&format!("{}{}{}", kas(), zks(), b));
+        let back = parse_payouts(&canonical_username(&p));
+        assert_eq!((back.parents, back.block), (p.parents, p.block));
+    }
+
+    #[test]
+    fn alias_definitions_parse_and_bad_names_are_refused() {
+        let full = format!("{}{}", kas(), blk());
+        assert_eq!(
+            parse_alias_line(&format!("Farm_1={full}")),
+            Some(("farm_1".into(), full.clone()))
+        );
+        assert_eq!(
+            parse_alias_line(&format!("  trio0123456789ab   {full}  ")),
+            Some(("trio0123456789ab".into(), full.clone()))
+        );
+        for bad in ["", "# comment", "nameonly", "has.dot=x", "block1abc=x", "kaspa:q=x"] {
+            assert_eq!(parse_alias_line(bad), None, "{bad:?}");
+        }
+        assert!(!alias_name_ok(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn a_query_value_is_percent_decoded() {
+        assert_eq!(percent_decode("kaspa%3Aqq%2Bblock1y"), "kaspa:qq+block1y");
+        assert_eq!(percent_decode("100%"), "100%", "a stray % is left alone");
+    }
+
+    /// Work is withdrawn after three missed refreshes, and never sooner than
+    /// fifteen seconds however fast the poll.
+    #[test]
+    fn stale_work_is_withdrawn_after_a_bounded_grace_period() {
+        assert_eq!(stale_after(Duration::from_secs(5)), Duration::from_secs(15));
+        assert_eq!(stale_after(Duration::from_secs(1)), Duration::from_secs(15));
+        assert_eq!(stale_after(Duration::from_secs(20)), Duration::from_secs(60));
+    }
+
+    /// THE STRICT DEFAULT, against nodes that are not there. Nothing listens on
+    /// the configured ports, so every half is "unavailable": the job must fail
+    /// outright, naming the chain, instead of coming back with a chain missing.
+    #[test]
+    fn a_job_is_refused_not_degraded_when_a_named_chains_node_is_down() {
+        let c = cfg(&["kaspa", "zkas"]);
+        let key = |block: Option<String>, zkas: Option<String>| JobKey {
+            lane: "kaspa".into(),
+            parent_addr: kas(),
+            block_addr: block,
+            zkas_addr: zkas,
+        };
+        let e = build_job(&c, &key(Some(blk()), Some(zks()))).err().expect("BLOCK is down");
+        assert!(e.contains("BLOCK node unavailable"), "{e}");
+        let e = build_job(&c, &key(None, Some(zks()))).err().expect("ZKas is down");
+        assert!(e.contains("ZKAS node unavailable"), "{e}");
     }
 }

@@ -80,6 +80,80 @@ The 136 bytes of commitments leave single-digit bytes of the 204-byte payload
 spare, so the pool re-checks both tags in every template it receives rather than
 assuming they fit.
 
+## Connecting a miner to `blockle-triopool`
+
+The stratum username is the payout configuration, prefix-tagged so order and
+separators do not matter:
+
+```
+kaspa:<kaspa address>zkas:<zkas address>block:<block address>.<worker>
+```
+
+**Only the chains you name are mined.** A solo miner who leaves `block:` out
+gets a job with no `BLK1` commitment in it; the BLOCK reward is not redirected
+to `--block-payout` or to anyone else. The pool logs it at authorize
+(`-> block NOT MINED`), and `/info` shows `"block": null` for that payout.
+
+### Usernames that do not fit
+
+Three addresses are about 200 characters, and some firmware stops short of
+that — the IceRiver KS0 Ultra at 127. Either of these gets under any limit:
+
+- **The password field.** It is scanned for the same tags, so the addresses can
+  be spread across both fields, e.g. username `kaspa:….rig1`, password
+  `zkas:…,block:…`. The password only fills in chains the username left out;
+  two different addresses for one chain are refused rather than guessed at.
+- **An alias.** A 16-character name that stands for the whole username:
+
+  ```
+  $ curl 'http://<pool info address>/alias?u=kaspa:…zkas:…block:…'
+  {"alias":"trio929672b42760","username":"trio929672b42760.<worker>",…}
+  ```
+
+  The miner then authorizes as `trio929672b42760.rig1`. The name is a hash of
+  the addresses, not something the caller picks, so it can only ever resolve to
+  the addresses it was computed from and registration needs no account. Start
+  the pool with `--alias-file <path>` to keep registered names across restarts;
+  an operator can also define names of their own choosing with
+  `--alias <name>=<username>` or by adding `name username` lines to that file.
+
+### Job format: words or one hex string
+
+kHeavyHash stratum has two `mining.notify` layouts, and a miner given the wrong
+one hashes without ever finding a share:
+
+| miner | `params` |
+|---|---|
+| most software miners, Bitmain | `[job_id, [u64, u64, u64, u64], timestamp]` |
+| IceRiver ASICs, BzMiner | `[job_id, "<80 hex chars>"]` |
+
+The 80 characters are the 32-byte `pre_pow_hash` as plain hex followed by the
+timestamp as 8 little-endian bytes. The pool picks the layout from the name the
+miner gives in `mining.subscribe` (`IceRiverMiner…`, `BzMiner…` → hex). A miner
+that identifies itself unhelpfully can force it with `fmt=hex` or `fmt=words`
+in the password (comma-separated from anything else there).
+
+IceRiver firmware also gets its extranonce after `mining.authorize` and may
+submit only the low bytes of the nonce; the pool restores the prefix. Bitmain
+firmware is given no extranonce and owns the full nonce.
+
+### When a node is down
+
+A job is complete or it is not handed out. If the BLOCK or ZKas node behind a
+chain the miner named cannot supply work (unreachable, or not synced), the pool
+does not issue a job with that chain silently missing:
+
+1. no new job is built for that miner, and each failure is logged;
+2. after three missed refreshes (never less than 15 s) the last job is
+   withdrawn and the miner is disconnected, so it fails over to its backup pool
+   instead of grinding a dead template;
+3. while the node stays down, `mining.authorize` is refused with the reason.
+
+Miners who did not name the affected chain are untouched. `/info` lists the
+affected payouts under `failing`. An operator who prefers to keep the remaining
+chains earning can start the pool with `--allow-partial`; degraded jobs are then
+issued and logged.
+
 ## Getting work, and the byte order of its hash
 
 ```json
@@ -224,8 +298,15 @@ multiply `target_spacing` for *every* lane and retarget the whole chain the
 moment nodes upgraded.
 
 Your proof's PoW must meet BLOCK's lane difficulty, which is independent of
-Kaspa's. A share that wins a Kaspa block will usually also clear BLOCK's target,
-but not always, and vice versa.
+Kaspa's — and the two are nowhere near each other, so do not read one from the
+other. Kaspa spreads its hashrate over ten blocks a second; BLOCK's `kheavyhash`
+lane retargets toward one block per lane interval against all the kHeavyHash
+work pointed at BLOCK, directly or merged. At the end of 2026 a BLOCK block
+needed roughly 3,000 times the work of a Kaspa block (`bits` `183ab752` against
+`1a02aea7`), so a bridge that has found a hundred Kaspa blocks has most likely
+found no BLOCK block yet. That is the expected rate, not a submit failure:
+compare the `bits` from `createauxblock` with your Kaspa template's before
+suspecting the wire format.
 
 ## Testing before 111,111
 
