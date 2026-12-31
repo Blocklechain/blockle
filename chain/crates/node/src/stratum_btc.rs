@@ -60,6 +60,17 @@ struct Client {
     /// on the first job push (so it starts balanced, not at the blind per-algo
     /// default). Vardiff refines from there.
     net_init: bool,
+    /// The share difficulty the miner asked for, if it asked: `d=<n>` in the
+    /// password, or `mining.suggest_difficulty`.
+    requested: Option<f64>,
+    /// True when the request came from the password. That difficulty is then
+    /// FIXED: no vardiff, no idle easing. A rental service validates a rig
+    /// against the difficulty its customer typed, and a pool that moves it
+    /// afterwards gets the rental flagged.
+    pinned: bool,
+    /// `rejected` as of the last idle check, so "silent" can be told apart
+    /// from "submitting, and being refused".
+    seen_rejected: u64,
     window_start: Instant,
     window_shares: u32,
     accepted: u64,
@@ -170,6 +181,92 @@ fn balanced_targets(lane_target: U256, pow_limit: U256) -> (U256, U256) {
     (start.max(hardest), hardest)
 }
 
+/// The easiest share difficulty this pool will SET for an algorithm, whether by
+/// easing an idle miner or because a miner asked for it.
+///
+/// 1/256 of the starting difficulty, and never below 0.25. For sha256d that is
+/// 256: still a share every second or two from a 1 TH/s hobby miner, but far
+/// above the difficulty at which a rental service decides the pool is handing
+/// out junk work. The old floor was 0.25 for every algorithm, and a rented
+/// multi-TH/s rig eased down to it answered with thousands of shares a second.
+fn min_diff(algo: &str) -> f64 {
+    (initial_diff(algo) as f64 / 256.0).max(0.25)
+}
+
+/// The share target for a bitcoin-style difficulty number.
+fn target_for_diff(d: f64) -> U256 {
+    if !d.is_finite() || d <= 0.0 {
+        return diff1();
+    }
+    if d >= 1.0 {
+        diff1() / U256::from(d.min(1e18) as u64)
+    } else {
+        diff1()
+            .checked_mul(U256::from((1.0 / d).min(1e6) as u64))
+            .unwrap_or(U256::MAX)
+    }
+}
+
+/// The difficulty number announced for a share target.
+fn diff_for_target(t: U256) -> f64 {
+    u256_f64(diff1()) / u256_f64(t).max(1.0)
+}
+
+/// Keep a share target inside what this pool will serve: no easier than
+/// `min_diff` (or the chain's own limit), and — this one wins — never harder
+/// than an actual block on the lane.
+fn clamp_share_target(t: U256, algo: &str, lane_target: U256, pow_limit: U256) -> U256 {
+    let easiest = target_for_diff(min_diff(algo)).min(pow_limit);
+    let t = t.min(easiest);
+    if lane_target.is_zero() {
+        t
+    } else {
+        t.max(lane_target)
+    }
+}
+
+/// The share target a miner STARTS at.
+///
+/// THE BUG THIS REPLACES. The start used to be `lane_target * 32` and nothing
+/// else — 1/32 of the network's block difficulty. That is a sane number on a
+/// lane a single rig can carry and an absurd one on sha256d, where the lane
+/// runs at hundreds of PH/s: every miner was told to grind at a share
+/// difficulty near five BILLION, which a 100 TH/s rig meets about once a day.
+/// A rental proxy sees a pool that never accepts a share. The idle-easing then
+/// cut it by 16 every minute with no lower bound that meant anything, straight
+/// through the useful range and down to 0.25.
+///
+/// Now it is the EASIER of that figure and the per-algorithm starting
+/// difficulty (65,536 for sha256d), so a big lane no longer drags the start up
+/// with it, and vardiff takes it from there. A miner that asked for a
+/// difficulty gets the one it asked for, clamped.
+fn start_target(
+    algo: &str,
+    floor: U256,
+    requested: Option<f64>,
+    lane_target: U256,
+    pow_limit: U256,
+) -> U256 {
+    match requested {
+        Some(d) => clamp_share_target(target_for_diff(d), algo, lane_target, pow_limit),
+        None => {
+            let (balanced, hardest) = balanced_targets(lane_target, pow_limit);
+            balanced.max(floor).min(pow_limit).max(hardest)
+        }
+    }
+}
+
+/// A fixed share difficulty from the stratum password: `d=65536`, `diff=…` or
+/// `sd=…`, alone or among other comma-separated options. This is where every
+/// rental service and most pools put it.
+fn password_diff(pass: &str) -> Option<f64> {
+    pass.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter_map(|tok| tok.split_once('='))
+        .find(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "d" | "diff" | "sd"))
+        .and_then(|(_, v)| v.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
 /// Serve a direct BLOCK pool for one fixed-header parent algorithm.
 pub fn serve(node: Arc<Node>, addr: String, algo: &'static str, opts: PoolOpts) {
     let state = Arc::new(DirectState {
@@ -211,33 +308,49 @@ pub fn serve(node: Arc<Node>, addr: String, algo: &'static str, opts: PoolOpts) 
 }
 
 fn ease_idle_miners(state: &Arc<DirectState>) {
-    // A miner that has been silent for 60 s is probably too small for the
-    // current difficulty (or its firmware clamped ours): ease ×16 per
-    // minute down to difficulty 0.25 so even toy hardware gets traction.
-    let min_target = diff1() * U256::from(4u64); // difficulty 0.25
+    /*
+     * A miner that has sent nothing for a minute is probably too small for its
+     * current difficulty, so it is eased: x16 a minute while it has never had a
+     * share accepted (it may be orders of magnitude out), x4 a minute once it
+     * has (it is close, and overshooting floods the pool).
+     *
+     * THREE THINGS THIS NO LONGER DOES.
+     *   - It no longer stops at the first accepted share. A miner whose
+     *     difficulty was right for a moment and then too high — vardiff only
+     *     runs when a share ARRIVES — used to be stuck there for good.
+     *   - It no longer eases to 0.25 regardless of algorithm; see `min_diff`.
+     *   - It never touches a miner that fixed its own difficulty.
+     */
+    let floor = target_for_diff(min_diff(state.algo));
     let mut clients = state.clients.lock().unwrap();
     for c in clients.values_mut() {
-        // Only ease a GENUINELY SILENT miner (too small for the floor). A miner that
-        // is actively submitting but getting REJECTED is misconfigured, not idle —
-        // easing it down to 0.25 would flood the pool with sub-diff spam, trip
-        // Mining-Rig-Rentals' "difficulty too low" guard, and bury the real reject
-        // cause. Leave it at the floor so the reject reason stays visible.
-        if c.address.is_some()
-            && c.accepted == 0
-            && c.rejected == 0
-            && c.window_start.elapsed().as_secs() >= 60
-        {
-            let eased = (c.share_target << 4).min(min_target);
-            if eased != c.share_target {
-                c.share_target = eased;
-                c.window_start = Instant::now();
-                let d = u256_f64(diff1()) / u256_f64(c.share_target).max(1.0);
-                println!(
-                    "[stratum-direct:{}] easing idle miner to difficulty {d:.4}",
-                    state.algo
-                );
-                push(c, json!({"id": null, "method": "mining.set_difficulty", "params": [d]}));
-            }
+        if c.address.is_none() || c.pinned || c.window_start.elapsed().as_secs() < 60 {
+            continue;
+        }
+        // A miner that is submitting but being REJECTED is misconfigured, not
+        // idle. Easing it would bury the real reject cause under sub-difficulty
+        // spam, so it only restarts the clock.
+        if c.rejected != c.seen_rejected {
+            c.seen_rejected = c.rejected;
+            c.window_start = Instant::now();
+            continue;
+        }
+        if c.window_shares > 0 {
+            continue; // working; the share path retargets it
+        }
+        let step = if c.accepted == 0 { 4 } else { 2 };
+        // `floor.max(share_target)`: on a lane easy enough that the miner is
+        // already below the floor, easing must not make its work HARDER.
+        let eased = (c.share_target << step).min(floor.max(c.share_target));
+        c.window_start = Instant::now();
+        if eased != c.share_target {
+            c.share_target = eased;
+            let d = diff_for_target(c.share_target);
+            println!(
+                "[stratum-direct:{}] easing idle miner to difficulty {d:.4}",
+                state.algo
+            );
+            push(c, json!({"id": null, "method": "mining.set_difficulty", "params": [d]}));
         }
     }
 }
@@ -437,12 +550,17 @@ fn push_job(state: &Arc<DirectState>, client_id: u64, addr: Address, clean: bool
     let pow_limit = state.node.params().pow_limit;
     let mut clients = state.clients.lock().unwrap();
     if let Some(client) = clients.get_mut(&client_id) {
-        // Seed the share difficulty from the LIVE network target on first job so
-        // it starts balanced (~1/N of block difficulty, never harder than a
-        // block) instead of the blind per-algo default. Vardiff refines it.
+        // Seed the share difficulty on the first job: what the miner asked
+        // for, else the easier of the per-algo start and ~1/N of the live
+        // block difficulty — never harder than a block. See `start_target`.
         if !client.net_init && !lane_target.is_zero() {
-            let (start, _hardest) = balanced_targets(lane_target, pow_limit);
-            client.share_target = start;
+            client.share_target = start_target(
+                state.algo,
+                floor_target(state),
+                client.requested,
+                lane_target,
+                pow_limit,
+            );
             client.net_init = true;
         }
         send_notify(client, &params, lane_target, clean);
@@ -476,6 +594,9 @@ fn handle_client(state: Arc<DirectState>, stream: TcpStream) {
             worker: String::new(),
             share_target: floor_target(&state),
             net_init: false,
+            requested: None,
+            pinned: false,
+            seen_rejected: 0,
             window_start: Instant::now(),
             window_shares: 0,
             accepted: 0,
@@ -625,20 +746,69 @@ fn handle_request(
                 state.algo,
                 &worker[..24.min(worker.len())]
             );
+            let fixed = params.get(1).and_then(|v| v.as_str()).and_then(password_diff);
             {
                 let mut clients = state.clients.lock().unwrap();
                 let c = clients.get_mut(&client_id).ok_or("gone")?;
                 c.address = Some(address);
                 c.worker = worker;
+                if let Some(d) = fixed {
+                    // The job pushed after this reply re-seeds the difficulty
+                    // from the request (subscribe already seeded a default).
+                    c.requested = Some(d);
+                    c.pinned = true;
+                    c.net_init = false;
+                    println!(
+                        "[stratum-direct:{}] miner {client_id} fixed its share difficulty at {d} (password)",
+                        state.algo
+                    );
+                }
             }
             // Fresh job (paying the authorized address) is pushed by the caller
             // after this authorize reply, keeping standard reply-then-work order.
             Ok(json!(true))
         }
         "mining.extranonce.subscribe" => Ok(json!(true)),
-        // Accepted but ignored: we set difficulty from the lane target, not the
-        // miner's hint. Returning ok avoids a spurious "unknown method" error.
-        "mining.suggest_difficulty" | "mining.suggest_target" => Ok(json!(true)),
+        /*
+         * HONOURED, as a starting point. This used to be acknowledged and
+         * thrown away, which is the other half of "the difficulty cannot be
+         * changed": a miner or rental proxy that knows what it can sustain
+         * said so and was ignored. Vardiff still runs afterwards — unlike a
+         * `d=` in the password, which fixes the difficulty outright and
+         * outranks this.
+         */
+        "mining.suggest_difficulty" => {
+            let d = params
+                .get(0)
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .filter(|d| d.is_finite() && *d > 0.0);
+            if let Some(d) = d {
+                let pow_limit = state.node.params().pow_limit;
+                let mut clients = state.clients.lock().unwrap();
+                let c = clients.get_mut(&client_id).ok_or("gone")?;
+                if !c.pinned {
+                    c.requested = Some(d);
+                    // Already mining: apply it now. The lane bound is not known
+                    // here; the share check enforces it regardless.
+                    if c.net_init {
+                        c.share_target =
+                            clamp_share_target(target_for_diff(d), state.algo, U256::zero(), pow_limit);
+                        c.window_start = Instant::now();
+                        c.window_shares = 0;
+                        let now = diff_for_target(c.share_target);
+                        push(c, json!({"id": null, "method": "mining.set_difficulty", "params": [now]}));
+                    }
+                    println!(
+                        "[stratum-direct:{}] miner {client_id} suggested share difficulty {d}",
+                        state.algo
+                    );
+                }
+            }
+            Ok(json!(true))
+        }
+        // A raw target hint is acknowledged only: difficulty is the unit every
+        // miner here actually negotiates in.
+        "mining.suggest_target" => Ok(json!(true)),
         "mining.submit" => {
             let p = params.as_array().ok_or("bad params")?;
             if p.len() < 5 {
@@ -701,7 +871,9 @@ fn handle_request(
             let share_target = {
                 let clients = state.clients.lock().unwrap();
                 let c = clients.get(&client_id).ok_or("gone")?;
-                c.share_target
+                // Never harder than the block itself: a hash that IS a block
+                // must not be turned away as a low-difficulty share.
+                c.share_target.max(lane_target)
             };
             if pow_val > share_target {
                 if let Some(c) = state.clients.lock().unwrap().get_mut(&client_id) {
@@ -802,6 +974,10 @@ fn record_share_and_retarget(state: &Arc<DirectState>, client_id: u64, lane_t: U
     // Accumulate this share's difficulty (at the diff it was mined at) for the
     // stable lifetime hashrate estimate.
     c.accepted_weight += u256_f64(state.node.params().pow_limit) / u256_f64(c.share_target).max(1.0);
+    // A miner that fixed its own difficulty keeps it.
+    if c.pinned {
+        return;
+    }
     let elapsed = c.window_start.elapsed().as_secs();
     if elapsed < RETARGET_SECS {
         return;
@@ -899,4 +1075,80 @@ fn stats_loop(state: Arc<DirectState>) {
 fn decode_fixed<const N: usize>(s: &str) -> Result<[u8; N], String> {
     let bytes = hex::decode(s).map_err(|_| "bad hex".to_string())?;
     bytes.try_into().map_err(|_| format!("expected {N} bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pow_limit() -> U256 {
+        U256::MAX >> 1
+    }
+
+    /// The sha256d lane as it stood when rentals could not mine it: `bits`
+    /// 18060bf8, a block difficulty near 9e10.
+    fn sha256d_lane() -> U256 {
+        compact_to_target(0x1806_0bf8).expect("lane bits")
+    }
+
+    /// THE REGRESSION. A big lane must not set the starting share difficulty:
+    /// 1/32 of this lane is ~2.8 billion, which no rented rig can meet.
+    #[test]
+    fn a_big_lane_no_longer_sets_a_billion_difficulty_start() {
+        let floor = diff1() / U256::from(initial_diff("sha256d"));
+        let start = start_target("sha256d", floor, None, sha256d_lane(), pow_limit());
+        let d = diff_for_target(start);
+        assert!((65_000.0..66_000.0).contains(&d), "start difficulty was {d}");
+
+        // What it used to be, for the record of how far off that was.
+        let (old, _) = balanced_targets(sha256d_lane(), pow_limit());
+        assert!(diff_for_target(old) > 1e9);
+    }
+
+    /// On a lane easier than the per-algo start, the balanced figure still
+    /// wins, and a share is never harder than a block.
+    #[test]
+    fn a_small_lane_still_starts_below_its_block_difficulty() {
+        let lane = diff1() / U256::from(100u64); // block difficulty 100
+        let floor = diff1() / U256::from(initial_diff("sha256d"));
+        let start = start_target("sha256d", floor, None, lane, pow_limit());
+        assert!(start >= lane, "never harder than a block");
+        assert!(diff_for_target(start) < 100.0);
+    }
+
+    #[test]
+    fn a_requested_difficulty_is_used_and_clamped() {
+        let floor = diff1() / U256::from(initial_diff("sha256d"));
+        let at = |d: f64| {
+            diff_for_target(start_target("sha256d", floor, Some(d), sha256d_lane(), pow_limit()))
+        };
+        assert!((at(500_000.0) - 500_000.0).abs() < 1.0);
+        assert!((at(1024.0) - 1024.0).abs() < 0.01);
+        // Below the algorithm's minimum: raised to it.
+        assert!((at(1.0) - min_diff("sha256d")).abs() < 0.01);
+        // Above the block difficulty: lowered to it.
+        let block = diff_for_target(sha256d_lane());
+        assert!((at(1e15) - block).abs() / block < 1e-6);
+    }
+
+    #[test]
+    fn the_password_carries_a_fixed_difficulty() {
+        assert_eq!(password_diff("d=65536"), Some(65536.0));
+        assert_eq!(password_diff("x,d=1024"), Some(1024.0));
+        assert_eq!(password_diff("c=BLOCK;diff=8192"), Some(8192.0));
+        assert_eq!(password_diff("SD=4096 foo"), Some(4096.0));
+        for none in ["", "x", "123", "d=", "d=abc", "d=0", "d=-5", "id=7"] {
+            assert_eq!(password_diff(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn difficulty_and_target_round_trip() {
+        for d in [0.25, 1.0, 256.0, 65_536.0, 1e9] {
+            let back = diff_for_target(target_for_diff(d));
+            assert!((back - d).abs() / d < 1e-6, "{d} -> {back}");
+        }
+        assert_eq!(min_diff("sha256d"), 256.0);
+        assert_eq!(min_diff("scrypt"), 0.25);
+    }
 }
